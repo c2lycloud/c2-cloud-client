@@ -42,6 +42,8 @@ cd apps/desktop/src-tauri && cargo tauri build   # 打包桌面 App
 
 安全问题请写信到 support@c2ly.com，不要开公开 issue。
 
+欢迎提交 PR，要求和流程见 [CONTRIBUTING.md](CONTRIBUTING.md)（提交需带 `Signed-off-by`）。
+
 ## English
 
 This is the **C2 Cloud client**: the desktop app (Tauri; macOS, Windows, Linux) and the
@@ -83,3 +85,5 @@ The code is licensed under the [Apache License 2.0](LICENSE). The "C2 Cloud" nam
 icons are **not** licensed under it; see [TRADEMARK.md](TRADEMARK.md).
 
 Please report security issues to support@c2ly.com, not in a public issue.
+
+Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) (commits need `Signed-off-by`).
