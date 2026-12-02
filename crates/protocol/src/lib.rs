@@ -871,6 +871,12 @@ pub mod transport {
     pub struct Activity {
         base: tokio::time::Instant,
         last_ms: Arc<std::sync::atomic::AtomicU64>,
+        /// Whether the link has logged in (the mux's `set_authed`); until then the bytes
+        /// read count against `pre_cap` (`watched_capped`), so a stranger cannot make the
+        /// server take in one huge message before the frame checks can see it.
+        open: Arc<AtomicBool>,
+        pre_read: Arc<std::sync::atomic::AtomicU64>,
+        pre_cap: u64,
     }
 
     impl Activity {
@@ -890,7 +896,19 @@ pub mod transport {
 
     /// Wrap a socket so that every byte read counts as the peer being alive.
     pub fn watched<S>(inner: S) -> (Watched<S>, Activity) {
-        let act = Activity { base: tokio::time::Instant::now(), last_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)) };
+        watched_capped(inner, u64::MAX)
+    }
+
+    /// `watched`, and until the link logs in at most `pre_cap` bytes are read from the
+    /// socket: past that the read fails and the link ends (the server's listeners).
+    pub fn watched_capped<S>(inner: S, pre_cap: u64) -> (Watched<S>, Activity) {
+        let act = Activity {
+            base: tokio::time::Instant::now(),
+            last_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            open: Arc::new(AtomicBool::new(false)),
+            pre_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            pre_cap,
+        };
         (Watched { inner, act: act.clone() }, act)
     }
 
@@ -900,6 +918,12 @@ pub mod transport {
             let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
             if matches!(r, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > before {
                 self.act.mark();
+                if !self.act.open.load(Ordering::SeqCst) {
+                    let n = (buf.filled().len() - before) as u64;
+                    if self.act.pre_read.fetch_add(n, Ordering::SeqCst) + n > self.act.pre_cap {
+                        return std::task::Poll::Ready(Err(std::io::Error::other("too much data before logging in")));
+                    }
+                }
             }
             r
         }
@@ -1062,7 +1086,14 @@ pub mod transport {
         let (dev_tx, dev_rx) = mpsc::channel::<Vec<u8>>(32);
         let zip = Arc::new(AtomicBool::new(false));
         let probe = Arc::new(Notify::new());
-        let authed = Arc::new(AtomicBool::new(authed));
+        // With a watched socket the login state is the socket's too (its pre-login cap).
+        let authed = match &activity {
+            Some(a) => {
+                a.open.store(authed, Ordering::SeqCst);
+                a.open.clone()
+            }
+            None => Arc::new(AtomicBool::new(authed)),
+        };
         // The writer tells the reader a probe ping went out (its answer is now due soon).
         let probing = Arc::new(Notify::new());
         // The reader tells the writer the link is dead: the writer stops at once, even in
@@ -1414,6 +1445,14 @@ pub mod transport {
 /// What the server signs to prove who it is: its device's nonce, and the device.
 pub fn server_proof_message(server_nonce: &str, device_id: &str) -> Vec<u8> {
     format!("c2ly server proof v1\0{server_nonce}\0{device_id}").into_bytes()
+}
+
+/// What a device signs at login (v2): the server's nonce bound to the certificate the
+/// device pinned and to the device itself. A server that relays another server's nonce
+/// gets a signature that names its own certificate, which the other server refuses.
+pub fn login_message(nonce: &str, device_id: &str, pin: &str) -> Vec<u8> {
+    let pin: String = pin.trim().chars().filter(|c| *c != ':').collect::<String>().to_ascii_lowercase();
+    format!("c2ly login v2\0{pin}\0{nonce}\0{device_id}").into_bytes()
 }
 
 /// Decode a plane payload into a typed message.

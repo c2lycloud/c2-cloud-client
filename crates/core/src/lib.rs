@@ -379,11 +379,13 @@ pub async fn run_m2_logged(
                 }
                 _ => {}
             }
-            tx.send_json(
-                PLANE_CONTROL,
-                &ClientMsg::Proof { signature: key.sign_b64(nonce.as_bytes()) },
-            )
-            .await?;
+            // Sign the nonce bound to the certificate pinned here (login v2), so the
+            // signature is good only at the server that certificate belongs to.
+            let signed = match tls::pin().filter(|p| !p.trim().is_empty()) {
+                Some(pin) => c2ly_protocol::login_message(&nonce, &key.device_id(), &pin),
+                None => nonce.as_bytes().to_vec(),
+            };
+            tx.send_json(PLANE_CONTROL, &ClientMsg::Proof { signature: key.sign_b64(&signed) }).await?;
         }
         ServerMsg::Error { message } => bail!("server refused login: {message}"),
         other => return Err(anyhow!("expected a challenge, got {other:?}")),
