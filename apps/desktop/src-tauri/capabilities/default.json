@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Lets the main window listen for the core's log/status events.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

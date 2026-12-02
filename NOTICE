@@ -1,0 +1,9 @@
+C2 Cloud client
+Copyright 2026 The C2 Cloud authors
+
+This product includes software licensed under the Apache License, Version 2.0.
+It bundles xterm.js and its fit addon (MIT License, see
+apps/desktop/ui/vendor/xterm-LICENSE.txt).
+
+"C2 Cloud", "C2" and the C2 Cloud icons are trademarks and are not licensed
+under the Apache License; see TRADEMARK.md.

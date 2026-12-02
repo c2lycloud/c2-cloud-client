@@ -1,0 +1,24 @@
+[package]
+name = "c2ly-protocol"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Wire types + the transport multiplexer (used by both ends). tokio here is only the
+# sync channels + task spawn the mux needs; the binaries bring the full runtime.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+futures-util = { workspace = true }
+tokio = { version = "1.40", features = ["rt", "sync", "time", "macros"] }
+tokio-tungstenite = { workspace = true }
+# M4: device identity. Ed25519 keys + signatures over the login challenge.
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+base64 = "0.22"
+# The tunnel's compression of large frames (negotiated in Hello/Welcome).
+flate2 = "1"
+
+[dev-dependencies]
+tokio = { version = "1.40", features = ["full", "test-util"] }

@@ -1,0 +1,231 @@
+// Conversations that moved to this computer (C2 Cloud).
+//
+// A finished conversation does not stay on the rented server: after the delay the
+// administrator set, this app pulls its package, writes it to disk, tells the server
+// the SHA-256 of what the disk holds, and the server removes it only then. From then
+// on the conversation is read from this computer; typing in it sends it back first.
+// The customer does nothing for any of this and can switch the automatic move off.
+let localConvs = [];             // those kept here for the account in use: {id, title, updated_at, created_at, folder, archived, size, local: true}
+let moving = null;               // the conversation on its way right now (one at a time)
+let returning = null;            // the conversation going back right now
+let localEvents = null;          // { id, events, from }: the open local conversation's timeline and how much of it is drawn
+const convWait = {};             // conversation id → the answer its request is waiting for
+const moveFailed = new Set();    // not tried again by itself until the app starts again
+const LOCAL_PAGE = 400;          // events drawn at once
+const MOVE_EVERY_MS = 2 * 60 * 1000;
+
+// The account conversations are kept under: the owner's id on the server, remembered per
+// connection so that they can be read while the server is out of reach.
+function localAccount() {
+  const me = lastUsage && lastUsage.me;
+  if (me) {
+    prefs.me = prefs.me || {};
+    if (prefs.me[prefs.active] !== me) { prefs.me[prefs.active] = me; savePrefs(); }
+    return me;
+  }
+  return (prefs.me && prefs.me[prefs.active]) || "";
+}
+const isLocal = (id) => !!id && !sessions.some((c) => c.id === id) && localConvs.some((c) => c.id === id);
+// The list the side bar shows: what is on the server, then what is only here.
+function allConvs() {
+  const there = new Set(sessions.map((c) => c.id));
+  return sessions.concat(localConvs.filter((c) => !there.has(c.id)));
+}
+async function loadLocal() {
+  const account = localAccount();
+  let all = [];
+  if (account) all = await invoke("conv_list", { account }).catch(() => []);
+  localConvs = all.map((c) => ({ id: c.id, title: c.head.title || "", updated_at: c.head.updated_at || 0, created_at: c.head.created_at || 0,
+    folder: c.head.folder || null, archived: !!c.head.archived, size: c.size, local: true }));
+  drawList();
+  if (settingsOpen && currentTab === "backup") renderSettings();
+}
+
+// One request about a conversation and its answer; asked again when no answer comes.
+// The server's steps can all be repeated, so a lost answer costs only the asking.
+function onConvAnswer(kind, text) {
+  let a; try { a = JSON.parse(text); } catch { return; }
+  const w = convWait[a.session]; if (!w) return;
+  if (kind === "conv_error") w.reject(Object.assign(new Error(a.error || ""), { refused: true }));
+  else if (w.kinds.includes(kind) && (kind !== "conv_data" || a.offset === w.offset)) w.resolve({ kind, ...a });
+}
+async function convAsk(msg, kinds) {
+  for (let tries = 0; ; tries++) {
+    let timer;
+    try {
+      const answer = new Promise((resolve, reject) => {
+        convWait[msg.session] = { kinds, offset: msg.offset, resolve, reject };
+        timer = setTimeout(() => reject(new Error("no answer from the server")), 60000);
+      });
+      answer.catch(() => {});
+      await invoke("control", { msg });
+      return await answer;
+    } catch (e) {
+      // Offline: the part waits for the link (the server keeps a half-sent file ten
+      // minutes) instead of failing; tries count only answers missed while online.
+      if (!online && !(e && e.refused)) { if (!(await whenOnline(9 * 60 * 1000))) throw e; tries--; continue; }
+      if ((e && e.refused) || tries >= 7) throw e;
+      await new Promise((r) => setTimeout(r, 3000));
+    } finally { clearTimeout(timer); delete convWait[msg.session]; }
+  }
+}
+
+// A conversation leaves the server for this computer. `by`: "hand" says what happened.
+async function moveConv(id, by) {
+  const account = localAccount();
+  if (moving || returning || !account || !cloudOn()) return false;
+  moving = id; drawList();
+  let begun = false, whole = false;
+  try {
+    const made = await convAsk({ t: "conv_move", session: id }, ["conv_ready"]);
+    await invoke("conv_begin", { account, id }); begun = true;
+    for (let offset = 0; ;) {
+      const p = await convAsk({ t: "conv_get", session: id, offset }, ["conv_data"]);
+      const bytes = b64bytes(p.data);
+      if (await sha256hex(bytes) !== p.sum) throw new Error("a part arrived damaged");
+      await invoke("conv_write", { account, id, data: p.data });
+      offset += bytes.length;
+      if (p.last) break;
+      if (!bytes.length) throw new Error("the package ended early");
+    }
+    // What the disk holds, read back by the Rust side after the sync: that is what is confirmed.
+    const held = await invoke("conv_end", { account, id, ok: true }); begun = false; whole = true;
+    if (held.digest !== made.digest || held.size !== made.size) throw Object.assign(new Error("what was written is not what the server sent"), { refused: true });
+    await convAsk({ t: "conv_stored", session: id, digest: held.digest }, ["conv_cleared"]);
+    await loadLocal();
+    if (by === "hand") add(el("div", "note", escHtml(t("local.moved"))));
+    return true;
+  } catch (e) {
+    moveFailed.add(id);
+    if (begun) invoke("conv_end", { account, id, ok: false }).catch(() => {});
+    // Refused: the server kept the conversation, so the copy here is not needed. Not
+    // answered: the copy stays until the server says which of the two it is (reconcile).
+    if (e && e.refused && whole) await invoke("conv_remove", { account, id }).catch(() => {});
+    if (!whole) invoke("control", { msg: { t: "conv_cancel", session: id } }).catch(() => {});
+    if (by === "hand") add(el("div", "note err", escHtml(t("local.notMoved", { err: serverText(String((e && e.message) || e)) }))));
+    return false;
+  } finally { moving = null; drawList(); }
+}
+
+// A whole copy here of a conversation the server still lists: a move whose last answer
+// was lost, or a return this app did not see the end of. The server is asked again;
+// if it does not take the confirmation it has the conversation, and the copy here goes.
+let reconciling = false;
+async function reconcileLocal() {
+  const account = localAccount();
+  if (reconciling || !online || !account) return;
+  reconciling = true;
+  try {
+    let changed = false;
+    for (const c of localConvs.filter((c) => c.id !== moving && c.id !== returning && sessions.some((s) => s.id === c.id))) {
+      try {
+        const held = await invoke("conv_digest", { account, id: c.id });
+        await convAsk({ t: "conv_stored", session: c.id, digest: held.digest }, ["conv_cleared"]);
+      } catch (e) {
+        if (e && e.refused) { await invoke("conv_remove", { account, id: c.id }).catch(() => {}); changed = true; }
+      }
+    }
+    if (changed) await loadLocal();
+  } finally { reconciling = false; }
+}
+
+// The conversation goes back to the server (to be continued there). The copy here is
+// removed once the server says it has the conversation again.
+async function sendBack(id) {
+  const account = localAccount();
+  if (!account) throw new Error("not connected to the server");
+  returning = id; drawList();
+  try {
+    const held = await invoke("conv_digest", { account, id });
+    for (let offset = 0, rounds = 0; ; rounds++) {
+      if (rounds > 8192) throw new Error("the server keeps asking for the same part");
+      const data = await invoke("conv_read", { account, id, offset, len: UP_CHUNK });
+      const bytes = b64bytes(data), end = offset + bytes.length;
+      const a = await convAsk({ t: "conv_put", session: id, offset, data, sum: await sha256hex(bytes), last: end >= held.size }, ["conv_part", "conv_back"]);
+      if (a.kind === "conv_back") break;
+      offset = Math.min(typeof a.next === "number" ? a.next : end, held.size); // where the server goes on from
+    }
+    await invoke("conv_remove", { account, id }).catch(() => {});
+    localConvs = localConvs.filter((c) => c.id !== id);
+    if (localEvents && localEvents.id === id) localEvents = null;
+  } finally { returning = null; drawList(); }
+}
+// Before anything is sent to a conversation: if it is kept here, it goes back first.
+async function ensureOnServer(id) {
+  if (!id || !isLocal(id)) return true;
+  const note = add(el("div", "note", escHtml(t("local.returning"))));
+  try { await sendBack(id); note.remove(); return true; }
+  catch (e) { note.remove(); add(el("div", "note err", escHtml(t("local.notBack", { err: serverText(String((e && e.message) || e)) })))); return false; }
+}
+
+// A conversation kept here is drawn from its file: the newest events, older ones on demand.
+async function openLocal(id) {
+  const account = localAccount();
+  resetChat(null);
+  let events;
+  try { events = await invoke("conv_events", { account, id }); }
+  catch (e) { add(el("div", "note err", escHtml(t("chat.loadFailed", { err: String(e) })))); return; }
+  if (current !== id) return; // another conversation was opened meanwhile
+  localEvents = { id, events, from: events.length };
+  drawLocalPage(false);
+  closeTurn();
+  add(el("div", "note", escHtml(t("local.note"))));
+  follow = true; keepBottom();
+}
+function drawLocalPage(older) {
+  const l = localEvents; if (!l) return;
+  const to = l.from, from = Math.max(0, to - LOCAL_PAGE);
+  l.from = from;
+  msgs.querySelector("button.more")?.remove();
+  const keepTurn = turn; turn = null; lastMark = undefined;
+  if (older) sink = document.createElement("div");
+  for (const [at, kind, text] of l.events.slice(from, to)) { renderAt = at; render(kind, text); }
+  renderAt = 0;
+  if (older) {
+    closeTurn();
+    const box = sink; sink = null; turn = keepTurn;
+    const height = msgs.scrollHeight;
+    msgs.prepend(...box.childNodes);
+    msgs.scrollTop += msgs.scrollHeight - height;
+  }
+  if (from > 0) {
+    const b = el("button", "ghost small more"); b.type = "button"; b.textContent = t("chat.more");
+    b.addEventListener("click", () => drawLocalPage(true));
+    msgs.prepend(b);
+  }
+}
+
+// By itself: the oldest conversation that has been idle for the administrator's delay.
+// Never one that is working, pinned, a shared project's, or being typed in.
+async function moveTick() {
+  const minutes = (lastUsage && lastUsage.move_min) || 0;
+  if (!minutes || prefs.autoMove === false || !online || moving || returning || !cloudOn() || !localAccount()) return;
+  const before = Date.now() / 1000 - minutes * 60;
+  const typing = current && E("input").value.trim();
+  const next = sessions.filter((c) => !c.project_id && !c.running && c.updated_at < before && !prefs.pinned.includes(c.id)
+    && !moveFailed.has(c.id) && !(c.id === current && (typing || handoff))).sort((a, b) => a.updated_at - b.updated_at)[0];
+  if (next && await moveConv(next.id, "auto")) setTimeout(moveTick, 2000);
+}
+setInterval(moveTick, MOVE_EVERY_MS);
+
+// The server's list arrived, or the account is known now.
+let localTimer = null, localFor = "";
+function localSync() {
+  const account = localAccount();
+  if (account !== localFor) { localFor = account; loadLocal(); }
+  clearTimeout(localTimer);
+  localTimer = setTimeout(() => { reconcileLocal().then(moveTick); }, 4000);
+}
+
+// The section of the settings: the switch, what the administrator set, what is kept here.
+function localSection(p) {
+  if (!cloudOn() && !localConvs.length) return;
+  p.appendChild(heading("local.title"));
+  p.appendChild(el("div", "hint", escHtml(t("local.hint"))));
+  const minutes = (lastUsage && lastUsage.move_min) || 0;
+  p.appendChild(row(t("local.auto"), minutes ? t("local.autoD", { n: minutes }) : t("local.autoOff"),
+    check(prefs.autoMove !== false && minutes > 0, (v) => { prefs.autoMove = v; savePrefs(); if (v) moveTick(); })));
+  if (!minutes) p.lastChild.querySelector("input").disabled = true;
+  const size = localConvs.reduce((n, c) => n + (c.size || 0), 0);
+  p.appendChild(row(t("local.kept"), localConvs.length ? t("local.keptD", { n: localConvs.length, size: sz(size) }) : t("local.keptNone")));
+}

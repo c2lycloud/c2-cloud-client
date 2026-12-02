@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="system">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>C2 Cloud</title>
+    <link rel="stylesheet" href="vendor/xterm.css">
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div class="app">
+      <nav class="rail" id="rail">
+        <button class="icon" id="r-chats" type="button" data-i18n-title="rail.chats"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6.5A2.5 2.5 0 0 1 7.5 4h9A2.5 2.5 0 0 1 19 6.5v7a2.5 2.5 0 0 1-2.5 2.5H11l-4 3.5V16h0a2.5 2.5 0 0 1-2-2.5z"/></svg></button>
+        <button class="icon" id="r-files" type="button" data-i18n-title="rail.files"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg></button>
+        <button class="icon" id="r-search" type="button" data-i18n-title="side.search"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM20 20l-4.6-4.6"/></svg></button>
+        <button class="icon" id="r-plugins" type="button" data-i18n-title="rail.plugins"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4.5h6v3a1.5 1.5 0 0 0 3 0h1.5V13h-3a1.5 1.5 0 0 0 0 3h3v3.5H15v-3a1.5 1.5 0 0 0-3 0v3H4.5V15h3a1.5 1.5 0 0 0 0-3h-3V7.5H9z"/></svg></button>
+        <span class="grow"></span>
+        <button class="icon" id="r-settings" type="button" data-i18n-title="nav.settings"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4.9a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.5a7 7 0 0 0-2 1.2l-2.4-.9-2 3.4 2 1.6a7 7 0 0 0 0 2.4l-2 1.6 2 3.4 2.4-.9a7 7 0 0 0 2 1.2L10 21h4l.5-2.5a7 7 0 0 0 2-1.2l2.4.9 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/></svg></button>
+        <button class="icon" id="r-side" type="button" data-i18n-title="side.collapse"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6l-6 6 6 6"/></svg></button>
+      </nav>
+      <aside class="sidebar" id="side">
+        <div id="sgrip" class="sgrip"></div>
+        <div class="side-top">
+          <div class="brand"><span class="logo"><svg class="lmark" viewBox="0 0 30 30" aria-hidden="true"><defs><linearGradient id="lgm" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FF9A5A"/><stop offset=".5" stop-color="#FF5E8E"/><stop offset="1" stop-color="#A66BFF"/></linearGradient></defs><path d="M15 2l11.5 6.5v13L15 28 3.5 21.5v-13z" fill="url(#lgm)"/><path d="M15 2l11.5 6.5L15 15 3.5 8.5z" fill="#fff" fill-opacity=".28"/><path d="M10 13.5l3.5 2.5-3.5 2.5M15.5 20h4.5" stroke="#09090B" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="lname">C2 Cloud</span><i></i></span></div>
+          <span class="grow"></span>
+          <button class="icon" id="searchbtn" type="button" data-i18n-title="side.search" aria-label="search"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></button>
+          <button class="icon" id="collapse" type="button" data-i18n-title="side.collapse" aria-label="collapse"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg></button>
+        </div>
+        <button id="newconv" class="newconv" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V12"/><path d="M17.5 3.5l3 3L12 15l-3.5.5.5-3.5z"/></svg><span data-i18n="conv.newShort"></span></button>
+        <input id="convsearch" class="convsearch" hidden data-i18n-ph="side.searchPh" />
+        <div class="side-scroll">
+          <div class="sec projsec2" id="projhead"><span data-i18n="side.projects"></span><span class="cnt" id="projn"></span></div>
+          <div id="projpick" class="convs projpick"></div>
+          <div class="sec" data-i18n="side.conversations"></div>
+          <div id="convlist" class="convs"></div>
+          <div class="sec" id="projsec" hidden data-i18n="side.projects"></div>
+          <div id="projlist" class="convs"></div>
+          <div class="sec arc" id="arcsec" hidden><span class="caret">▸</span><span data-i18n="side.archived"></span><span id="arcn"></span></div>
+          <div id="arclist" class="convs" hidden></div>
+        </div>
+        <div class="quota" id="quotabox">
+          <div id="quota" class="hint" data-i18n="quota.wait"></div>
+          <div id="resets" hidden></div>
+        </div>
+        <div id="update" class="update">
+          <b id="updtitle"></b>
+          <div id="updnotes" class="hint"></div>
+          <div class="row"><button id="updnow" class="updbtn" type="button" data-i18n="upd.now"></button><button id="updlater" class="ghostbtn" type="button" hidden data-i18n="upd.cancel"></button></div>
+          <div id="updres" class="hint"></div>
+        </div>
+        <div class="side-bottom">
+          <button class="icon" id="opensettings" type="button" data-i18n-title="nav.settings" aria-label="settings"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
+          <button class="conn acct" id="acctbtn" type="button" data-i18n-title="sw.title"><span id="dot" class="dot"></span><span class="aname" id="acctname"></span><span class="astate" id="statelabel" data-i18n="app.offline"></span><span class="caret">▾</span></button>
+          <span class="grow"></span>
+          <button class="icon nbtn" id="noticebtn" type="button" hidden data-i18n-title="notice.title" aria-label="notices"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 17V10a6 6 0 0 1 12 0v7l1.5 2h-15zM10 21h4"/></svg><span class="ndot" id="ndot" hidden></span></button>
+          <span class="version" id="version">C2 Cloud</span>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="titlebar">
+          <button class="icon" id="expand" type="button" hidden aria-label="expand"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg></button>
+          <span id="convtitle" class="convtitle" data-i18n="conv.newShort"></span>
+          <span id="convmeta" class="convmeta"></span>
+          <span class="grow"></span>
+          <button class="icon" id="daybtn" type="button" aria-label="light or dark"></button>
+          <button class="icon" id="termbtn" type="button" data-i18n-title="term.open" aria-label="terminal" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M7.5 9.5l3 2.5-3 2.5M12.5 15h4"/></svg></button>
+          <button class="icon" id="stepsbtn" type="button" data-i18n-title="steps.toggle" aria-label="steps" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+          <button class="icon" id="exportbtn" type="button" data-i18n-title="export.button" aria-label="export"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14"/></svg></button>
+          <button class="icon" id="newconv2" type="button" data-i18n-title="conv.newShort" aria-label="new"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V12"/><path d="M17.5 3.5l3 3L12 15l-3.5.5.5-3.5z"/></svg></button>
+          <button class="icon ptoggle" id="paneltoggle" type="button" data-i18n-title="panel.toggle" aria-label="panel"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/></svg><span id="panelbadge" class="badge"></span></button>
+        </header>
+        <div class="tabstrip" id="tabstrip" hidden></div>
+
+        <div class="chatview fresh" id="chatview">
+          <div id="findbar" class="findbar" hidden>
+            <input type="text" id="findq" data-i18n-ph="find.ph" spellcheck="false">
+            <span id="findn" class="findn"></span>
+            <button type="button" id="findprev" class="ghost small">↑</button>
+            <button type="button" id="findnext" class="ghost small">↓</button>
+            <button type="button" id="findclose" class="ghost small">×</button>
+          </div>
+          <div class="scroller" id="msgs"><div class="empty"><span class="cubeslot"></span><p data-i18n="chat.empty"></p></div></div>
+          <div class="bottom">
+            <button id="tobottom" class="tobottom" type="button" hidden>↓</button>
+            <button id="quotebtn" class="quotebtn" type="button" hidden data-i18n="quote.btn"></button>
+            <div id="locked" class="locked"><b data-i18n="locked.title"></b> <span id="lockwhy"></span></div>
+            <div id="asks" class="asks"></div>
+            <div id="rewind" class="rewind" hidden><span data-i18n="rewind.note"></span><label id="rwfiles" class="rwfiles" hidden><input type="checkbox" checked> <span></span></label><button type="button" id="rwonly" data-i18n="ckpt.only" hidden></button><button type="button" id="rwcancel" data-i18n="rewind.cancel"></button></div>
+            <details class="todos" id="todos" open hidden><summary></summary><ol></ol></details>
+            <div class="composer">
+              <div id="attachments" class="attachments"></div>
+              <textarea id="input" rows="1" data-i18n-ph="chat.placeholderShort"></textarea>
+              <div class="crow">
+                <button class="chip" id="attachbtn" type="button" data-i18n-title="attach.add" aria-label="attach"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+                <input type="file" id="attachfile" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
+                <button class="chip" id="folderchip" type="button" data-i18n-title="conn.root"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg><span id="foldername"></span></button>
+                <select id="model" class="chip" data-i18n-title="model.title">
+                  <option value="" data-i18n="model.default"></option>
+                  <option value="opus">Opus</option>
+                  <option value="sonnet">Sonnet</option>
+                  <option value="haiku">Haiku</option>
+                  <option value="fable" data-i18n="model.fable"></option>
+                </select>
+                <select id="effort" class="chip" data-i18n-title="effort.title">
+                  <option value="" data-i18n="effort.default"></option>
+                  <option value="low" data-i18n="effort.low"></option>
+                  <option value="medium" data-i18n="effort.medium"></option>
+                  <option value="high" data-i18n="effort.high"></option>
+                  <option value="xhigh" data-i18n="effort.xhigh"></option>
+                  <option value="max" data-i18n="effort.max"></option>
+                </select>
+                <select id="permmode" class="chip" data-i18n-title="pm.title" data-head="pm.title">
+                  <option value="manual" data-i18n="pm.manual" data-d="pm.manualD"></option>
+                  <option value="auto" data-i18n="pm.auto" data-d="pm.autoD"></option>
+                </select>
+                <button class="chip placechip" id="placechip" type="button" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path id="placeic" d="M7 18a4.5 4.5 0 0 1-.5-9 6 6 0 0 1 11.6 1.5A4 4 0 0 1 17 18z"/></svg><span id="placet"></span></button>
+                <button class="chip planchip" id="planchip" type="button" data-i18n-title="plan.chip"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l1.5 1.5L8 6M4 15l1.5 1.5L8 14M11 7.5h9M11 15.5h9"/></svg><span data-i18n="plan.chip"></span></button>
+                <button class="chip" id="refine" type="button" data-i18n-title="refine.title"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM5 17l.9 2.1L8 20l-2.1.9L5 23l-.9-2.1L2 20l2.1-.9z"/></svg><span data-i18n="refine.btn"></span></button>
+                <button class="chip undo" id="refineundo" type="button" hidden data-i18n="refine.undo"></button>
+                <span class="grow"></span>
+                <span id="ctxchip" class="ctxchip" hidden></span>
+                <span id="quickquota" class="quickquota"></span>
+                <span id="working" class="working" data-i18n="chat.working"></span>
+                <button id="halt" class="round stop" type="button" disabled data-i18n-title="chat.stop" aria-label="stop"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></svg></button>
+                <button id="send" class="round" type="button" data-i18n-title="chat.send" aria-label="send"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+              </div>
+            </div>
+            <div id="sessionbar" class="sessionbar"></div>
+          </div>
+        </div>
+
+        <div class="settings" id="settingsview">
+          <div class="snav" id="snav">
+            <button type="button" id="closesettings" class="back" data-i18n="nav.back"></button>
+          </div>
+          <div class="spane" id="spane"></div>
+        </div>
+        <div class="termview" id="termview" hidden>
+          <div class="termbar"><button type="button" id="termback" class="ghost small" data-i18n="term.back"></button><b id="termtitle"></b><span class="hint" data-i18n="term.hint"></span><span class="grow"></span><span id="termnote" class="termnote" hidden></span><button type="button" id="termend" class="ghost small danger" data-i18n="term.end"></button></div>
+          <div class="termhost" id="termhost"></div>
+        </div>
+      </main>
+
+      <aside class="panel" id="panel" hidden>
+        <div class="pgrip" id="pgrip"></div>
+        <div class="ptabs">
+          <button type="button" data-ptab="info"><span data-i18n="panel.info"></span></button>
+          <button type="button" data-ptab="files"><span data-i18n="panel.files"></span></button>
+          <button type="button" data-ptab="changes"><span data-i18n="panel.changes"></span><span class="n" id="pn-changes"></span></button>
+          <button type="button" data-ptab="output"><span data-i18n="panel.output"></span><span class="n" id="pn-output"></span></button>
+          <span class="grow"></span>
+          <button class="icon" id="panelfloat" type="button" aria-label="float"></button>
+          <button class="icon" id="panelclose" type="button" data-i18n-title="panel.close" aria-label="close">×</button>
+        </div>
+        <div class="pbody" id="pbody"></div>
+        <div class="pgripb" id="pgripb"></div>
+      </aside>
+    </div>
+    <script src="i18n.js"></script>
+    <script src="privacy.js"></script>
+    <script src="app.js"></script>
+    <script src="cli.js"></script>
+    <script src="panel.js"></script>
+    <script src="local.js"></script>
+    <script src="cards.js"></script>
+    <script src="export.js"></script>
+    <script src="accounts.js"></script>
+    <script src="billing.js"></script>
+    <script src="vendor/xterm.js"></script>
+    <script src="vendor/addon-fit.js"></script>
+    <script src="term.js"></script>
+    <script src="bridge.js"></script>
+  </body>
+</html>

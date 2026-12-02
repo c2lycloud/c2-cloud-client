@@ -1,0 +1,46 @@
+[package]
+name = "c2ly-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# The headless client core: connection + protocol + the device host that executes the
+# server's reverse RPC locally. Keep all networking/crypto/exec here, never in the UI.
+[dependencies]
+c2ly-protocol = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+base64 = "0.22"
+# M6: WSS client with cert-pinning against a self-signed server (rustls 0.22 to match
+# tokio-tungstenite 0.21's connector).
+tokio-rustls = "0.25"
+rustls = "0.22"
+# The server's proof at login is checked against its pinned certificate's key.
+webpki = { package = "rustls-webpki", version = "0.102", default-features = false, features = ["ring", "std"] }
+sha2 = "0.10"
+# Claude Code hook matchers.
+regex = { version = "1", default-features = false, features = ["std", "unicode"] }
+# Grep/Glob on the device: gitignore-aware walking and file globs.
+ignore = "0.4"
+globset = "0.4"
+# M11: downloading a verified update.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+encoding_rs = "0.8"
+
+# M4: device key stored in the OS keychain. Native backend per platform.
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["linux-native"] }
+
+[dev-dependencies]
+rcgen = "0.13"
+ring = "0.17"

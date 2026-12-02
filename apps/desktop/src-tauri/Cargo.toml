@@ -1,0 +1,27 @@
+[package]
+name = "c2ly-desktop"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "C2 Cloud: your Claude Code in your own cloud workspace"
+
+# M5: a thin Tauri v2 shell. All real logic stays in c2ly-core; this crate only turns
+# the UI's "connect" into a core call and streams the core's log lines back as events.
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+serde_json = { workspace = true }
+
+[dependencies]
+# macOS: a window the desktop blurs through (the glass look, tauri.macos.conf.json).
+tauri = { version = "2", features = ["macos-private-api"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+c2ly-core = { workspace = true }
+c2ly-protocol = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+base64 = "0.22"
+sha2 = "0.10"
+serde = { workspace = true }
+serde_json = { workspace = true }

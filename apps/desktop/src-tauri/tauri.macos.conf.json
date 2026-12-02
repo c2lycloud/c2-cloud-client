@@ -1,0 +1,21 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "C2 Cloud",
+        "width": 1180,
+        "height": 780,
+        "minWidth": 560,
+        "minHeight": 420,
+        "transparent": true,
+        "windowEffects": {
+          "effects": [
+            "underWindowBackground"
+          ],
+          "state": "followsWindowActiveState"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,64 @@
+{
+  "name": "c2ly",
+  "displayName": "C2 Cloud",
+  "description": "The C2 Cloud assistant in VS Code: the same conversation as the C2 Cloud desktop app, in a side bar.",
+  "version": "0.1.0",
+  "publisher": "c2ly",
+  "license": "Apache-2.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Programming Languages"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "c2ly",
+          "title": "C2 Cloud",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "c2ly": [
+        {
+          "type": "webview",
+          "id": "c2ly.chat",
+          "name": "C2 Cloud",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "c2ly.open",
+        "title": "C2 Cloud: Open",
+        "category": "C2 Cloud"
+      },
+      {
+        "command": "c2ly.new",
+        "title": "C2 Cloud: New conversation",
+        "category": "C2 Cloud"
+      }
+    ]
+  },
+  "scripts": {
+    "sync": "sh scripts/sync-ui.sh",
+    "package": "sh scripts/sync-ui.sh && npx --yes @vscode/vsce package --allow-missing-repository"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true,
+      "description": "C2 Cloud works through the C2 Cloud desktop app; the workspace's trust does not change what it may do."
+    },
+    "virtualWorkspaces": {
+      "supported": true
+    }
+  }
+}
