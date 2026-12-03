@@ -1,22 +1,157 @@
 //! A local bridge for other front ends on this computer, such as the VS Code extension:
-//! a WebSocket server on 127.0.0.1 whose port and token are in `bridge.json` beside the
-//! app's settings (readable by this user only). A client sends the same `invoke` calls
-//! the window makes; the window runs them (ui/bridge.js), with its own identity,
-//! connection and settings, and the answers go back. Every event the window gets is
-//! sent to the clients too, and a new client first gets the latest state events.
+//! a WebSocket server on 127.0.0.1 whose port and pairing token are in `bridge.json`
+//! beside the app's settings (readable by this user only).
+//!
+//! The token in bridge.json only lets a program ask to be paired: the window asks the
+//! owner ("<name> wants to connect"), and on a yes the program gets a key of its own,
+//! kept here as a SHA-256 only (`bridge-clients.json`), with the scope it asked for.
+//! Afterwards it signs in with that key. The owner sees the paired programs in the
+//! settings and can remove any one, which also ends its connection.
+//!
+//! What a paired program may do is checked here, before the window runs anything:
+//! - `normal` (any program by default): conversations, cloud files, reading state;
+//!   deleting, exporting, changing Claude's settings and the like wait for the owner's
+//!   yes in the window, each time; everything else is refused.
+//! - `full` (the VS Code extension, which shows the whole interface): what the window
+//!   does, but for what only the window may do: the server address and fingerprint,
+//!   the safety switches, answering an action Claude asks the owner to allow, moving
+//!   the account, Claude's sign-in, installing updates, and the bridge itself.
+//!
+//! Calls that pass run in the window (ui/bridge.js), with its identity, connection and
+//! settings, and the answers go back. Every event the window gets is sent to the
+//! clients too, and a new client first gets the latest state events.
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
-static CLIENTS: Mutex<Vec<(u64, mpsc::UnboundedSender<String>)>> = Mutex::new(Vec::new());
+/// A connected program: its connection number, the paired program it signed in as, and
+/// where its messages go.
+struct Client {
+    conn: u64,
+    program: String,
+    tx: mpsc::UnboundedSender<String>,
+}
+
+static CLIENTS: Mutex<Vec<Client>> = Mutex::new(Vec::new());
 static LAST: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
 static TOKEN: Mutex<String> = Mutex::new(String::new());
+static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Questions waiting for the owner in the window (pairing, a sensitive call).
+static ASKS: Mutex<Option<HashMap<u64, oneshot::Sender<bool>>>> = Mutex::new(None);
+static NEXT_ASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// Events whose latest payload a new client needs to show the state as it is.
 const STATE_EVENTS: [&str; 5] = ["c2ly-status", "c2ly-member", "c2ly-endpoint", "c2ly-policy", "c2ly-usage"];
+/// How long the owner has to answer a question in the window.
+const ASK_SECS: u64 = 120;
+/// Paired programs kept at most.
+const PROGRAMS_MAX: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Normal,
+    Full,
+}
+
+impl Scope {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "normal" => Some(Self::Normal),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// What happens to a call.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    /// The owner is asked in the window first; the text names the request.
+    Ask(String),
+    Deny,
+}
+
+/// Commands of the window no bridge client may call: they change where the app
+/// connects, its safety switches, its updates, or the bridge itself.
+const WINDOW_ONLY_CMDS: &[&str] = &[
+    "start", "set_consent", "set_consent_deny", "set_writes_in_folder", "set_network", "set_hooks", "set_folders",
+    "set_mcp", "import_mcp", "set_keep_running", "set_member_name", "consent_reply", "apply_update", "installer_code",
+    "quit_app", "vscode_install", "bridge_reply", "bridge_answer", "bridge_programs", "bridge_forget",
+];
+/// Requests to the server only the window may send: moving the account, Claude's
+/// sign-in, pairing a phone, and the link's own.
+const WINDOW_ONLY_MSGS: &[&str] = &[
+    "transfer_start", "account_login", "account_code", "account_logout", "account_token", "account_token_login",
+    "mobile_pair", "hello", "proof", "node_hello", "node_response", "node_stats", "echo",
+];
+/// A `normal` program's own commands (beside `control`).
+const NORMAL_CMDS: &[&str] = &["chat_send", "chat_stop", "chat_list", "chat_history", "is_running", "__version", "__prefs"];
+/// Requests a `normal` program sends freely.
+const NORMAL_MSGS: &[&str] = &[
+    "chat_list", "chat_send", "chat_stop", "chat_answer", "chat_rewind", "chat_history", "chat_export", "chat_transcript",
+    "chat_search", "chat_rename", "chat_archive", "chat_refine", "file_put", "file_cancel", "file_list", "file_get",
+    "cloud_undo", "sub_get", "account_get", "settings_get", "instructions_get", "memory_get", "plugins_get", "cloud_get",
+    "limit_resets", "ticket_list", "ticket_get", "shop_get", "term_open", "term_input", "term_resize", "term_close",
+    "term_list", "report", "account_ask",
+];
+/// Requests a `normal` program sends only after the owner's yes, each time.
+const ASK_MSGS: &[&str] = &[
+    "chat_delete", "chat_share", "file_remove", "export_mine", "shell_run", "settings_set", "instructions_set",
+    "memory_set", "plugin_install", "plugin_remove", "sub_renew", "invoice_open", "limit_reset_use", "ticket_new",
+    "ticket_reply", "ticket_close", "redeem_card", "redeem_month", "shop_order",
+];
+
+/// Whether a program of `scope` may make the call `cmd` with `args`.
+pub fn verdict(scope: Scope, cmd: &str, args: &Value) -> Verdict {
+    if WINDOW_ONLY_CMDS.contains(&cmd) {
+        return Verdict::Deny;
+    }
+    let msg = (cmd == "control").then(|| args["msg"]["t"].as_str().unwrap_or(""));
+    if let Some(t) = msg {
+        if WINDOW_ONLY_MSGS.contains(&t) || t.is_empty() {
+            return Verdict::Deny;
+        }
+    }
+    match scope {
+        Scope::Full => Verdict::Allow,
+        Scope::Normal => match msg {
+            Some(t) if NORMAL_MSGS.contains(&t) => Verdict::Allow,
+            Some(t) if ASK_MSGS.contains(&t) => Verdict::Ask(describe(t, &args["msg"])),
+            Some(_) => Verdict::Deny,
+            None if NORMAL_CMDS.contains(&cmd) => Verdict::Allow,
+            None => Verdict::Deny,
+        },
+    }
+}
+
+/// The request as the owner is asked about it: its type, and what it names.
+fn describe(t: &str, msg: &Value) -> String {
+    let detail = ["session", "path", "id", "command", "ticket", "plan"]
+        .iter()
+        .find_map(|k| match &msg[*k] {
+            Value::String(s) if !s.is_empty() => Some(s.chars().take(120).collect::<String>()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+    match detail {
+        Some(d) => format!("{t} {d}"),
+        None => t.to_string(),
+    }
+}
 
 /// Emit an event to the window, and to every bridge client.
 pub fn emit<P: serde::Serialize + Clone>(app: &AppHandle, name: &str, payload: P) {
@@ -28,46 +163,168 @@ pub fn emit<P: serde::Serialize + Clone>(app: &AppHandle, name: &str, payload: P
         last.push((name.to_string(), v.clone()));
     }
     let msg = json!({ "t": "event", "name": name, "payload": v }).to_string();
-    CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, tx)| tx.send(msg.clone()).is_ok());
+    CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.tx.send(msg.clone()).is_ok());
 }
 
 /// The window's answer to a client's call.
-pub fn reply(client: u64, id: u64, ok: bool, value: Value) {
+pub fn reply(conn: u64, id: u64, ok: bool, value: Value) {
     let clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, tx)) = clients.iter().find(|(c, _)| *c == client) {
-        let _ = tx.send(json!({ "t": "reply", "id": id, "ok": ok, "value": value }).to_string());
+    if let Some(c) = clients.iter().find(|c| c.conn == conn) {
+        let _ = c.tx.send(json!({ "t": "reply", "id": id, "ok": ok, "value": value }).to_string());
     }
 }
 
-/// 256 random bits, from the OS-seeded keys of the standard hasher.
-fn token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    (0..4u64)
-        .map(|i| {
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u64(i);
-            format!("{:016x}", h.finish())
-        })
-        .collect()
+/// The owner's answer to a question the bridge asked in the window.
+pub fn answer(ask: u64, allow: bool) {
+    if let Some(tx) = ASKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).remove(&ask) {
+        let _ = tx.send(allow);
+    }
 }
+
+/// 256 random bits from the OS, as 64 hex characters.
+fn random_hex() -> String {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD.decode(c2ly_protocol::crypto::random_nonce()).unwrap_or_default();
+    hex(&raw)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn key_hash(key: &str) -> String {
+    hex(&Sha256::digest(key.as_bytes()))
+}
+
+// ---- paired programs (bridge-clients.json) ---------------------------------------------
+
+fn programs_path() -> Option<PathBuf> {
+    DIR.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|d| d.join("bridge-clients.json"))
+}
+
+fn load_programs() -> Vec<Value> {
+    programs_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_programs(list: &[Value]) {
+    let Some(path) = programs_path() else { return };
+    write_private(&path, &Value::Array(list.to_vec()).to_string());
+}
+
+/// Write a file only this user can read (on Unix; on Windows the user's own AppData).
+fn write_private(path: &std::path::Path, body: &str) {
+    let tmp = path.with_extension("tmp");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(&tmp);
+        let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) else { return };
+        if f.write_all(body.as_bytes()).is_err() {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    if std::fs::write(&tmp, body).is_err() {
+        return;
+    }
+    let _ = std::fs::rename(&tmp, path);
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// The paired program a key belongs to: (its id, name, scope); its last use is noted.
+fn program_of(key: &str) -> Option<(String, String, Scope)> {
+    let h = key_hash(key);
+    let mut list = load_programs();
+    let p = list.iter_mut().find(|p| p["key"].as_str() == Some(h.as_str()))?;
+    p["last"] = json!(now());
+    let found = (
+        p["id"].as_str()?.to_string(),
+        p["name"].as_str().unwrap_or("").to_string(),
+        Scope::parse(p["scope"].as_str().unwrap_or(""))?,
+    );
+    save_programs(&list);
+    Some(found)
+}
+
+/// Keep a new paired program; its key is kept as a hash only. Returns its id.
+fn add_program(name: &str, scope: Scope, key: &str) -> String {
+    let id = random_hex()[..12].to_string();
+    let mut list = load_programs();
+    while list.len() >= PROGRAMS_MAX {
+        // The one unused the longest makes room.
+        let oldest = list.iter().enumerate().min_by_key(|(_, p)| p["last"].as_i64().unwrap_or(0)).map(|(i, _)| i).unwrap_or(0);
+        list.remove(oldest);
+    }
+    list.push(json!({ "id": id, "name": name, "scope": scope.name(), "key": key_hash(key), "added": now(), "last": now() }));
+    save_programs(&list);
+    id
+}
+
+/// The paired programs, for the settings (no keys), and whether each is connected.
+pub fn programs() -> Value {
+    let online: Vec<String> = CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|c| c.program.clone()).collect();
+    Value::Array(
+        load_programs()
+            .into_iter()
+            .map(|p| {
+                let id = p["id"].as_str().unwrap_or("").to_string();
+                json!({ "id": id, "name": p["name"], "scope": p["scope"], "added": p["added"], "last": p["last"], "online": online.contains(&id) })
+            })
+            .collect(),
+    )
+}
+
+/// Remove a paired program: its key stops working and its connections end.
+pub fn forget(id: &str) {
+    let mut list = load_programs();
+    list.retain(|p| p["id"].as_str() != Some(id));
+    save_programs(&list);
+    // Dropping the sender ends the connection's writer, and so the connection.
+    CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.program != id);
+}
+
+// ---- asking the owner -----------------------------------------------------------------
+
+/// Ask the owner in the window; no window, no answer in time or a no is a no.
+async fn ask_owner(app: &AppHandle, what: Value) -> bool {
+    let Some(w) = app.get_webview_window("main") else { return false };
+    let id = NEXT_ASK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (tx, rx) = oneshot::channel();
+    ASKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, tx);
+    let mut q = what;
+    q["ask"] = json!(id);
+    q["secs"] = json!(ASK_SECS);
+    let lit = serde_json::to_string(&q.to_string()).unwrap_or_default();
+    let _ = w.show();
+    let _ = w.set_focus();
+    let _ = w.eval(format!("window.__bridgeAsk && window.__bridgeAsk(JSON.parse({lit}))"));
+    let got = tokio::time::timeout(Duration::from_secs(ASK_SECS + 5), rx).await;
+    ASKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).remove(&id);
+    matches!(got, Ok(Ok(true)))
+}
+
+// ---- the server -----------------------------------------------------------------------
 
 /// Listen on a free loopback port and write bridge.json.
 pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await else { return };
         let Ok(addr) = listener.local_addr() else { return };
-        let tok = token();
+        let tok = random_hex();
         *TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = tok.clone();
         if let Ok(dir) = app.path().app_config_dir() {
             let _ = std::fs::create_dir_all(&dir);
-            let path = dir.join("bridge.json");
-            let body = json!({ "port": addr.port(), "token": tok, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") });
-            let _ = std::fs::write(&path, body.to_string());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
+            *DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
+            // `bridge: 2`: the token only pairs; calls need the program's own key.
+            let body = json!({ "port": addr.port(), "token": tok, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION"), "bridge": 2 });
+            write_private(&dir.join("bridge.json"), &body.to_string());
         }
         let mut next = 0u64;
         while let Ok((stream, _)) = listener.accept().await {
@@ -77,51 +334,207 @@ pub fn start(app: AppHandle) {
     });
 }
 
-async fn serve(app: AppHandle, id: u64, stream: tokio::net::TcpStream) {
+fn text(v: Value) -> Message {
+    Message::Text(v.to_string())
+}
+
+/// The first message: a known program's key (`hello`), or a pairing request with the
+/// token of bridge.json (`pair`). Returns (program id, scope), having answered it.
+async fn sign_in<S, R>(app: &AppHandle, out: &mut S, inp: &mut R, first: &Value) -> Option<(String, Scope)>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    match first["t"].as_str() {
+        Some("hello") => {
+            let Some((id, _name, scope)) = first["key"].as_str().filter(|k| !k.is_empty()).and_then(program_of) else {
+                let why = if first["token"].is_string() { "pair first: this app needs a key of its own (see bridge.json `bridge: 2`)" } else { "unknown key: pair again" };
+                let _ = out.send(text(json!({ "t": "error", "error": why }))).await;
+                return None;
+            };
+            Some((id, scope))
+        }
+        Some("pair") => {
+            let expected = TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if expected.is_empty() || first["token"].as_str() != Some(expected.as_str()) {
+                let _ = out.send(text(json!({ "t": "error", "error": "wrong token" }))).await;
+                return None;
+            }
+            let name: String = first["name"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(60).collect();
+            let scope = Scope::parse(first["scope"].as_str().unwrap_or("normal"));
+            let (Some(scope), false) = (scope, name.is_empty()) else {
+                let _ = out.send(text(json!({ "t": "error", "error": "pair needs a name and a scope (normal or full)" }))).await;
+                return None;
+            };
+            // While the owner decides, the link is read on (its pings answered), and a
+            // program that goes away ends the wait.
+            let asked = ask_owner(app, json!({ "kind": "pair", "name": name, "scope": scope.name() }));
+            let gone = async { while let Some(Ok(_)) = inp.next().await {} };
+            let allowed = tokio::select! {
+                yes = asked => yes,
+                _ = gone => return None,
+            };
+            if !allowed {
+                let _ = out.send(text(json!({ "t": "error", "error": "the owner did not allow this app" }))).await;
+                return None;
+            }
+            let key = random_hex();
+            let id = add_program(&name, scope, &key);
+            let _ = out.send(text(json!({ "t": "paired", "key": key, "scope": scope.name() }))).await;
+            Some((id, scope))
+        }
+        _ => None,
+    }
+}
+
+async fn serve(app: AppHandle, conn: u64, stream: tokio::net::TcpStream) {
     let Ok(ws) = tokio_tungstenite::accept_async(stream).await else { return };
     let (mut out, mut inp) = ws.split();
-    // The token first, or nothing.
-    let hello = match inp.next().await {
-        Some(Ok(Message::Text(t))) => t,
+    let first = match tokio::time::timeout(Duration::from_secs(10), inp.next()).await {
+        Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Value>(&t).unwrap_or(Value::Null),
         _ => return,
     };
-    let v: Value = serde_json::from_str(&hello).unwrap_or(Value::Null);
-    let expected = TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if v["t"] != "hello" || expected.is_empty() || v["token"].as_str() != Some(expected.as_str()) {
+    let Some((program, scope)) = sign_in(&app, &mut out, &mut inp, &first).await else {
         let _ = out.send(Message::Close(None)).await;
         return;
-    }
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).push((id, tx.clone()));
+    CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).push(Client { conn, program: program.clone(), tx: tx.clone() });
     let state: Vec<Value> = LAST
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(n, p)| json!({ "name": n, "payload": p }))
         .collect();
-    let _ = tx.send(json!({ "t": "hello", "version": env!("CARGO_PKG_VERSION"), "state": state }).to_string());
+    let _ = tx.send(json!({ "t": "hello", "version": env!("CARGO_PKG_VERSION"), "scope": scope.name(), "state": state }).to_string());
+    drop(tx);
     let writer = tauri::async_runtime::spawn(async move {
         while let Some(m) = rx.recv().await {
             if out.send(Message::Text(m)).await.is_err() {
                 break;
             }
         }
+        let _ = out.send(Message::Close(None)).await;
     });
-    while let Some(Ok(m)) = inp.next().await {
+    let name = load_programs().into_iter().find(|p| p["id"].as_str() == Some(program.as_str())).and_then(|p| p["name"].as_str().map(str::to_string)).unwrap_or_default();
+    loop {
+        let m = tokio::select! {
+            m = inp.next() => m,
+            _ = closed(conn) => break,
+        };
+        let Some(Ok(m)) = m else { break };
         let Message::Text(t) = m else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
         if v["t"] != "invoke" {
             continue;
         }
-        let call = json!({ "client": id, "id": v["id"], "cmd": v["cmd"], "args": v["args"] });
-        match app.get_webview_window("main") {
-            Some(w) => {
-                let lit = serde_json::to_string(&call.to_string()).unwrap_or_default();
-                let _ = w.eval(format!("window.__bridgeInvoke && window.__bridgeInvoke(JSON.parse({lit}))"));
+        let id = v["id"].as_u64().unwrap_or(0);
+        let cmd = v["cmd"].as_str().unwrap_or("").to_string();
+        let args = if v["args"].is_object() { v["args"].clone() } else { json!({}) };
+        match verdict(scope, &cmd, &args) {
+            Verdict::Allow => run(&app, conn, id, &cmd, args),
+            Verdict::Deny => {
+                reply(conn, id, false, json!(format!("not allowed over the bridge: {cmd}; do this in the C2 Cloud window")));
             }
-            None => reply(id, v["id"].as_u64().unwrap_or(0), false, json!("the C2 window is not open")),
+            Verdict::Ask(what) => {
+                // Asked in a task of its own, so the program's other calls go on meanwhile.
+                let (app2, cmd2) = (app.clone(), cmd.clone());
+                let q = json!({ "kind": "call", "name": name, "what": what });
+                tauri::async_runtime::spawn(async move {
+                    if ask_owner(&app2, q).await {
+                        run(&app2, conn, id, &cmd2, args);
+                    } else {
+                        reply(conn, id, false, json!("the owner did not allow this"));
+                    }
+                });
+            }
         }
     }
-    CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(c, _)| *c != id);
+    CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.conn != conn);
     writer.abort();
+}
+
+/// Resolves once the connection was removed (its program forgotten).
+async fn closed(conn: u64) {
+    loop {
+        if !CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.conn == conn) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Hand a call that passed to the window.
+fn run(app: &AppHandle, conn: u64, id: u64, cmd: &str, args: Value) {
+    let call = json!({ "client": conn, "id": id, "cmd": cmd, "args": args });
+    match app.get_webview_window("main") {
+        Some(w) => {
+            let lit = serde_json::to_string(&call.to_string()).unwrap_or_default();
+            let _ = w.eval(format!("window.__bridgeInvoke && window.__bridgeInvoke(JSON.parse({lit}))"));
+        }
+        None => reply(conn, id, false, json!("the C2 window is not open")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctl(t: &str) -> Value {
+        json!({ "msg": { "t": t, "session": "s1" } })
+    }
+
+    #[test]
+    fn a_normal_program_chats_but_asks_or_is_refused_for_the_rest() {
+        assert_eq!(verdict(Scope::Normal, "chat_send", &json!({ "text": "hi" })), Verdict::Allow);
+        assert_eq!(verdict(Scope::Normal, "control", &ctl("chat_list")), Verdict::Allow);
+        assert_eq!(verdict(Scope::Normal, "control", &ctl("file_get")), Verdict::Allow);
+        assert_eq!(verdict(Scope::Normal, "control", &ctl("chat_delete")), Verdict::Ask("chat_delete s1".into()));
+        assert!(matches!(verdict(Scope::Normal, "control", &ctl("settings_set")), Verdict::Ask(_)));
+        for t in ["chat_delete_all", "transfer_start", "account_logout", "conv_stored", "mobile_pair", "import_chunk", "made_up"] {
+            assert_eq!(verdict(Scope::Normal, "control", &ctl(t)), Verdict::Deny, "{t}");
+        }
+        for c in ["run_shell", "file_read", "read_text", "consent_reply", "start", "set_consent", "list_dir", "__recent", "bridge_forget"] {
+            assert_eq!(verdict(Scope::Normal, c, &json!({})), Verdict::Deny, "{c}");
+        }
+    }
+
+    #[test]
+    fn a_full_program_does_what_the_window_does_but_the_window_only_part() {
+        for c in ["run_shell", "list_dir", "file_read", "conv_begin", "__recent", "pause"] {
+            assert_eq!(verdict(Scope::Full, c, &json!({})), Verdict::Allow, "{c}");
+        }
+        assert_eq!(verdict(Scope::Full, "control", &ctl("chat_delete_all")), Verdict::Allow);
+        for c in ["start", "consent_reply", "set_consent", "set_network", "set_folders", "set_mcp", "apply_update", "bridge_reply", "bridge_forget", "vscode_install"] {
+            assert_eq!(verdict(Scope::Full, c, &json!({})), Verdict::Deny, "{c}");
+        }
+        for t in ["transfer_start", "account_login", "account_token", "mobile_pair", "hello", ""] {
+            assert_eq!(verdict(Scope::Full, "control", &ctl(t)), Verdict::Deny, "{t:?}");
+        }
+        // A control call with no message type is refused, whatever the scope.
+        assert_eq!(verdict(Scope::Full, "control", &json!({})), Verdict::Deny);
+    }
+
+    #[test]
+    fn the_asked_request_names_what_it_touches() {
+        assert_eq!(describe("file_remove", &json!({ "t": "file_remove", "id": "", "path": "a/b.txt" })), "file_remove a/b.txt");
+        assert_eq!(describe("ticket_close", &json!({ "ticket": 7 })), "ticket_close 7");
+        assert_eq!(describe("export_mine", &json!({ "work": true })), "export_mine");
+    }
+
+    #[test]
+    fn keys_are_kept_as_hashes_and_found_again() {
+        let dir = std::env::temp_dir().join(format!("c2-bridge-test-{}", random_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        *DIR.lock().unwrap() = Some(dir.clone());
+        let key = random_hex();
+        let id = add_program("Test app", Scope::Normal, &key);
+        let stored = std::fs::read_to_string(dir.join("bridge-clients.json")).unwrap();
+        assert!(!stored.contains(&key), "the key itself is not kept");
+        assert_eq!(program_of(&key).map(|p| (p.0, p.2)), Some((id.clone(), Scope::Normal)));
+        assert!(program_of(&random_hex()).is_none());
+        forget(&id);
+        assert!(program_of(&key).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

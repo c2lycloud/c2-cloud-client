@@ -1,0 +1,208 @@
+# 协议：连接和登录
+
+本页讲方式 B（直接连服务器）的底层：怎么连、帧长什么样、怎么登录。登录之后有哪些消息见 [messages.md](messages.md)。
+
+## 1. 连接地址
+
+服务器有两个入口，都是 WebSocket over TLS：
+
+| 入口 | 地址 | 说明 |
+|---|---|---|
+| 主入口 | `wss://<服务器>:8443` | 服务器自签证书，**按指纹固定**，不看域名、不看 CA |
+| 备用入口 | `wss://<域名>/link`（443 端口） | 给只放行 443 的网络（公司、学校）。外层是域名的公开证书，见下文 |
+
+地址和指纹都在完整加入文字 `c2ly1.…` 里（`u`、`p`、`a` 三个字段，见 [concepts.md](concepts.md#加入码)）。
+登录成功后服务器还会推一条 `Endpoint{url, pin, alt}`，地址变了时以它为准，保存下来下次用。
+
+### 证书固定
+
+- 指纹 = 服务器证书（叶子证书 DER 原始字节）的 **SHA-256**，64 个小写十六进制字符。
+  给你的指纹如果带冒号或是大写，去掉冒号、转小写再比较。
+- TLS 握手时**关掉 CA 和主机名校验，改为比较指纹**；指纹不一致就立刻断开。TLS 1.2 / 1.3 都可以。
+- 服务器证书长期不变（重启也不变）。真要换证书时我们会提前通知，并通过 `Endpoint.pin` 下发新指纹。
+
+Python 示例：
+
+```python
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE          # 不用 CA，下面自己核对指纹
+ws = await websockets.connect(url, ssl=ctx, max_size=None)
+der = ws.transport.get_extra_info("ssl_object").getpeercert(binary_form=True)
+if hashlib.sha256(der).hexdigest() != pin:
+    raise SystemExit("证书指纹不对，拒绝连接")
+```
+
+> 先连上再核对指纹是可以的：核对通过之前，不要发送任何东西。
+
+### 备用入口（443）
+
+只有主入口连不上时才需要。两种用法：
+
+1. **推荐：** 连 `wss://<域名>/link?tls=1`（外层用正常的公开证书校验）。连上后把这条 WebSocket 当成字节流：
+   你发出的每个**二进制消息**都是字节流的一段，收到的二进制消息按顺序拼起来是对面的字节流。
+   在这条字节流上**再做一次 TLS**（SNI 写 `link.c2ly`，用上面的指纹固定），然后在里面再走一次 WebSocket 握手
+   （`ws://link.c2ly/link`），之后就和主入口完全一样了。这样中间的代理只能看到加密数据。
+2. 不加 `?tls=1`：外层 WebSocket 直接就是协议连接，只靠域名的公开证书保护，中间的代理（以及任何拿到该域名证书的人）
+   能看到明文。登录签名仍然要用 v2（用加入码里的指纹）。**不推荐**，以后可能关掉。
+
+官方客户端的做法：先单独试主入口 4 秒，连不上再两个入口同时试，先连上的赢；上次是 443 赢就先试 443，网络变化后重置。
+
+## 2. 帧格式
+
+- 只用 WebSocket **二进制帧**。文本帧会被忽略。
+- 每个二进制帧 = **1 个字节的通道号** + **JSON 内容**（UTF-8）：
+
+  | 第一个字节 | 含义 |
+  |---|---|
+  | `0x00` | 控制通道 |
+  | `0x01` | 设备通道 |
+  | `0x80` 位为 1 | 后面的内容是 raw deflate 压缩（RFC 1951，无 zlib 头），通道号是低 7 位 |
+
+- **压缩是可选的。** 你在 `Hello` 里写 `"zip": true`，服务器在 `Welcome` 里回 `"zip": true` 之后，
+  服务器会把 1 KB 以上、压缩后更小的帧压缩发送。不写 `zip` 就永远收不到压缩帧。
+  你发给服务器的帧可以压缩也可以不压缩（登录之后），服务器都认。解压后最大 64 MiB。
+- JSON 都是对象，用字段 `"t"` 区分类型，值是 snake_case，例如 `{"t":"chat_send","text":"你好"}`。
+- 服务器不认识的字段会忽略；服务器回给你的消息里也可能出现文档里没写的新字段，**请忽略不认识的字段和类型**（见 [compatibility.md](compatibility.md)）。
+
+### 心跳
+
+服务器每 15 秒发一次 WebSocket ping，45 秒什么都没收到就断开。标准 WebSocket 库会自动回 pong，
+你不需要自己写心跳。你自己也可以发 ping 来尽早发现断线。
+
+## 3. 设备密钥
+
+- 算法：**Ed25519**。私钥 32 字节种子由客户端自己生成，**永远不离开本机**。
+- `public_key` = 公钥 32 字节的**标准 base64**（带 `=` 填充）。
+- `device_id` = 公钥 32 字节的**小写十六进制**（64 字符）。服务器会核对两者一致。
+- 签名结果用标准 base64。
+
+一台电脑一个密钥。同一台电脑想登录两个账号，就用两个密钥（官方客户端叫 profile）。
+
+## 4. 登录握手
+
+```
+客户端                                      服务器
+  |  hello {proto, device_id, public_key,     |
+  |         invite?, name?, zip?, server_nonce,|
+  |         takeover?, member_name?}          |
+  | ----------------------------------------> |
+  |                challenge {nonce, cert?, proof?}
+  | <---------------------------------------- |
+  |  （可选）核对 cert 和 proof                 |
+  |  proof {signature}                        |
+  | ----------------------------------------> |
+  |          welcome {proto, server, session_id, member, zip}
+  |       或 error {message}，然后断开          |
+  | <---------------------------------------- |
+```
+
+每一步服务器最多等 **20 秒**。登录前每帧不能超过 64 KB、不能压缩、只能走控制通道，否则直接断开。
+
+### 4.1 Hello
+
+```json
+{
+  "t": "hello",
+  "proto": 2,
+  "device_id": "3f1c…（64 位十六进制）",
+  "public_key": "Pxw…=",
+  "invite": "ABCD-EFGH",
+  "name": "小王的 MacBook",
+  "zip": true,
+  "server_nonce": "（32 个随机字节的 base64）"
+}
+```
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `proto` | 是 | 必须是 `2`，不一致直接拒绝 |
+| `device_id` | 是 | 见上 |
+| `public_key` | 是 | 见上 |
+| `invite` | 首次 | 只在设备还没注册时需要。填短码（`ABCD-EFGH`），**不要**填整段 `c2ly1.…`：请先自己解出 `c` 字段 |
+| `name` | 否 | 这台电脑的名字，管理员后台显示用，最多 64 字符 |
+| `zip` | 否 | 你能读压缩帧就写 `true` |
+| `server_nonce` | 建议 | 1–128 字符的随机串。写了，服务器会在 Challenge 里证明自己的身份 |
+| `takeover` | 否 | 用户**亲手**点连接时写 `true`，自动重连时不要写。见下文「第二台电脑」 |
+| `member_name` | 否 | 只在用座位卡开新账号时用：新账号的名字，最多 40 字符 |
+
+### 4.2 Challenge
+
+```json
+{"t": "challenge", "nonce": "（base64）", "cert": "（base64 DER）", "proof": "（base64）"}
+```
+
+`cert` 和 `proof` 只在你发了 `server_nonce` 时才有。核对方法（可选，但建议做；走备用入口时尤其有用）：
+
+1. `sha256(base64decode(cert))` 必须等于你固定的指纹；
+2. 用 `cert` 里的公钥（ECDSA P-256）验证 `proof`（ASN.1 DER 格式，SHA-256），被签的内容是：
+
+   ```
+   "c2ly server proof v1" + "\0" + server_nonce + "\0" + device_id
+   ```
+
+### 4.3 Proof
+
+用设备私钥对下面这串字节签名（v2）：
+
+```
+"c2ly login v2" + "\0" + pin + "\0" + nonce + "\0" + device_id
+```
+
+- `pin`：你固定的证书指纹，小写、无冒号。
+- `nonce`：Challenge 里的 `nonce` 原样（base64 字符串本身，**不要**先解码）。
+- `\0` 是一个零字节。
+
+```json
+{"t": "proof", "signature": "（base64 的 64 字节 Ed25519 签名）"}
+```
+
+把证书指纹签进去，是为了防止一个假服务器把真服务器的挑战转给你签：那样签出来的指纹是假服务器的，真服务器不认。
+
+> **旧方式 v1**：直接对 `nonce` 字符串的字节签名。目前服务器仍然接受，但已计划关闭（关闭后会回
+> `signature verification failed (this server needs C2 Cloud 0.1.47 or later)`）。新客户端请只用 v2。
+
+### 4.4 Welcome
+
+```json
+{"t": "welcome", "proto": 2, "server": "c2ly-rs", "session_id": "…", "member": "张三", "zip": true}
+```
+
+`session_id` 是这次连接的编号，不是对话 ID。`zip: true` 表示从下一帧起服务器可能发压缩帧。
+
+登录失败时收到 `{"t": "error", "message": "…"}`，随后连接被关闭。所有错误文字见 [limits-errors.md](limits-errors.md#登录)。
+
+### 4.5 登录后服务器主动发的消息
+
+依次是：
+
+1. `usage`：用量、到期时间、账号编号等（见 [messages.md](messages.md#usage)）
+2. `release`：有新版官方客户端时才发（第三方客户端可以忽略）
+3. `policy`：`{network: bool}`，管理员是否允许本机命令联网（只和设备通道有关）
+4. `endpoint`：`{url, pin, alt}`，以后该连哪里
+5. `chat_sessions`：这个账号的对话列表
+6. 服务器重启期间排队的消息（如果有）
+
+之后 `usage` 和 `chat_sessions` 会在变化时再次推送。
+
+## 5. 第二台电脑
+
+一个账号默认只允许一台电脑在线。
+
+- **同一台设备**连第二次：服务器先探测旧连接（最多约 14 秒），旧连接还活着就拒绝新连接
+  （`device already has an active session`）。所以掉线重连时可能要等一下，请按下面的退避策略重试。
+- **同一账号的另一台设备**：
+  - 新设备用加入码注册成功后，账号原来的设备被停用（收到 `this account moved to another computer; this one is signed out`）。
+  - 已注册的两台设备抢着在线时，服务器会比较两台设备的「资历」决定留哪台，输的一台被封。
+    用户亲手点「连接」（`takeover: true`）可以把另一台踢下线。
+  - **不要在自动重连时写 `takeover: true`**，否则两台电脑会互相踢个不停。
+
+## 6. 重连策略
+
+建议和官方客户端一样：
+
+- 断开后等 1 秒重连，失败就翻倍，最多等 10 秒；每次等待加 ±25% 随机抖动。
+- 连上并正常结束后，等待时间重置为 1 秒。
+- 收到下面这些错误时**不要自动重连**，要让用户处理：`device is disabled`、`this computer was blocked…`、
+  `this account was signed in on another computer…`、`unknown device — …`、`protocol mismatch…`。
+- 重连后对话不会丢：正在运行的一轮会继续，事件会推给新连接。用 `chat_history` 补上断线期间错过的内容。

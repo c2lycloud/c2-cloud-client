@@ -23,6 +23,7 @@ C2 Cloud 让你在自己的云端工作空间里使用 Claude Code，同时把�
 | `crates/client` | 命令行客户端（调试用） |
 | `apps/desktop` | 桌面 App：`src-tauri` 是 Tauri 外壳，`ui` 是界面 |
 | `apps/vscode` | VS Code 扩展：通过本机桌面 App 显示同一个界面 |
+| `docs` | **开发者文档**（中文）：自己做客户端或在官方 App 上做前端，协议、消息、本机桥接、限额、兼容承诺和 Python 示例。从 [docs/README.md](docs/README.md) 开始 |
 
 ### 编译
 
@@ -57,6 +58,8 @@ it your computer's files, browser and MCP tools.
   checks the server against a pinned certificate fingerprint.
 - Official installers are signed and published by us; the app only accepts updates
   signed with our release public key (`crates/core/release.pub`).
+- **Developer docs** (Chinese for now) for building your own client or a front end on
+  the official app: [docs/README.md](docs/README.md).
 
 ### Layout
 

@@ -209,6 +209,25 @@ fn bridge_reply(client: u64, id: u64, ok: bool, value: serde_json::Value) {
     bridge::reply(client, id, ok, value);
 }
 
+/// The owner's answer, in the window, to a question of the bridge (pairing a program,
+/// or a call of one that needs a yes).
+#[tauri::command]
+fn bridge_answer(ask: u64, allow: bool) {
+    bridge::answer(ask, allow);
+}
+
+/// The programs paired with the bridge, for the settings.
+#[tauri::command]
+fn bridge_programs() -> serde_json::Value {
+    bridge::programs()
+}
+
+/// Remove a paired program: its key stops working and it is disconnected.
+#[tauri::command]
+fn bridge_forget(id: String) {
+    bridge::forget(&id);
+}
+
 /// Each MCP server's state (starting, up with its tools, or failed and why).
 #[tauri::command]
 fn mcp_status() -> serde_json::Value {
@@ -1182,7 +1201,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![quit_app, start, pause, resume, stop, network_back,
             probe_link, verify_download, set_consent, set_consent_deny, set_writes_in_folder, set_network, consent_reply,
-            chat_send, chat_stop, chat_list, chat_history, control, notify, open_url, set_keep_running, set_mcp, test_mcp, mcp_status, mcp_reconnect, import_mcp, open_in_editor, bridge_reply, set_folders, pick_folder, apply_update, list_dir, read_text,
+            chat_send, chat_stop, chat_list, chat_history, control, notify, open_url, set_keep_running, set_mcp, test_mcp, mcp_status, mcp_reconnect, import_mcp, open_in_editor, bridge_reply, bridge_answer, bridge_programs, bridge_forget, set_folders, pick_folder, apply_update, list_dir, read_text,
             find_file, is_running, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, file_stat, file_read, download_begin, download_write, download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, set_member_name, seats, run_shell,
             backup_append, backup_finish, backup_list, backup_remove, backup_read, vscode::vscode_editors, vscode::vscode_install])
         .build(tauri::generate_context!())

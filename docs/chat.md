@@ -1,0 +1,187 @@
+# 对话
+
+本页讲怎么发消息、怎么显示 Claude 的回复、怎么处理需要用户回答的卡片。字段的完整列表见 [messages.md](messages.md)。
+
+## 1. 列出对话
+
+```json
+→ {"t": "chat_list"}
+← {"t": "chat_sessions", "sessions": [
+    {"id": "4b1e…", "title": "整理发票", "created_at": 1764770000, "updated_at": 1764771234,
+     "running": false, "archived": false, "waiting": null, "on_computer": false, "folder": null}
+  ]}
+```
+
+登录后服务器会主动推一次列表；对话开始、结束、进入等待状态时也会再推。**收到新的 `chat_sessions` 就整体替换本地列表。**
+
+## 2. 发消息
+
+### 新对话
+
+```json
+→ {"t": "chat_send", "text": "帮我写一个 Python 脚本统计 csv 行数", "id": "m-1"}
+```
+
+服务器依次回：
+
+```json
+← {"t": "chat_event", "session": "", "kind": "accepted", "text": "m-1"}
+← {"t": "chat_event", "session": "4b1e…", "kind": "created", "text": "帮我写一个 Python 脚本统计 csv 行数"}
+← {"t": "chat_event", "session": "4b1e…", "kind": "status", "text": "running"}
+← {"t": "chat_event", "session": "4b1e…", "kind": "user", "text": "帮我写一个 Python 脚本统计 csv 行数"}
+← … delta / text / step / step_done …
+← {"t": "chat_event", "session": "4b1e…", "kind": "status", "text": "idle"}
+```
+
+- `created` 事件的 `session` 就是新对话的 ID，`text` 是自动生成的标题。**只有发起的这台设备收得到 `created`**。
+- 不填 `session` 就是新对话；填了就是在已有对话里继续。
+
+### 消息 ID 和去重
+
+`id` 是你自己生成的消息编号（最长 64 字符，建议用随机串）。服务器收到后立刻回 `accepted`（`text` 是这个 id）。
+10 分钟内用同一个 `id` 再发，服务器只回 `accepted`、**不会执行第二次**。
+
+所以：没收到 `accepted` 就断线了，重连后**用同一个 id 再发一次**是安全的。
+
+### 可选字段
+
+| 字段 | 说明 |
+|---|---|
+| `model` | 从这条消息起用的模型：别名（`sonnet`、`opus`、`haiku` 等）或完整模型 ID，最长 64 字符。不填用账号默认。一轮运行中不能改 |
+| `effort` | `low` / `medium` / `high` / `xhigh` / `max`。不填用模型默认 |
+| `images` | 图片数组 `[{"media_type": "image/png", "data": "<base64>"}]`，最多 6 张，每张不超过 5 MB；支持 PNG、JPEG、GIF、WebP |
+| `plan` | `true`：计划模式，Claude 先只看不改，提出计划等你批准（见下文）；`false` 关闭；不填保持原样 |
+| `ask` | `true`：Claude 在容器里改动任何东西之前都先问用户（`approve` 卡片）；`false` 关闭；不填保持原样 |
+| `place` | 只对新对话有效。`"computer"`：在用户电脑上运行（需要实现设备通道）；其他或不填：云端容器 |
+| `folder` | 本机项目文件夹路径。**只做云端客户端时不要填**（填了会触发设备通道调用） |
+
+消息正文最长 400 KB，更长的请当成文件上传（见 [files.md](files.md)）。
+
+## 3. 一轮中的事件
+
+所有事件都是：
+
+```json
+{"t": "chat_event", "session": "<对话 ID>", "kind": "<种类>", "text": "<内容>"}
+```
+
+`text` 永远是字符串；结构化内容是**JSON 字符串**，需要再解析一次。
+
+同一个账号的所有在线设备（以及手机页面）都会收到同样的事件，所以别的设备上发的消息你也会看到。
+
+### 显示用的主要事件
+
+| kind | text | 怎么用 |
+|---|---|---|
+| `status` | `running` / `idle` | 一轮开始和结束。`idle` 时可以让输入框恢复 |
+| `user` | 用户消息原文 | 显示用户这一条（包括其他设备发的） |
+| `attach` | 图片数量 | 用户这条带了几张图 |
+| `delta` | 文字片段 | 流式回复，**追加**到当前正在显示的回复块。不会被保存 |
+| `text` | 一段完整回复 | 一个回复块结束。收到它就用它**替换**前面拼起来的 delta |
+| `thinking_delta` / `thinking` | 思考过程（片段 / 完整） | 可选显示 |
+| `step` | JSON | Claude 调用了一个工具（云端对话），见下 |
+| `step_done` | JSON `{id, error, summary, text, lines}` | 这个工具调用结束。`id` 对应 `step.id` |
+| `tool_call` / `tool_result` / `tool_error` | 一行文字 | 本机电脑上的对话里的工具调用（`name(参数…)`）和结果，最多 200 / 300 字符 |
+| `tool_image` | JSON `{media_type, data}` | 工具返回的图片（如截图），不保存 |
+| `todos` | JSON `{todos}` | Claude 的任务清单 |
+| `web_search` | JSON `{query}` | 在搜索网页 |
+| `agent` / `agent_text` / `agent_done` | JSON | 子代理开始 / 输出 / 结束：`{id, type, description, prompt}`、`{id, text}`、`{id, text, error}` |
+| `compaction` | `context compacted (N tokens before)` | 上下文被压缩了 |
+| `stats` | JSON | 本轮用量：`{input, cache_write, cache_read, output, requests, ms, api_ms, cost_usd, context, …}` |
+| `turn_warn` / `turn_cap` | JSON `{spent_usd, cap_usd}` | 本轮花费到了上限的 80% / 100% |
+| `mark` | 一个 uuid | 一轮结束的标记，用于「从这里重来」（`chat_rewind.at`） |
+| `error` | 错误文字 | 例如 `stopped by the user`、限额提示，见 [limits-errors.md](limits-errors.md) |
+| `queued` | 说明文字 | 消息在排队（服务器忙或正在重启），稍后会自动执行 |
+| `question` / `plan` / `approve` | JSON | 需要用户回答的卡片，见第 4 节 |
+| `answer` | JSON | 卡片已被回答（可能是别的设备回答的），把卡片收起来 |
+
+**未知的 kind 请忽略**，以后会增加新种类。
+
+### step 的格式
+
+```json
+{"id": "toolu_01…", "name": "Bash", "title": "Bash(ls -la)", "command": "ls -la"}
+{"id": "toolu_02…", "name": "Edit", "title": "Edit(src/main.py)", "path": "src/main.py",
+ "old": "…", "new": "…", "added": 3, "removed": 1}
+{"id": "toolu_03…", "name": "Write", "title": "Write(notes.md)", "path": "notes.md", "new": "…", "added": 12}
+{"id": "toolu_04…", "name": "Read", "title": "Read(README.md)"}
+```
+
+最简单的显示方式：只显示 `title`。其他字段可以用来画命令框或差异对比。
+
+## 4. 需要用户回答的卡片
+
+卡片出现时，对话列表里这个对话的 `waiting` 会变成 `question` / `plan` / `approve`。
+回答用 `chat_answer`，其中 `id` 是卡片 JSON 里的 `id`：
+
+```json
+→ {"t": "chat_answer", "session": "4b1e…", "id": "<卡片 id>", "answer": { … }}
+```
+
+### 选择题 `question`
+
+```json
+{"id": "q1", "questions": [
+  {"header": "格式", "question": "输出用什么格式？", "multiSelect": false,
+   "options": [{"label": "CSV", "description": "表格"}, {"label": "JSON"}]}
+]}
+```
+
+1–4 个问题，每题 2–4 个选项（用户也可以自己写答案）。回答：
+
+```json
+"answer": {"answers": {"输出用什么格式？": "CSV"}}
+```
+
+键是问题的原文 `question`，值是一个字符串：可以是选项的 `label`，也可以是用户自己写的话；多选题把选中的几项拼成一个字符串（例如用逗号隔开）。
+没回答的问题，Claude 会看到 `(no answer)`。不想回答：`{"skipped": true}`。
+
+### 计划 `plan`
+
+```json
+{"id": "p1", "plan": "## 计划\n1. …\n2. …"}
+```
+
+`plan` 是 Markdown。批准：`{"approve": true}`（同时退出计划模式）；不批准并给意见：`{"approve": false, "feedback": "第 2 步先别做"}`。
+
+### 操作授权 `approve`
+
+在 `ask: true` 模式下，Claude 每次要改动东西都会先发这张卡片，字段和 `step` 一样（`id, name, title`，加上
+`command` / `path` / `old` / `new` 等）。回答 `{"approve": true}` 或 `{"approve": false}`。
+
+### 其他规则
+
+- 卡片显示时用户直接发一条新消息（`chat_send`），这条消息就当作回答（`answer` 事件里会有 `typed: true`）。
+- 停止这一轮（`chat_stop`）会关闭卡片（`answer` 里 `stopped: true`）。
+- `id` 不对或卡片已经被回答：收到 `error` 事件 `Claude is no longer waiting for this answer`。
+
+## 5. 停止、重来、历史
+
+| 请求 | 作用 |
+|---|---|
+| `{"t":"chat_stop","session":"…"}` | 中断正在运行的一轮 |
+| `{"t":"chat_rewind","session":"…","at":"<mark>","text":"…"}` | 从某个 `mark` 处分叉出一个**新对话**（记得到那里为止的内容），以 `text` 开始；原对话保留。`at` 不填则从头开始 |
+| `{"t":"chat_history","session":"…"}` | 取最近一页记录；`more: true` 表示还有更早的，用 `before: <第一条的 id>` 再取 |
+| `{"t":"chat_export","session":"…"}` | 一次性取全部记录（多页连续发来，最后一页 `more: false`） |
+| `{"t":"chat_transcript","session":"…"}` | Claude Code 原始 JSONL 记录（含思考和工具输入输出），分段发来，`done: true` 是最后一段 |
+
+`chat_history` 返回的每条记录是 `{id, at, kind, text}`，kind 和事件相同（不含 `delta` 这类只在实时中出现的种类）。
+**打开一个对话时先取历史，再接实时事件**，就能完整显示。
+
+## 6. 对话管理
+
+| 请求 | 说明 |
+|---|---|
+| `chat_rename {session, title}` | 改标题 |
+| `chat_archive {session, archived}` | 归档 / 取消归档 |
+| `chat_delete {session}` | 删除对话和记录（运行中不能删） |
+| `chat_delete_all` | 删除账号的全部对话（运行中的保留），回 `deleted_all`，text 是 `"<删除数> <保留数>"` |
+| `chat_search {q}` | 搜索，回 `chat_search_hits {q, hits:[{session, snippet, at}]}` |
+| `chat_share {session, on}` | 生成或关闭只读分享链接，回 `share` 事件，text 是链接（关闭时为空） |
+| `chat_refine {session?, text}` | 帮用户把草稿改写清楚，回 `refined` 事件，JSON `{verdict, text}`：`clear` / `rewritten` / `missing` / `failed` |
+
+## 7. 同时运行的对话
+
+一个账号同时运行的对话数有上限（默认 1，管理员可调到最多 8）。超过时收到
+`{n} conversations are already working (your limit); wait for one or stop it first`。
+另外每一轮有花费上限（默认 5 美元），到了会自动停止并发 `turn_cap`。

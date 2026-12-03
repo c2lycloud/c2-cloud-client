@@ -4,7 +4,13 @@
 (() => {
   window.__C2_REMOTE = true;
   const me = document.currentScript;
-  const cfg = { port: +me.dataset.port, token: me.dataset.token };
+  const cfg = { port: +me.dataset.port, token: me.dataset.token, key: me.dataset.key || "", bridge: +me.dataset.bridge || 0 };
+  const appName = me.dataset.app || "VS Code";
+  const host = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null;
+  // Pairing: the desktop app asks its owner, then gives this extension a key of its own,
+  // kept by the extension in VS Code's secret storage.
+  let denied = false;
+  const keep = (key) => { cfg.key = key; host && host.postMessage({ t: "key", key }); };
   const scripts = JSON.parse(me.dataset.scripts || "[]");
   const listeners = {}, waiting = new Map();
   let ws = null, nextId = 1, loaded = false;
@@ -34,12 +40,27 @@
       document.getElementById("side")?.classList.add("hidden");
     });
   }
+  const say = (which) => { const p = off.querySelector("p"); if (p) p.textContent = off.dataset[which] || ""; off.hidden = false; };
+  off.addEventListener("click", () => { if (denied) { denied = false; say("pair"); connect(); } });
   function connect() {
-    if (!cfg.port) { off.hidden = false; setTimeout(connect, 3000); return; }
+    if (denied) return;
+    if (!cfg.port) { say("wait"); setTimeout(connect, 3000); return; }
     ws = new WebSocket("ws://127.0.0.1:" + cfg.port);
-    ws.onopen = () => ws.send(JSON.stringify({ t: "hello", token: cfg.token }));
+    ws.onopen = () => {
+      // An app before bridge 2 takes its token as the sign-in.
+      if (cfg.bridge < 2) ws.send(JSON.stringify({ t: "hello", token: cfg.token }));
+      else if (cfg.key) ws.send(JSON.stringify({ t: "hello", key: cfg.key }));
+      else { say("pair"); ws.send(JSON.stringify({ t: "pair", token: cfg.token, name: appName, scope: "full" })); }
+    };
     ws.onmessage = async (ev) => {
       let m; try { m = JSON.parse(ev.data); } catch { return; }
+      if (m.t === "paired") { keep(m.key); return; }
+      if (m.t === "error") {
+        // A key the app no longer knows (removed in its settings): pair again.
+        if (/unknown key/.test(m.error || "")) keep("");
+        else if (/did not allow/.test(m.error || "")) { denied = true; say("denied"); }
+        return;
+      }
       if (m.t === "hello") {
         off.hidden = true;
         if (!loaded) {
@@ -55,7 +76,7 @@
       } else if (m.t === "event") fire(m.name, m.payload);
     };
     ws.onclose = () => {
-      off.hidden = false;
+      if (!denied) say(cfg.key || cfg.bridge < 2 ? "wait" : "pair");
       for (const [, w] of waiting) w[1](new Error("C2 Cloud desktop closed"));
       waiting.clear();
       setTimeout(connect, 3000);
@@ -65,7 +86,7 @@
   window.addEventListener("message", (e) => {
     const m = e.data || {};
     if (m.t === "new" && typeof newConversation === "function") newConversation();
-    if (m.t === "bridge" && m.cfg) { cfg.port = +m.cfg.port; cfg.token = m.cfg.token; }
+    if (m.t === "bridge" && m.cfg) { cfg.port = +m.cfg.port; cfg.token = m.cfg.token; cfg.bridge = +m.cfg.bridge || 0; }
   });
   connect();
 })();

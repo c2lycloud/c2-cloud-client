@@ -536,6 +536,14 @@ listen("c2ly-consent", (e) => {
   card.querySelector("code").textContent = q.summary;
   const [yes, no] = card.querySelectorAll("button");
   yes.textContent = t("ask.allow"); no.textContent = t("ask.deny");
+  if (window.__C2_REMOTE) {
+    // Over the bridge (VS Code): only the C2 Cloud window may allow an action on this computer.
+    yes.remove(); no.remove();
+    card.querySelector(".left").textContent = t("ask.inWindow");
+    E("asks").appendChild(card);
+    setTimeout(() => card.remove(), 120000);
+    return;
+  }
   let left = 120;
   const tick = setInterval(() => { left -= 1; card.querySelector(".left").textContent = t("ask.left", { s: left }); if (left <= 0) done(false); }, 1000);
   const done = (allow) => {
@@ -3364,6 +3372,29 @@ function permissions(p) {
   p.appendChild(row(t("perm.hooks"), t("perm.hooks.d"), check(prefs.hooks, async (v) => {
     prefs.hooks = v; savePrefs(); await invoke("set_hooks", { on: v }).catch(() => {});
   })));
+  if (!window.__C2_REMOTE) bridgePrograms(p);
+}
+
+// Programs paired with the local bridge (the VS Code extension, other front ends): what
+// each may do, when it was last used, and a button that removes it (and disconnects it).
+function bridgePrograms(p) {
+  p.appendChild(heading("bridge.heading"));
+  p.appendChild(el("p", "hint", escHtml(t("bridge.intro"))));
+  const box = el("div"); p.appendChild(box);
+  invoke("bridge_programs").then((list) => {
+    if (!list.length) { box.appendChild(el("p", "hint", escHtml(t("bridge.none")))); return; }
+    for (const g of list) {
+      const del = el("button", "danger small"); del.type = "button"; del.textContent = t("bridge.remove");
+      del.addEventListener("click", async () => {
+        if (!(await askConfirm(t("bridge.removeAsk", { name: g.name }), t("bridge.remove"), true))) return;
+        await invoke("bridge_forget", { id: g.id }).catch(() => {});
+        renderSettings();
+      });
+      const when = g.last ? new Date(g.last * 1000).toLocaleString() : "";
+      const what = t(g.scope === "full" ? "bridge.full" : "bridge.normal") + (g.online ? " · " + t("bridge.online") : "") + (when ? " · " + t("bridge.last", { t: when }) : "");
+      box.appendChild(row(g.name, what, del));
+    }
+  }).catch(() => {});
 }
 
 // This computer's MCP servers (Unity and the like), offered to Claude through the
