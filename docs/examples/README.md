@@ -1,6 +1,27 @@
 # 示例
 
-## minimal_client.py
+## bridge_pair.py（方式 A：通过官方 App）
+
+约 200 行，演示[本机桥接](../bridge.md)第 2 版：
+
+1. 读 App 写的 `bridge.json`（macOS、Windows、Linux 三个位置），App 太旧（没有 `bridge: 2`）时提示升级；
+2. 第一次运行发 `pair` 申请配对，等用户在 C2 Cloud 窗口里点「允许」，把拿到的 key 存到
+   `~/.c2ly-example/bridge.key`（权限 600）；被拒绝就退出，不自动重试；
+3. 以后用 `hello{key}` 登录；key 被用户移除了（`unknown key`）就删掉旧 key 重新配对；
+4. 列出最近的对话，或者用 `--say` 新建对话发一条消息，把回复流式打印出来。
+
+需要电脑上开着 C2 Cloud App 0.1.48 或以上。
+
+```bash
+pip install websockets
+python3 bridge_pair.py                      # 第一次：在 C2 Cloud 窗口里点「允许」
+python3 bridge_pair.py --say '你好'          # 发消息
+python3 bridge_pair.py --forget             # 删掉本机的 key
+```
+
+想收回权限：C2 Cloud「设置 → 权限 → 已连接的程序」→ 移除。
+
+## minimal_client.py（方式 B：直接连服务器）
 
 一个约 250 行的 Python 客户端，演示方式 B 的完整流程：
 
