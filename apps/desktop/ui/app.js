@@ -2321,12 +2321,17 @@ let uploads = [];      // { id, path, name, size, sent, state: waiting|sending|d
 let sendWhenDone = null; // the conversation whose send waits for its files to arrive
 let upChain = Promise.resolve(); // one file at a time
 const upWait = {};     // upload id → the answer the part just sent is waiting for
+// Where the next new conversation runs: this computer, every time. The cloud is chosen
+// for one conversation at a time from the chip and is never remembered: conversations
+// are local by default. Older apps kept it in prefs.place.
+let newPlace = "computer";
+if (prefs.place) { delete prefs.place; savePrefs(); }
 const cloudOn = () => !!((lastUsage && lastUsage.cloud) || (account && account.cloud));
 // C2 Cloud: where the open conversation runs; for a new one, what the chip by the box says.
 // A conversation on the computer works as in C2: files are named by their path there.
 function onComputer() {
   if (!cloudOn()) return false;
-  if (!current) return prefs.place !== "cloud"; // new conversations: this computer unless the cloud is chosen
+  if (!current) return newPlace !== "cloud"; // new conversations: this computer unless the cloud is chosen for this one
   const c = sessions.find((s) => s.id === current);
   return !!(c && c.on_computer);
 }
@@ -2368,7 +2373,7 @@ function drawPlaceChip() {
       const top = el("span", "mtop", ""); top.append(svgIcon(ic), el("span", "", escHtml(t(name))), el("span", "mtag", escHtml(t(tag))));
       nm.append(top, el("small", "mdesc", escHtml(t(d))));
       b.append(nm, el("span", "tick", on ? "✓" : ""));
-      b.addEventListener("click", () => { closeMenu(); prefs.place = v; savePrefs(); drawPlaceChip(); });
+      b.addEventListener("click", () => { closeMenu(); newPlace = v; drawPlaceChip(); });
       m.appendChild(b);
     }
     wrap.appendChild(m);
@@ -2872,9 +2877,10 @@ async function sendMsg() {
       await invoke("control", { msg: { t: "chat_rewind", session: r.session, at: r.at || undefined, text, model: prefs.model || null, effort: prefs.effort || null, images, plan: planOn() } });
     } else {
       const id = "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-      const msg = { t: "chat_send", session: current, text, model: prefs.model || null, effort: prefs.effort || null, images, folder, plan: planOn(), place: !current && cloudOn() ? (prefs.place === "cloud" ? "cloud" : "computer") : null, ask: cloudOn() ? !!prefs.askFirst : null, id };
+      const msg = { t: "chat_send", session: current, text, model: prefs.model || null, effort: prefs.effort || null, images, folder, plan: planOn(), place: !current && cloudOn() ? (newPlace === "cloud" ? "cloud" : "computer") : null, ask: cloudOn() ? !!prefs.askFirst : null, id };
       unacked.set(id, { msg, typed, at: Date.now(), conn: connKey() });
       await invoke("control", { msg }).catch((e) => { unacked.delete(id); throw e; });
+      if (!current) newPlace = "computer"; // the next new conversation starts on this computer again
       // Not answered at once: the link may be dead without knowing it; check it now.
       setTimeout(() => { if (unacked.has(id)) invoke("probe_link").catch(() => {}); }, 3000);
     }
