@@ -449,6 +449,12 @@ pub enum ServerMsg {
         /// Both ends compress large frames from now on (the client asked with `zip`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         zip: bool,
+        /// When the challenge came early (`early=1`): the server's proof, as `Challenge`
+        /// would have carried it, since the app's nonce came only with its Hello.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<String>,
     },
     Echo { text: String },
     Error { message: String },

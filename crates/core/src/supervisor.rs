@@ -204,7 +204,7 @@ mod cancel_tests {
             let _hello: ClientMsg = recv_json(&mut control).await.unwrap();
             tx.send_json(PLANE_CONTROL, &ServerMsg::Challenge { nonce: "n".into(), cert: None, proof: None }).await.unwrap();
             let _proof: ClientMsg = recv_json(&mut control).await.unwrap();
-            let welcome = ServerMsg::Welcome { proto: c2ly_protocol::PROTOCOL_VERSION, server: "test".into(), session_id: "s".into(), member: None, zip: false };
+            let welcome = ServerMsg::Welcome { proto: c2ly_protocol::PROTOCOL_VERSION, server: "test".into(), session_id: "s".into(), member: None, zip: false, cert: None, proof: None };
             tx.send_json(PLANE_CONTROL, &welcome).await.unwrap();
             let cmd = if cfg!(windows) { "Start-Sleep 30" } else { "sleep 30" };
             let call = RpcRequest { id: 1, method: "tools/call".into(), params: serde_json::json!({ "name": "exec", "arguments": { "command": cmd } }) };
@@ -245,7 +245,7 @@ mod cancel_tests {
             let _hello: ClientMsg = recv_json(&mut control).await.unwrap();
             tx.send_json(PLANE_CONTROL, &ServerMsg::Challenge { nonce: "n".into(), cert: None, proof: None }).await.unwrap();
             let _proof: ClientMsg = recv_json(&mut control).await.unwrap();
-            let welcome = ServerMsg::Welcome { proto: c2ly_protocol::PROTOCOL_VERSION, server: "test".into(), session_id: "s".into(), member: Some("小王".into()), zip: false };
+            let welcome = ServerMsg::Welcome { proto: c2ly_protocol::PROTOCOL_VERSION, server: "test".into(), session_id: "s".into(), member: Some("小王".into()), zip: false, cert: None, proof: None };
             tx.send_json(PLANE_CONTROL, &welcome).await.unwrap();
             tokio::time::sleep(Duration::from_millis(300)).await;
             drop(tx); // the socket closes; nobody accepts a reconnect

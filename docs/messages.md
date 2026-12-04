@@ -107,7 +107,7 @@
 | t | 字段 | 说明 |
 |---|---|---|
 | `challenge` | `nonce, cert?, proof?` | 登录挑战 |
-| `welcome` | `proto, server, session_id, member?, zip?` | 登录成功 |
+| `welcome` | `proto, server, session_id, member?, zip?, cert?, proof?` | 登录成功（`cert`、`proof` 只在地址带 `early=1` 时有，见 protocol.md 4.0） |
 | `error` | `message` | 登录失败（随后断开），或登录后的一般错误 |
 | `usage` | 见下 | 用量和账号状态 |
 | `policy` | `network` | 本机命令是否允许联网（设备通道用） |

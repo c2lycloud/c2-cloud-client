@@ -99,6 +99,33 @@ if hashlib.sha256(der).hexdigest() != pin:
 
 每一步服务器最多等 **20 秒**。登录前每帧不能超过 64 KB、不能压缩、只能走控制通道，否则直接断开。
 
+### 4.0 快速登录：`early=1`（可选，建议）
+
+上面的握手要等 2 个来回（Hello → Challenge，Proof → Welcome）。在 WebSocket 地址里加上查询参数
+`early=1`（例如 `wss://服务器:8443/?early=1`，或 `wss://名字/link?early=1`），服务器会在 WebSocket
+升级的回复后面**马上**发 Challenge，不等 Hello。这样客户端连上后可以把 Hello 和 Proof 一起发出去，
+登录只要 1 个来回：
+
+```
+客户端                                      服务器
+  |  WebSocket 升级（地址带 early=1）         |
+  | ----------------------------------------> |
+  |       101 升级完成 + challenge {nonce}     |
+  | <---------------------------------------- |
+  |  hello {…, server_nonce}                  |
+  |  proof {signature}（紧接着发，不用等）     |
+  | ----------------------------------------> |
+  |  welcome {…, cert?, proof?} 或 error      |
+  | <---------------------------------------- |
+```
+
+- 这时 Challenge 里没有 `cert` 和 `proof`（服务器还没收到你的 `server_nonce`）；它们改放在 Welcome 里，
+  核对方法和 4.2 一样。
+- Proof 的签法不变（4.3）。
+- 旧服务器不认识 `early=1`，会忽略它，照旧在收到 Hello 后才发 Challenge。所以客户端的写法是：
+  连上后先发 Hello，然后读第一条 Challenge、签名、发 Proof。这样新旧服务器都能用，新服务器上自动省一个来回。
+  不要在收到 Challenge 之前就发 Proof。
+
 ### 4.1 Hello
 
 ```json
@@ -167,6 +194,8 @@ if hashlib.sha256(der).hexdigest() != pin:
 ```json
 {"t": "welcome", "proto": 2, "server": "c2ly-rs", "session_id": "…", "member": "张三", "zip": true}
 ```
+
+用了 `early=1` 时，Welcome 里还会有 `cert` 和 `proof`（见 4.0）。
 
 `session_id` 是这次连接的编号，不是对话 ID。`zip: true` 表示从下一帧起服务器可能发压缩帧。
 

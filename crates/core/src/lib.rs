@@ -70,6 +70,14 @@ mod join_code_tests {
     use super::join_code_in_name as code;
 
     #[test]
+    fn early_challenge_is_asked_in_the_address() {
+        assert_eq!(super::early("wss://1.2.3.4:8443"), "wss://1.2.3.4:8443/?early=1");
+        assert_eq!(super::early("wss://c2ly.cloud/link"), "wss://c2ly.cloud/link?early=1");
+        assert_eq!(super::early("wss://c2ly.cloud/link?tls=1"), "wss://c2ly.cloud/link?tls=1&early=1");
+        assert_eq!(super::early("ws://link.c2ly/link"), "ws://link.c2ly/link?early=1");
+    }
+
+    #[test]
     fn the_code_comes_out_of_the_installer_name() {
         assert_eq!(code("C2_setup_K7QM3XPA.exe").as_deref(), Some("K7QM-3XPA"));
         assert_eq!(code("C2_setup_k7qm3xpa (1).exe").as_deref(), Some("K7QM-3XPA"), "a second download");
@@ -205,7 +213,7 @@ async fn through_proxy(proxy: &str, host: &str, port: u16) -> Result<tokio::net:
 /// (a large frame arriving slowly still shows the server alive), then the WebSocket over
 /// it, with TLS by `connector` (None: the public certificates, as a browser).
 async fn open_ws(url: &str, connector: Option<tokio_tungstenite::Connector>) -> Result<(Ws, c2ly_protocol::transport::Activity)> {
-    let (ws, act) = open_raw(url, connector).await?;
+    let (ws, act) = open_raw(&early(url), connector).await?;
     Ok((Box::pin(ws), act))
 }
 
@@ -226,8 +234,17 @@ async fn open_tunnel(alt: &str) -> Result<(Ws, c2ly_protocol::transport::Activit
         .connect(name, c2ly_protocol::transport::WsBytes::new(outer))
         .await
         .map_err(|e| anyhow!("the server's own TLS through port 443 failed: {e}"))?;
-    let (ws, _) = tokio_tungstenite::client_async("ws://link.c2ly/link", inner).await?;
+    let (ws, _) = tokio_tungstenite::client_async(early("ws://link.c2ly/link"), inner).await?;
     Ok((Box::pin(ws), act))
+}
+
+/// Ask for the login challenge right behind the WebSocket's answer (`early=1`): the
+/// Hello and the Proof then go together and login takes one round trip, not two.
+/// Servers before it ignore the address's query and challenge after the Hello as before.
+fn early(url: &str) -> String {
+    let path_at = url.find("://").map(|i| i + 3).unwrap_or(0);
+    let url = if url[path_at..].contains('/') { url.to_string() } else { format!("{url}/") };
+    format!("{url}{}early=1", if url.contains('?') { '&' } else { '?' })
 }
 
 async fn open_raw(url: &str, connector: Option<tokio_tungstenite::Connector>) -> Result<(RawWs, c2ly_protocol::transport::Activity)> {
@@ -393,7 +410,12 @@ pub async fn run_m2_logged(
 
     // Welcome (or rejection: bad signature / single-session / unknown device).
     match recv_json::<ServerMsg>(&mut control).await? {
-        ServerMsg::Welcome { proto, server, session_id, member, zip } => {
+        ServerMsg::Welcome { proto, server, session_id, member, zip, cert, proof } => {
+            // The challenge came early: the server's proof comes here instead.
+            if let (Some(pin), Some(cert), Some(proof)) = (tls::pin().filter(|p| !p.trim().is_empty()), cert, proof) {
+                tls::check_server_proof(&pin, &cert, &proof, &c2ly_protocol::server_proof_message(&server_nonce, &key.device_id()))
+                    .map_err(|e| anyhow!("the server could not prove who it is: {e}"))?;
+            }
             // The server compresses large frames to us; we do the same to it.
             tx.set_zip(zip);
             log(format!("control: logged in to {server} (proto {proto}); session {session_id}"));
