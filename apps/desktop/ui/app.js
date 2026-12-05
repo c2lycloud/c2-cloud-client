@@ -332,6 +332,7 @@ listen("c2ly-log", (e) => line(String(e.payload)));
 function inviteWhy(detail) {
   let m;
   if ((m = /already used on (\S+), by employee (.+)$/.exec(detail || ""))) return t("inv.usedBy", { d: m[1], n: m[2] });
+  if (/replaced by a newer one/.test(detail || "")) return t("inv.replaced");
   if ((m = /already used on (\S+)/.exec(detail || ""))) return t("inv.used", { d: m[1] });
   if (/no such invite/.test(detail || "")) return t("inv.unknown");
   if (/invite expired on/.test(detail || "")) return serverText(detail.replace(/^.*?(this invite expired)/, "$1"));
@@ -898,8 +899,23 @@ listen("c2ly-usage", (e) => {
   if (!rb) { rb = el("button", "primary", ""); rb.id = "lockrenew"; rb.type = "button"; rb.addEventListener("click", () => openSettings("subscription")); E("locked").appendChild(rb); }
   rb.textContent = t("sub.renew"); rb.hidden = !/expired/.test(lastUsage.locked || "");
   drawQuota();
+  remindExpiry(lastUsage);
   if (settingsOpen && currentTab === "usage") renderSettings();
 });
+
+// The account ends within three days: say so once a day, in the window and (when it is
+// not in front) as a system notification, with the way to renew.
+function remindExpiry(u) {
+  const e = u && u.expires_at, now = Date.now() / 1000;
+  if (!e || e <= now || e - now > 3 * 86400) return;
+  const key = "c2ly.expRemind." + (u.label || "");
+  const today = new Date().toDateString();
+  try { if (localStorage.getItem(key) === today) return; localStorage.setItem(key, today); } catch { return; }
+  const when = new Date(e * 1000).toLocaleString(locale(), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const text = t("exp.remind", { t: when, n: Math.max(1, Math.ceil((e - now) / 86400)) });
+  if (!document.hasFocus()) invoke("notify", { title: "C2 Cloud", body: text, sound: false }).catch(() => {});
+  dialog(text, null, [[t("exp.later"), "ghost", false], [t("sub.renew"), "primary", true]]).then((go) => { if (go) openSettings("subscription"); });
+}
 
 // ---- conversations ----------------------------------------------------------------
 let current = null, wantNew = false, sessions = [];
