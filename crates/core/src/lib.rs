@@ -117,7 +117,13 @@ static ALT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static ALT_WORKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_alt(alt: Option<String>) {
-    *ALT.lock().unwrap_or_else(|e| e.into_inner()) = alt.filter(|a| a.starts_with("wss://"));
+    *ALT.lock().unwrap_or_else(|e| e.into_inner()) = alt.filter(|a| a.starts_with("wss://") || loopback_ws(a));
+}
+
+/// ws:// to this machine itself: a local test of the second way, with
+/// no public certificate in front; the server's own pinned TLS still runs inside it.
+fn loopback_ws(url: &str) -> bool {
+    ["ws://127.0.0.1:", "ws://localhost:", "ws://[::1]:"].iter().any(|p| url.starts_with(p))
 }
 
 /// The network changed: the first way is tried first again.
@@ -212,8 +218,8 @@ async fn through_proxy(proxy: &str, host: &str, port: u16) -> Result<tokio::net:
 /// The socket to `url`'s host and port (no delay on small frames), its reads watched
 /// (a large frame arriving slowly still shows the server alive), then the WebSocket over
 /// it, with TLS by `connector` (None: the public certificates, as a browser).
-async fn open_ws(url: &str, connector: Option<tokio_tungstenite::Connector>) -> Result<(Ws, c2ly_protocol::transport::Activity)> {
-    let (ws, act) = open_raw(&early(url), connector).await?;
+async fn open_ws(url: &str, connector: Option<tokio_tungstenite::Connector>, login: Option<String>) -> Result<(Ws, c2ly_protocol::transport::Activity)> {
+    let (ws, act) = open_raw(&early(url), connector, login).await?;
     Ok((Box::pin(ws), act))
 }
 
@@ -222,19 +228,20 @@ async fn open_ws(url: &str, connector: Option<tokio_tungstenite::Connector>) -> 
 /// Whoever ends the outer TLS (Caddy; or anyone holding a public certificate for the
 /// name and sitting in the way) carries only the inner TLS and can neither read nor
 /// change the link. Without a pin (a test setup) the outer WebSocket is the link.
-async fn open_tunnel(alt: &str) -> Result<(Ws, c2ly_protocol::transport::Activity)> {
+async fn open_tunnel(alt: &str, login: Option<String>) -> Result<(Ws, c2ly_protocol::transport::Activity)> {
     let Some(pin) = tls::pin().filter(|p| !p.trim().is_empty()) else {
-        return open_ws(alt, None).await;
+        return open_ws(alt, None, None).await;
     };
     let url = format!("{alt}{}tls=1", if alt.contains('?') { '&' } else { '?' });
-    let (outer, act) = open_raw(&url, None).await?;
+    // The quick login goes on the inner upgrade only, never where Caddy reads it.
+    let (outer, act) = open_raw(&url, None, None).await?;
     let connector = tokio_rustls::TlsConnector::from(tls::pinned_config(&pin)?);
     let name = rustls::pki_types::ServerName::try_from("link.c2ly").map_err(|e| anyhow!("{e}"))?.to_owned();
     let inner = connector
         .connect(name, c2ly_protocol::transport::WsBytes::new(outer))
         .await
         .map_err(|e| anyhow!("the server's own TLS through port 443 failed: {e}"))?;
-    let (ws, _) = tokio_tungstenite::client_async(early("ws://link.c2ly/link"), inner).await?;
+    let (ws, _) = tokio_tungstenite::client_async(with_login(&early("ws://link.c2ly/link"), login)?, inner).await?;
     Ok((Box::pin(ws), act))
 }
 
@@ -247,7 +254,17 @@ fn early(url: &str) -> String {
     format!("{url}{}early=1", if url.contains('?') { '&' } else { '?' })
 }
 
-async fn open_raw(url: &str, connector: Option<tokio_tungstenite::Connector>) -> Result<(RawWs, c2ly_protocol::transport::Activity)> {
+/// The upgrade request to `url`, with the quick login in its header when there is one.
+fn with_login(url: &str, login: Option<String>) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let mut req = url.into_client_request()?;
+    if let Some(h) = login.and_then(|h| tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&h).ok()) {
+        req.headers_mut().insert(c2ly_protocol::QUICK_LOGIN_HEADER, h);
+    }
+    Ok(req)
+}
+
+async fn open_raw(url: &str, connector: Option<tokio_tungstenite::Connector>, login: Option<String>) -> Result<(RawWs, c2ly_protocol::transport::Activity)> {
     let uri: tokio_tungstenite::tungstenite::http::Uri = url.parse().map_err(|_| anyhow!("not an address: {url}"))?;
     let host = uri.host().ok_or_else(|| anyhow!("no host in {url}"))?.trim_start_matches('[').trim_end_matches(']').to_string();
     let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
@@ -257,7 +274,7 @@ async fn open_raw(url: &str, connector: Option<tokio_tungstenite::Connector>) ->
     };
     let _ = tcp.set_nodelay(true);
     let (tcp, act) = c2ly_protocol::transport::watched(tcp);
-    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(url, tcp, None, connector).await?;
+    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(with_login(url, login)?, tcp, None, connector).await?;
     Ok((ws, act))
 }
 
@@ -265,18 +282,24 @@ async fn open_raw(url: &str, connector: Option<tokio_tungstenite::Connector>) ->
 /// does not answer within a few seconds or is refused, the second way through 443 (the
 /// name's public certificate, like a browser). Whichever worked is tried first next
 /// time, until the network changes. The device proves who it is the same way on both.
-async fn dial(url: &str) -> Result<((Ws, c2ly_protocol::transport::Activity), bool)> {
+async fn dial(url: &str, login: Option<String>) -> Result<((Ws, c2ly_protocol::transport::Activity), bool)> {
     let alt = ALT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let first = |url: String| async move {
-        if url.starts_with("wss://") {
-            let pin = tls::pin().ok_or_else(|| anyhow!("wss:// needs the server's cert fingerprint (C2LY_CERT_SHA256, or the app's setting)"))?;
-            let connector = tls::pinned_connector(&pin)?;
-            open_ws(&url, Some(connector)).await
-        } else {
-            open_ws(&url, None).await
+    let first = |url: String| {
+        let login = login.clone();
+        async move {
+            if url.starts_with("wss://") {
+                let pin = tls::pin().ok_or_else(|| anyhow!("wss:// needs the server's cert fingerprint (C2LY_CERT_SHA256, or the app's setting)"))?;
+                let connector = tls::pinned_connector(&pin)?;
+                open_ws(&url, Some(connector), login).await
+            } else {
+                open_ws(&url, None, None).await
+            }
         }
     };
-    let second = |alt: String| async move { open_tunnel(&alt).await };
+    let second = |alt: String| {
+        let login = login.clone();
+        async move { open_tunnel(&alt, login).await }
+    };
     let Some(alt) = alt.filter(|a| a != url) else {
         return Ok((within(first(url.to_string())).await??, false));
     };
@@ -355,65 +378,66 @@ pub async fn run_m2_logged(
 ) -> Result<u64> {
     let key = identity::load_or_create()?;
 
-    // wss:// uses a pinned self-signed server cert (C2LY_CERT_SHA256); ws:// is plain;
-    // the second way (443) when the first does not answer.
-    let ((ws, act), _via_alt) = dial(url).await?;
-    let (tx, mut control, mut device) = c2ly_protocol::transport::mux_watched(ws, act);
-
     // Hello: identity + optional invite (the code out of a whole `c2ly1.` invite, or a
     // seat card's key, with the name a new employee goes by).
     let invite = invite.map(|i| invite_parts(&i).map(|(_, _, c)| c).unwrap_or(i));
     let member_name = MEMBER_NAME.lock().unwrap_or_else(|e| e.into_inner()).take();
     // The server proves who it is by signing this (see `ServerMsg::Challenge`).
     let server_nonce = c2ly_protocol::crypto::random_nonce();
-    tx.send_json(
-        PLANE_CONTROL,
-        &ClientMsg::Hello {
-            proto: PROTOCOL_VERSION,
-            device_id: key.device_id(),
-            public_key: key.public_b64(),
-            invite,
-            name: computer_name(),
-            takeover: TAKEOVER.swap(false, std::sync::atomic::Ordering::SeqCst),
-            member_name,
-            zip: true,
-            server_nonce: Some(server_nonce.clone()),
-        },
-    )
-    .await?;
+    let hello = ClientMsg::Hello {
+        proto: PROTOCOL_VERSION,
+        device_id: key.device_id(),
+        public_key: key.public_b64(),
+        invite,
+        name: computer_name(),
+        takeover: TAKEOVER.swap(false, std::sync::atomic::Ordering::SeqCst),
+        member_name,
+        zip: true,
+        server_nonce: Some(server_nonce.clone()),
+    };
+    // The quick login rides on the upgrade request: a server that takes it answers with
+    // Welcome at once; one that does not (an older one, or our clock too far from its)
+    // challenges, and the Hello sent as a frame below is answered as before.
+    let pin = tls::pin().filter(|p| !p.trim().is_empty());
+    let quick = pin.as_deref().map(|pin| {
+        let nonce = c2ly_protocol::crypto::random_nonce();
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let signature = key.sign_b64(&c2ly_protocol::quick_login_message(&nonce, at, &key.device_id(), pin));
+        c2ly_protocol::QuickLogin { hello: hello.clone(), nonce, at, signature }.to_header()
+    });
+
+    // wss:// uses a pinned self-signed server cert (C2LY_CERT_SHA256); ws:// is plain;
+    // the second way (443) when the first does not answer.
+    let ((ws, act), _via_alt) = dial(url, quick).await?;
+    let (tx, mut control, mut device) = c2ly_protocol::transport::mux_watched(ws, act);
+    tx.send_json(PLANE_CONTROL, &hello).await?;
 
     // Challenge → Proof: sign the server's nonce with the device key; and first, the
     // server's own proof when it gives one: its pinned certificate's key signed our
     // nonce. (Both ways already end in the pinned TLS: through 443 it runs inside the
-    // WebSocket, see `open_tunnel`.)
-    match recv_json::<ServerMsg>(&mut control).await? {
-        ServerMsg::Challenge { nonce, cert, proof } => {
-            let pin = tls::pin().filter(|p| !p.trim().is_empty());
-            match (pin, cert, proof) {
-                (Some(pin), Some(cert), Some(proof)) => {
-                    tls::check_server_proof(&pin, &cert, &proof, &c2ly_protocol::server_proof_message(&server_nonce, &key.device_id()))
-                        .map_err(|e| anyhow!("the server could not prove who it is: {e}"))?;
-                }
-                _ => {}
-            }
-            // Sign the nonce bound to the certificate pinned here (login v2), so the
-            // signature is good only at the server that certificate belongs to.
-            let signed = match tls::pin().filter(|p| !p.trim().is_empty()) {
-                Some(pin) => c2ly_protocol::login_message(&nonce, &key.device_id(), &pin),
-                None => nonce.as_bytes().to_vec(),
-            };
-            tx.send_json(PLANE_CONTROL, &ClientMsg::Proof { signature: key.sign_b64(&signed) }).await?;
+    // WebSocket, see `open_tunnel`.) A server that took the quick login skips this.
+    let mut reply = recv_json::<ServerMsg>(&mut control).await?;
+    if let ServerMsg::Challenge { nonce, cert, proof } = reply {
+        if let (Some(pin), Some(cert), Some(proof)) = (pin.as_deref(), cert, proof) {
+            tls::check_server_proof(pin, &cert, &proof, &c2ly_protocol::server_proof_message(&server_nonce, &key.device_id()))
+                .map_err(|e| anyhow!("the server could not prove who it is: {e}"))?;
         }
-        ServerMsg::Error { message } => bail!("server refused login: {message}"),
-        other => return Err(anyhow!("expected a challenge, got {other:?}")),
+        // Sign the nonce bound to the certificate pinned here (login v2), so the
+        // signature is good only at the server that certificate belongs to.
+        let signed = match pin.as_deref() {
+            Some(pin) => c2ly_protocol::login_message(&nonce, &key.device_id(), pin),
+            None => nonce.as_bytes().to_vec(),
+        };
+        tx.send_json(PLANE_CONTROL, &ClientMsg::Proof { signature: key.sign_b64(&signed) }).await?;
+        reply = recv_json::<ServerMsg>(&mut control).await?;
     }
 
     // Welcome (or rejection: bad signature / single-session / unknown device).
-    match recv_json::<ServerMsg>(&mut control).await? {
+    match reply {
         ServerMsg::Welcome { proto, server, session_id, member, zip, cert, proof } => {
-            // The challenge came early: the server's proof comes here instead.
-            if let (Some(pin), Some(cert), Some(proof)) = (tls::pin().filter(|p| !p.trim().is_empty()), cert, proof) {
-                tls::check_server_proof(&pin, &cert, &proof, &c2ly_protocol::server_proof_message(&server_nonce, &key.device_id()))
+            // The challenge came early or not at all: the server's proof comes here.
+            if let (Some(pin), Some(cert), Some(proof)) = (pin.as_deref(), cert, proof) {
+                tls::check_server_proof(pin, &cert, &proof, &c2ly_protocol::server_proof_message(&server_nonce, &key.device_id()))
                     .map_err(|e| anyhow!("the server could not prove who it is: {e}"))?;
             }
             // The server compresses large frames to us; we do the same to it.
@@ -424,7 +448,7 @@ pub async fn run_m2_logged(
             }
         }
         ServerMsg::Error { message } => bail!("server rejected the device: {message}"),
-        other => return Err(anyhow!("unexpected reply after proof: {other:?}")),
+        other => return Err(anyhow!("expected a challenge or welcome, got {other:?}")),
     }
 
     let host = device::DeviceHost::with_consent(root, consent);

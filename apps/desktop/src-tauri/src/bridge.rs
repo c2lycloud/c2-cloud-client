@@ -92,10 +92,10 @@ const WINDOW_ONLY_CMDS: &[&str] = &[
     "set_mcp", "import_mcp", "set_keep_running", "set_member_name", "consent_reply", "apply_update", "installer_code",
     "quit_app", "vscode_install", "bridge_reply", "bridge_answer", "bridge_programs", "bridge_forget",
 ];
-/// Requests to the server only the window may send: moving the account, Claude's
+/// Requests to the server only the window may send: moving the account, a new sign-in code, Claude's
 /// sign-in, pairing a phone, and the link's own.
 const WINDOW_ONLY_MSGS: &[&str] = &[
-    "transfer_start", "account_login", "account_code", "account_logout", "account_token", "account_token_login",
+    "transfer_start", "login_code_new", "account_login", "account_code", "account_logout", "account_token", "account_token_login",
     "mobile_pair", "hello", "proof", "node_hello", "node_response", "node_stats", "echo",
 ];
 /// A `normal` program's own commands (beside `control`).
@@ -491,7 +491,7 @@ mod tests {
         assert_eq!(verdict(Scope::Normal, "control", &ctl("file_get")), Verdict::Allow);
         assert_eq!(verdict(Scope::Normal, "control", &ctl("chat_delete")), Verdict::Ask("chat_delete s1".into()));
         assert!(matches!(verdict(Scope::Normal, "control", &ctl("settings_set")), Verdict::Ask(_)));
-        for t in ["chat_delete_all", "transfer_start", "account_logout", "conv_stored", "mobile_pair", "import_chunk", "made_up"] {
+        for t in ["chat_delete_all", "transfer_start", "login_code_new", "account_logout", "conv_stored", "mobile_pair", "import_chunk", "made_up"] {
             assert_eq!(verdict(Scope::Normal, "control", &ctl(t)), Verdict::Deny, "{t}");
         }
         for c in ["run_shell", "file_read", "read_text", "consent_reply", "start", "set_consent", "list_dir", "__recent", "bridge_forget"] {

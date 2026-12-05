@@ -1964,15 +1964,15 @@ async function pickFolder() {
   try { const p = await invoke("pick_folder"); if (p) useFolder(p); } catch (err) { line("folder: " + err); }
 }
 // ---- moving to a new computer -------------------------------------------------------
-function showTransfer(text) {
+function showTransfer(text, title = "move.codeTitle", steps = "move.steps") {
   let v = {}; try { v = JSON.parse(text); } catch {}
   document.querySelector(".dlgback")?.remove();
   const until = v.until ? new Date(v.until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
   const back = el("div", "dlgback", `<div class="dlg"><b></b><div class="movecode"></div><div class="hint"></div>
     <div class="row"><span class="grow"></span><button type="button" class="ghost"></button><button type="button" class="primary">OK</button></div></div>`);
-  back.querySelector("b").textContent = t("move.codeTitle");
+  back.querySelector("b").textContent = t(title);
   back.querySelector(".movecode").textContent = v.code || "";
-  back.querySelector(".hint").textContent = t("move.steps", { t: until });
+  back.querySelector(".hint").textContent = t(steps, { t: until });
   const [copy, ok] = back.querySelectorAll("button");
   copy.textContent = t("move.copy");
   copy.addEventListener("click", () => navigator.clipboard?.writeText(v.code || "").then(() => { copy.textContent = t("move.copied"); }).catch(() => {}));
@@ -3021,6 +3021,7 @@ listen("c2ly-chat", (e) => {
   if (v.kind === "error" && !v.session && acctAskBusy) { acctAskBusy = false; if (settingsOpen) renderSettings(); }
   if (v.kind === "refined") { onRefined(v.text); return; }
   if (v.kind === "transfer_code") { showTransfer(v.text); return; }
+  if (v.kind === "login_code") { showTransfer(v.text, "code.newTitle", "code.steps"); return; }
   if (v.kind === "mobile_pair") { showPhonePair(v.text); return; }
   if (v.kind === "lbackup_chunk") { onBackupChunk(v.text); return; }
   if (v.kind === "export_chunk") { onExportChunk(v.text); return; }
@@ -4011,6 +4012,12 @@ function accountTab(p) {
   mv.addEventListener("click", async () => { if (await askConfirm(t("move.ask"))) send({ t: "transfer_start" }); });
   p.appendChild(el("div", "row")); p.lastChild.append(mv);
   p.appendChild(el("p", "hint", escHtml(t("move.hint"))));
+  // A new sign-in code when the old one may have leaked: the old one stops at once.
+  p.appendChild(heading("code.title"));
+  const nc = el("button", "ghost"); nc.type = "button"; nc.textContent = t("code.button");
+  nc.addEventListener("click", async () => { if (await askConfirm(t("code.ask"))) send({ t: "login_code_new" }); });
+  p.appendChild(el("div", "row")); p.lastChild.append(nc);
+  p.appendChild(el("p", "hint", escHtml(t("code.hint"))));
   // The employee's own data: every conversation of theirs goes on request (usage and
   // violation records are the company's and stay).
   p.appendChild(heading("acct.data"));

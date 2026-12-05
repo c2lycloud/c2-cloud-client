@@ -158,6 +158,10 @@ pub enum ClientMsg {
     /// `transfer_code`: JSON {code, text}); this computer is disabled once the new one
     /// signs in with it.
     TransferStart,
+    /// A new sign-in code for this account, for when the old one may have leaked (answered
+    /// with a `ChatEvent` of kind `login_code`: JSON {code, text}): the account's older
+    /// codes stop working at once; this computer stays signed in.
+    LoginCodeNew,
     /// The shop's plans and this employee's latest orders (answered with a `ChatEvent` of
     /// kind `shop`: JSON {plans, orders}).
     ShopGet,
@@ -1457,8 +1461,51 @@ pub fn server_proof_message(server_nonce: &str, device_id: &str) -> Vec<u8> {
 /// device pinned and to the device itself. A server that relays another server's nonce
 /// gets a signature that names its own certificate, which the other server refuses.
 pub fn login_message(nonce: &str, device_id: &str, pin: &str) -> Vec<u8> {
-    let pin: String = pin.trim().chars().filter(|c| *c != ':').collect::<String>().to_ascii_lowercase();
-    format!("c2ly login v2\0{pin}\0{nonce}\0{device_id}").into_bytes()
+    format!("c2ly login v2\0{}\0{nonce}\0{device_id}", clean_pin(pin)).into_bytes()
+}
+
+fn clean_pin(pin: &str) -> String {
+    pin.trim().chars().filter(|c| *c != ':').collect::<String>().to_ascii_lowercase()
+}
+
+/// The header of the WebSocket's upgrade request that carries a quick login: the Hello
+/// and a proof made without a challenge, so the server can answer the upgrade with
+/// Welcome at once (login in no round trip of its own). See [`QuickLogin`].
+pub const QUICK_LOGIN_HEADER: &str = "x-c2ly-login";
+
+/// A login sent with the upgrade request (header [`QUICK_LOGIN_HEADER`], base64url of
+/// this as JSON). The device signs [`quick_login_message`]: a nonce of its own and the
+/// time, bound to the certificate it pinned. The server takes it only within a few
+/// minutes of its own clock and only once per nonce; otherwise it challenges as usual,
+/// and the app answers the challenge (the Hello goes as a frame as well).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickLogin {
+    pub hello: ClientMsg,
+    pub nonce: String,
+    /// Unix seconds when it was signed.
+    pub at: u64,
+    pub signature: String,
+}
+
+/// What a device signs for a quick login (login v3).
+pub fn quick_login_message(nonce: &str, at: u64, device_id: &str, pin: &str) -> Vec<u8> {
+    format!("c2ly login v3\0{}\0{nonce}\0{at}\0{device_id}", clean_pin(pin)).into_bytes()
+}
+
+impl QuickLogin {
+    pub fn to_header(&self) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).unwrap_or_default())
+    }
+
+    pub fn from_header(h: &str) -> Option<Self> {
+        use base64::Engine as _;
+        if h.len() > 8192 {
+            return None;
+        }
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(h.trim()).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
 }
 
 /// Decode a plane payload into a typed message.
