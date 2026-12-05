@@ -1677,6 +1677,18 @@ function render(kind, text) {
       }
       return;
     }
+    // A server update cut the turn off: it continues by itself once the server is back.
+    // Stop (or any message) cancels that.
+    case "restarted": {
+      const n = add(el("div", "note", escHtml(t("restart.note"))));
+      if (!sink && current) {
+        const s = current;
+        const b = el("button", "ghost small retry", ""); b.type = "button"; b.textContent = t("resume.cancel");
+        b.addEventListener("click", () => { b.remove(); invoke("control", { msg: { t: "chat_stop", session: s } }).catch(() => {}); n.appendChild(el("span", "", " " + escHtml(t("resume.cancelled")))); });
+        n.appendChild(b);
+      }
+      return;
+    }
     // The Claude limit stopped it: the server sends "continue" once it resets. Stop
     // (or any message) cancels that.
     case "resume_at": {
