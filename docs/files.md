@@ -112,5 +112,7 @@ Claude 做好一个成品文件（报告、表格、压缩包）时会发一个 
 4. 中途放弃：`conv_cancel {session}`
 5. 搬回云端：按块 `conv_put {session, offset, data, sum, last}` → `conv_part {session, next}` …… → `conv_back {session}`。
    只能搬回当初从这台服务器搬走的那个包，一字节都不能改。
+6. 账号被管理员从别的服务器搬过来时，`usage` 里会有 `former`（旧账号 ID）。原来从旧服务器搬到本机的对话包，
+   可以照第 5 步原样传回新服务器；客户端应把按旧 ID 保存的对话归到新账号下面。
 
 每台设备同时最多 4 个 `conv_*` 请求。

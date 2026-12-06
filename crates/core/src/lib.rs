@@ -512,13 +512,13 @@ pub async fn run_m2_logged(
                 let Some(buf) = buf else { break };
                 // The server reports this device's spend as a `usage:<json>` line; the UI
                 // shows it, the CLI just prints it. Anything else on control is ignored.
-                if let Ok(ServerMsg::Usage { today, week, month, budget_usd, locked, quota, quota_at, expires_at, points, auto_renew, label, cloud, move_min, me, forecast }) =
+                if let Ok(ServerMsg::Usage { today, week, month, budget_usd, locked, quota, quota_at, expires_at, points, auto_renew, label, cloud, move_min, me, former, forecast }) =
                     c2ly_protocol::decode(&buf)
                 {
                     let v = serde_json::json!({
                         "today": today, "week": week, "month": month, "budget_usd": budget_usd,
                         "locked": locked, "quota": quota, "quota_at": quota_at, "expires_at": expires_at,
-                        "points": points, "auto_renew": auto_renew, "label": label, "cloud": cloud, "move_min": move_min, "me": me,
+                        "points": points, "auto_renew": auto_renew, "label": label, "cloud": cloud, "move_min": move_min, "me": me, "former": former,
                         "forecast": forecast
                     });
                     log(format!("usage:{v}"));

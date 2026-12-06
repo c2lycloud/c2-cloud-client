@@ -707,6 +707,43 @@ fn disk_digest(path: &std::path::Path) -> Result<(String, u64), String> {
     Ok((sha.finalize().iter().map(|b| format!("{b:02x}")).collect(), n))
 }
 
+/// The account was brought to another server and has a new id there: the conversations
+/// kept under its former id (`from`) are put under the new one (`account`). Only whole
+/// packages move, by renaming in the same folder tree; a name already taken under the
+/// new id is left where it was. How many moved.
+#[tauri::command]
+fn conv_adopt(app: AppHandle, account: String, from: String) -> Result<u64, String> {
+    let id_like = |s: &str| s.len() == 14 && s.starts_with("m-") && s[2..].chars().all(|c| c.is_ascii_hexdigit());
+    if !id_like(&from) || from == account {
+        return Err("not a former account".into());
+    }
+    let (old, new) = (conv_dir(&app, &from)?, conv_dir(&app, &account)?);
+    let Ok(list) = std::fs::read_dir(&old) else { return Ok(0) };
+    std::fs::create_dir_all(&new).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o700));
+    }
+    let mut n = 0;
+    for e in list.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(id) = name.strip_suffix(".c2conv") else { continue };
+        if !conv_id_ok(id) || !e.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let to = new.join(&name);
+        if std::fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        if std::fs::rename(e.path(), &to).is_ok() {
+            n += 1;
+        }
+    }
+    let _ = std::fs::remove_dir(&old); // only when nothing is left in it
+    Ok(n)
+}
+
 /// Start receiving a conversation's package.
 #[tauri::command]
 fn conv_begin(app: AppHandle, account: String, id: String) -> Result<(), String> {
@@ -1202,7 +1239,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![quit_app, start, pause, resume, stop, network_back,
             probe_link, verify_download, set_consent, set_consent_deny, set_writes_in_folder, set_network, consent_reply,
             chat_send, chat_stop, chat_list, chat_history, control, notify, open_url, set_keep_running, set_mcp, test_mcp, mcp_status, mcp_reconnect, import_mcp, open_in_editor, bridge_reply, bridge_answer, bridge_programs, bridge_forget, set_folders, pick_folder, apply_update, list_dir, read_text,
-            find_file, is_running, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, file_stat, file_read, download_begin, download_write, download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, set_member_name, seats, run_shell,
+            find_file, is_running, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, file_stat, file_read, download_begin, download_write, download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, conv_adopt, set_member_name, seats, run_shell,
             backup_append, backup_finish, backup_list, backup_remove, backup_read, vscode::vscode_editors, vscode::vscode_install])
         .build(tauri::generate_context!())
         .expect("error while building the C2LY Desk application")

@@ -31,7 +31,19 @@ function allConvs() {
   const there = new Set(sessions.map((c) => c.id));
   return sessions.concat(localConvs.filter((c) => !there.has(c.id)));
 }
+// The account was brought here from another server: what this computer keeps under
+// its former id there is put under this one (the server names the former ids).
+let adopted = "";
+async function adoptFormer() {
+  const me = lastUsage && lastUsage.me, former = (lastUsage && lastUsage.former) || [];
+  const key = me + ":" + former.join(",");
+  if (!me || !former.length || adopted === key) return;
+  adopted = key;
+  for (const from of former) await invoke("conv_adopt", { account: me, from }).catch(() => 0);
+}
+
 async function loadLocal() {
+  await adoptFormer();
   const account = localAccount();
   let all = [];
   if (account) all = await invoke("conv_list", { account }).catch(() => []);
@@ -211,7 +223,8 @@ setInterval(moveTick, MOVE_EVERY_MS);
 // The server's list arrived, or the account is known now.
 let localTimer = null, localFor = "";
 function localSync() {
-  const account = localAccount();
+  // Again when the server names a former id of the account (brought from another server).
+  const account = localAccount() + "|" + ((lastUsage && lastUsage.former) || []).join(",");
   if (account !== localFor) { localFor = account; loadLocal(); }
   clearTimeout(localTimer);
   localTimer = setTimeout(() => { reconcileLocal().then(moveTick); }, 4000);

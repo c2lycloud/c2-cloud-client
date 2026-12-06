@@ -507,6 +507,10 @@ pub enum ServerMsg {
         /// on this computer, apart from another account's.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         me: String,
+        /// The ids the owner had on another server before their account was brought
+        /// here: conversations the app keeps under one of them are theirs here now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        former: Vec<String>,
     },
     /// The answer to `RedeemCard`: whether it worked, why not, and the account's new end.
     CardResult {

@@ -139,6 +139,7 @@
  "cloud": true,
  "move_min": 0,
  "me": "m-884c98ea7dc5",
+ "former": ["m-1a2b3c4d5e6f"],
  "locked": null,
  "budget_usd": null}
 ```
@@ -153,6 +154,7 @@
 | `label` | 账号编号 |
 | `cloud` | `true`：对话默认在云端容器里运行 |
 | `me` | 账号 ID |
+| `former` | 这个账号从别的服务器搬过来之前的账号 ID（没有就不发）。本机按旧 ID 保存的对话（见 files.md 第 8 节）现在属于这个账号 |
 | `locked` | 整个服务暂停时的原因 |
 | `budget_usd` | 本设备 24 小时花费上限（如果有） |
 
