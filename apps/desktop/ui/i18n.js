@@ -618,6 +618,7 @@ function serverText(msg) {
         ? L(`这条消息已被拦截：违反公司使用规则（${why}）。警告 ${m[2]}/${m[3]}：第 ${m[3]} 次将暂停你的使用。`, `Message bloqué : il enfreint les règles d'usage de l'entreprise (${why}). Avertissement ${m[2]} sur ${m[3]} : au ${m[3]}e, votre accès sera suspendu.`)
         : L(`这条消息已被拦截：违反公司使用规则（${why}）。你的使用已暂停，请联系管理员。`, `Message bloqué : il enfreint les règles d'usage de l'entreprise (${why}). Votre accès est suspendu ; contactez votre administrateur.`);
     }],
+    [/too many new conversations in an hour/, () => L("一小时内新开的对话太多，请稍后再开新对话。", "Trop de nouvelles conversations en une heure ; attendez avant d'en ouvrir une autre.")],
     [/your weekly quota resets (.*) \(French time\); your account is paused/, (m) => L(`你的周额度 ${m[1]}（法国时间）重置，账号已暂停，需要管理员手动开启。`, `Votre quota hebdomadaire se remet à zéro le ${m[1]} (heure de Paris) ; votre compte est en pause jusqu'à ce que votre administrateur le réactive.`)],
     [/your use is paused for breaking the company's usage rules \(([^)]*)\)/, (m) => L(`你因违反公司使用规则（${ruleWhy(m[1])}）已被暂停使用，请联系管理员。`, `Votre accès est suspendu pour infraction aux règles d'usage (${ruleWhy(m[1])}) ; contactez votre administrateur.`)],
     // Claude Code's own words when the subscription's window is used up; its time is
@@ -638,6 +639,9 @@ function serverText(msg) {
   function ruleWhy(w) {
     if (/safety rules/.test(w)) return L("试图绕过安全规则", "contournement des règles de sécurité");
     if (/sexual/.test(w)) return L("色情内容", "contenu sexuel");
+    if (/distillation/.test(w)) return L("模型蒸馏或采集训练数据", "distillation de modèle ou collecte de données d'entraînement");
+    if (/relaying/.test(w)) return L("中转或共享账号", "relais ou partage du compte");
+    if (/in bulk/.test(w)) return L("脚本批量开对话", "conversations lancées en série par un script");
     return L("公司禁用词", "mot interdit par l'entreprise");
   }
   for (const [re, f] of rules) { const m = msg.match(re); if (m) return f(m); }

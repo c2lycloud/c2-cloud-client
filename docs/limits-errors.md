@@ -61,6 +61,25 @@
 | `the service is locked: …` / `paused: …` | 服务暂停或账号暂停（例如到期） |
 | `the server is busy (memory); try again in a moment` | 服务器内存紧张，等了 2 分钟仍不够 |
 | `Claude is no longer waiting for this answer` | 卡片已关闭 |
+| `this message was blocked: it breaks the company's usage rules (原因). Warning N of M: at M your use is paused` | 违反使用规则，这条消息没有发给 Claude；到第 M 次账号被暂停 |
+| `this message was blocked: it breaks the company's usage rules (原因). Your use is now paused; ask your administrator` | 违规次数已满，账号暂停，需要管理员恢复 |
+| `too many new conversations in an hour; wait before starting another` | 一小时内新开的对话太多（见下面「使用规则」） |
+
+### 使用规则
+
+服务器在每条消息发给 Claude 之前检查，命中的消息不会发出去，并记一次违规。括号里的原因是下面之一：
+
+| 原因（英文原文） | 含义 |
+|---|---|
+| `asking to get around Claude's safety rules` | 试图绕过 Claude 的安全规则 |
+| `sexual content` | 色情内容 |
+| `model distillation or collecting training data` | 模型蒸馏：批量抓取模型输出、构造合成训练数据、SFT/RL 数据采集、评测刷题 |
+| `relaying or sharing the account` | 把 Claude 账号接入中转、号池、分发池，或转售、共享 |
+| `conversations started in bulk by a script` | 脚本批量开对话：一小时内新开太多，或开了马上删、反复循环 |
+| `a word the company does not allow` | 管理员另加的禁用词 |
+
+写第三方客户端或自动化脚本时请注意「脚本批量开对话」这一条：不要用「发一条消息、立刻删掉对话、再新开」的方式循环调用。
+同一个对话里连续发消息、正常地开新对话、长时间写代码跑测试都不受影响。具体数量由服务器管理员设置。
 
 不是错误、但要显示给用户的：
 
