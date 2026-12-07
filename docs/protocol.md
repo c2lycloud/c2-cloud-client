@@ -260,15 +260,22 @@ if hashlib.sha256(der).hexdigest() != pin:
 
 ## 5. 第二台电脑
 
-一个账号默认只允许一台电脑在线。
+一个账号可以在两台电脑上保持登录（比如公司和家里），但同一时间只有一台在线。
 
 - **同一台设备**连第二次：服务器先探测旧连接（最多约 14 秒），旧连接还活着就拒绝新连接
   （`device already has an active session`）。所以掉线重连时可能要等一下，请按下面的退避策略重试。
 - **同一账号的另一台设备**：
-  - 新设备用加入码注册成功后，账号原来的设备被停用（收到 `this account moved to another computer; this one is signed out`）。
-  - 已注册的两台设备抢着在线时，服务器会比较两台设备的「资历」决定留哪台，输的一台被封。
-    用户亲手点「连接」（`takeover: true`）可以把另一台踢下线。
+  - 新设备用加入码注册成功后，它和账号上一次用过的那台设备都保持登录；更早的设备被停用
+    （收到 `this account moved to another computer; this one is signed out`）。
+    用「换电脑」的一次性码注册时，原来的设备全部停用。
+  - 这两台设备轮流在线：用户亲手连接（`takeover: true`）的一台把另一台踢下线，
+    被踢的一台收到 `this account was signed in on another computer; this one is signed out`。
+    它**没有被停用**，下次亲手连接时照样能连上（并把另一台踢下线），不需要再输加入码。
+  - 自动重连（`takeover: false`）时另一台在线，会被拒绝：
+    `this account is online on another computer; connect here by hand to sign it out there`。
+  - 不属于这两台的已注册设备抢着在线时，服务器会比较「资历」决定留哪台，输的一台被封。
   - **不要在自动重连时写 `takeover: true`**，否则两台电脑会互相踢个不停。
+    官方客户端只在打开 App 自动连接和用户点「连接」时写 `true`。
 
 ## 6. 重连策略
 

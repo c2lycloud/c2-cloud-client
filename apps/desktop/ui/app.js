@@ -394,7 +394,14 @@ listen("c2ly-status", (e) => {
     }
   }
   // Refusals that retrying cannot help: stop, and say why with what to do.
-  if (state === "error" && /device is disabled|has been blocked|moved to another computer|signed out/.test(detail || "") && running) {
+  if (state === "error" && /signed in on another computer/.test(detail || "") && running) {
+    // The account's other computer took its turn: this one stays signed in. It stops
+    // here (no retry, which would take the turn back), connects again when the app
+    // next opens, or at once from the button.
+    invoke("stop").catch(() => {});
+    running = false; setStatus("stopped");
+    askConfirm(t("conn.otherPc"), t("conn.otherPcGo")).then((ok) => { if (ok && !running) connect(); });
+  } else if (state === "error" && /device is disabled|has been blocked|moved to another computer|signed out/.test(detail || "") && running) {
     disconnect();
     tell(connWhy || serverText(detail));
   }

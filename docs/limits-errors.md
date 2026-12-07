@@ -32,7 +32,8 @@
 已在线的设备可能收到下面这些，随后被断开，**不要自动重连**：
 
 - `this account moved to another computer; this one is signed out`
-- `this account was signed in on another computer; this one is signed out`
+- `this account was signed in on another computer; this one is signed out`：账号的另一台电脑接手了。这台设备没有被停用，
+  用户想回到这台时再亲手连接（`takeover: true`）即可，不需要加入码
 - `this computer was blocked: the account's own computer connected; ask your administrator`
 
 ### 登录前的连接限制
