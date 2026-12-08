@@ -17,6 +17,7 @@ static OUTBOX: Mutex<Option<mpsc::UnboundedSender<ClientMsg>>> = Mutex::new(None
 /// Called by the connection loop once logged in: messages sent from now on go to it.
 pub(crate) fn connect() -> mpsc::UnboundedReceiver<ClientMsg> {
     let (tx, rx) = mpsc::unbounded_channel();
+    crate::forward::reset();
     *OUTBOX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     rx
 }

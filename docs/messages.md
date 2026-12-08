@@ -49,6 +49,9 @@
 | `import_chunk` | `id, seq, data, last` | `import_done` / `import_error` |
 | `conv_move` / `conv_get` / `conv_stored` / `conv_cancel` / `conv_put` | 见 files.md | `conv_*` |
 | `term_open` / `term_input` / `term_resize` / `term_close` / `term_list` | 见 files.md | `term_*` |
+| `port_open` | `id, port` | `port_opened` / `port_error`，之后 `port_data`、`port_closed`（见 files.md「端口转发」） |
+| `port_data` | `stream, data`（base64） | 无；流已不存在时回 `port_closed` |
+| `port_close` | `stream` | 无 |
 
 ### Claude 账号和设置
 

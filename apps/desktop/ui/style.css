@@ -1194,3 +1194,13 @@ body.cloud.daylight .cube3d ellipse:not(.c3glow) { opacity: .12; }
 
 /* VS Code extension: one button per editor (settings > general) */
 .vsx { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+
+/* A port of the cloud computer, opened on this computer (ports.js). */
+.portpanel { position: absolute; top: 46px; right: 14px; z-index: 30; width: min(360px, calc(100vw - 28px)); padding: 12px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--lift-hi, 0 10px 30px rgba(0,0,0,.35)); }
+.portpanel .hint { margin: 6px 0 10px; font-size: 12.5px; }
+.portrow { display: flex; align-items: center; gap: 8px; }
+.portrow input { flex: 1; min-width: 0; }
+.portnote { color: #fbbf24; font-size: 12.5px; margin: 8px 0 0; }
+.portitem { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; }
+.portitem a { color: var(--accent, #ff5e8e); cursor: pointer; text-decoration: none; }
+.portitem .faint { color: var(--faint); font-size: 12px; }

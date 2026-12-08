@@ -409,6 +409,16 @@ pub enum ClientMsg {
     TermClose { term: String },
     /// The account's terminals that are running (`term_list` {terms}).
     TermList,
+    /// C2 Cloud: one connection to a port of the account's own container (what the
+    /// customer started there, listening on its loopback), for the app's listener on
+    /// 127.0.0.1 of the customer's computer. Answered with `port_opened` {id, stream,
+    /// port}, then `port_data` {stream, data (base64)}, … and `port_closed` {stream,
+    /// error?}; or `port_error` {id, error}.
+    PortOpen { id: String, port: u16 },
+    /// Bytes for the port (base64). An unknown stream is answered with `port_closed`.
+    PortData { stream: String, data: String },
+    /// The app's side of the stream has closed.
+    PortClose { stream: String },
     /// The button the administrator put on the account page was clicked: the
     /// administrators are told who (answered with a `ChatEvent` of kind `account_ask_ok`).
     AccountAsk,

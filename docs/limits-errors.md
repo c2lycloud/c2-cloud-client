@@ -63,6 +63,11 @@
 | `Claude is no longer waiting for this answer` | 卡片已关闭 |
 | `this message was blocked: it breaks the company's usage rules (原因). Warning N of M: at M your use is paused` | 违反使用规则，这条消息没有发给 Claude；到第 M 次账号被暂停 |
 | `this message was blocked: it breaks the company's usage rules (原因). Your use is now paused; ask your administrator` | 违规次数已满，账号暂停，需要管理员恢复 |
+| `nothing answers on port N in your cloud computer (…)` | 端口转发：容器里没有程序在这个端口上监听 |
+| `your cloud computer is not running; start a conversation or a terminal first` | 端口转发：容器没在运行 |
+| `too many connections are open through forwarded ports (32); close some first` | 端口转发：同时打开的流到了上限 |
+| `ports below 1024 are not forwarded` | 端口转发：端口号太小 |
+| `forwarding ports is turned off on this server` | 端口转发：管理员关闭了这个功能 |
 | `too many new conversations in an hour; wait before starting another` | 一小时内新开的对话太多（见下面「使用规则」） |
 
 ### 使用规则

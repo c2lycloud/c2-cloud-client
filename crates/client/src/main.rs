@@ -37,7 +37,11 @@
 //!                                                 /term <terminal> (attach again),
 //!                                                 /tin <text>, /tkey <enter|esc|up|…>,
 //!                                                 /tclose, /tlist; what it draws goes
-//!                                                 to C2LY_TERM_LOG if set.
+//!                                                 to C2LY_TERM_LOG if set;
+//!                                                 /fwd <port> [local port] (a port of
+//!                                                 the cloud computer, opened here on
+//!                                                 127.0.0.1), /fwd (the open ones),
+//!                                                 /unfwd <local port>.
 //!
 //! Release tooling, run offline by whoever holds the release key:
 //!
@@ -146,6 +150,8 @@ fn chat_terminal() -> Current {
     use c2ly_protocol::ClientMsg;
     let current: Current = Default::default();
     let cur = current.clone();
+    // For what a command has to wait on (opening a local port).
+    let rt = tokio::runtime::Handle::try_current().ok();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {
             let line = line.trim().to_string();
@@ -211,6 +217,26 @@ fn chat_terminal() -> Current {
                     .to_string(),
                 },
                 ("/tclose", _) => ClientMsg::TermClose { term: current_term() },
+                // A port of the cloud computer on this computer's loopback.
+                ("/fwd", arg) => {
+                    let mut ports = arg.split_whitespace().map(|p| p.parse::<u16>());
+                    match (ports.next(), ports.next()) {
+                        (None, _) => println!("[ports: {}]", c2ly_core::forward::list()),
+                        (Some(Ok(remote)), local) => match rt.as_ref().ok_or_else(|| anyhow::anyhow!("not available here")).and_then(|rt| rt.block_on(c2ly_core::forward::start(remote, local.and_then(|l| l.ok())))) {
+                            Ok(port) => println!("[port {remote} of the cloud computer: http://127.0.0.1:{port}]"),
+                            Err(e) => eprintln!("[fwd: {e}]"),
+                        },
+                        _ => eprintln!("[fwd: /fwd <port> [local port]]"),
+                    }
+                    continue;
+                }
+                ("/unfwd", arg) => {
+                    match arg.trim().parse::<u16>() {
+                        Ok(local) if c2ly_core::forward::stop(local) => println!("[port {local} closed here]"),
+                        _ => eprintln!("[unfwd: no such local port]"),
+                    }
+                    continue;
+                }
                 ("/ls", path) => {
                     match list_files(path.trim()) {
                         Ok(lines) => lines.iter().for_each(|l| println!("{l}")),

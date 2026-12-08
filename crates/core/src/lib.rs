@@ -15,6 +15,7 @@ pub mod folders;
 pub mod hooks;
 pub mod mcp;
 pub mod chat;
+pub mod forward;
 pub mod identity;
 pub mod sandbox;
 pub mod supervisor;
@@ -522,6 +523,8 @@ pub async fn run_m2_logged(
                         "forecast": forecast
                     });
                     log(format!("usage:{v}"));
+                } else if forward::on_frame(&buf) {
+                    // A forwarded port's data: carried to its connection, not logged.
                 } else if let Some(line) = chat::line(&buf) {
                     log(line);
                 } else if let Ok(ServerMsg::Error { message }) = c2ly_protocol::decode(&buf) {

@@ -100,6 +100,41 @@ Claude 做好一个成品文件（报告、表格、压缩包）时会发一个 
 | `export_mine {work}` | 把账号自己的数据（对话、记忆、指令、设置；不含 Claude 登录）打包导出，分块发回 `export_chunk`：`{name, seq, data, last, size}`。`work: true` 连工作文件夹一起（最多 1 GB） |
 | `import_chunk {id, seq, data, last}` | 把导出包传回来导入，最后一块之后回 `import_done` 或 `import_error` |
 | `term_open {id, term?, session?, cols, rows}` | 打开终端模式（容器里的 Claude Code 全屏界面），之后 `term_input` / `term_resize` / `term_close`，输出以 `term_out`（base64）发来。每个账号最多 4 个终端 |
+| `port_open {id, port}` | 端口转发：连到容器里 `port` 端口的一条连接，见下面「端口转发」 |
+
+### 端口转发：在用户电脑上打开容器里的网页
+
+用户在容器里启动的服务（开发服务器、Notebook 等）只在容器内部能访问：容器没有对外端口，
+ngrok、cloudflared 这类公开隧道也被禁止。端口转发让**用户自己的电脑**访问它，不产生任何公网地址。
+
+做法：客户端在本机 `127.0.0.1` 上监听一个端口；浏览器每连上来一条连接，客户端就向服务器开一条流：
+
+1. 发 `port_open {id, port}`（`id` 自己取，用来对上回复；`port` 是容器里的端口，1024 到 65535）。
+2. 收到 `port_opened {id, stream, port}`：连上了，`stream` 是这条流的编号。
+   失败则收到 `port_error {id, port, error}`。
+3. 浏览器发来的字节：`port_data {stream, data}`（`data` 是 base64，一条消息的 base64 不超过 256 KB，
+   建议每次 32 KB 原始数据）。
+4. 容器里的程序回的字节：服务器发来 `port_data {stream, data}`（base64）。
+5. 任何一边关闭：客户端发 `port_close {stream}`；服务器发来 `port_closed {stream, error?}`。
+
+`port_opened`、`port_error`、`port_data`、`port_closed` 都是 `chat_event`（`session` 为空，`kind` 是这个名字，
+`text` 是 JSON）。
+
+规则和限制：
+
+- 只能连**自己账号**的容器，服务器按登录的设备判断，请求里没有、也不能指定别人。
+- 服务器连的是容器的回环地址（`127.0.0.1` 或 `::1`），所以只监听 localhost 的开发服务器也能用。
+- 容器没在运行时不会为此启动它（`your cloud computer is not running…`）：先开一个对话或终端。
+- 有流开着时容器不会因闲置被停。
+- 每个账号同时最多 32 条流（浏览器打开一个页面通常用 6 条）。
+- 流属于发起它的那条连接：连接断开（关掉客户端、电脑休眠）流就结束，重连后要重新 `port_open`。
+- 账号被暂停或到期，流立即结束（容器也会被停）。Claude 的用量额度用完**不影响**端口转发：看自己的网页不消耗 Claude。
+- 客户端**必须只监听 `127.0.0.1`**，不要监听 `0.0.0.0`：把它开放给别的机器等于自己搭了一条公开隧道，
+  属于使用规则禁止的中转。
+- 容器里的程序长时间不读数据（10 秒），服务器会结束这条流。
+- 管理员可以整台服务器关闭这个功能（`forwarding ports is turned off on this server`）。
+
+参考实现：`crates/core/src/forward.rs`（监听、开流、收发），命令行客户端的 `/fwd <端口>`。
 
 ## 8. 对话搬到本机（可选）
 

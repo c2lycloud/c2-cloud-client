@@ -191,6 +191,24 @@ fn control(msg: serde_json::Value) -> Result<(), String> {
     c2ly_core::chat::send(msg).map_err(|e| e.to_string())
 }
 
+/// C2 Cloud: a port of the cloud computer opened on this computer's loopback
+/// (c2ly_core::forward). The local port it listens on.
+#[tauri::command]
+async fn port_forward(port: u16, local: Option<u16>) -> Result<u16, String> {
+    c2ly_core::forward::start(port, local).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn port_stop(local: u16) -> bool {
+    c2ly_core::forward::stop(local)
+}
+
+/// The ports open here: `[{local, remote, connections, error}]`.
+#[tauri::command]
+fn port_list() -> serde_json::Value {
+    c2ly_core::forward::list()
+}
+
 /// This computer's MCP servers, offered to Claude (see c2ly_core::mcp).
 #[tauri::command]
 async fn set_mcp(servers: Vec<c2ly_core::mcp::ServerConfig>) {
@@ -1032,7 +1050,13 @@ fn clipboard_code() -> Option<String> {
 /// Open a link (the sign-in page) in the system browser. Only https links.
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") {
+    // A port of the cloud computer opened here (`port_forward`): this computer's own
+    // loopback, by number, and nothing else over plain http.
+    let forwarded = url.strip_prefix("http://127.0.0.1:").is_some_and(|rest| {
+        let port = rest.split('/').next().unwrap_or_default();
+        !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+    });
+    if !forwarded && !url.starts_with("https://") {
         return Err("only https links open".into());
     }
     open_any(&url)
@@ -1240,7 +1264,7 @@ fn main() {
             probe_link, verify_download, set_consent, set_consent_deny, set_writes_in_folder, set_network, consent_reply,
             chat_send, chat_stop, chat_list, chat_history, control, notify, open_url, set_keep_running, set_mcp, test_mcp, mcp_status, mcp_reconnect, import_mcp, open_in_editor, bridge_reply, bridge_answer, bridge_programs, bridge_forget, set_folders, pick_folder, apply_update, list_dir, read_text,
             find_file, is_running, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, file_stat, file_read, download_begin, download_write, download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, conv_adopt, set_member_name, seats, run_shell,
-            backup_append, backup_finish, backup_list, backup_remove, backup_read, vscode::vscode_editors, vscode::vscode_install])
+            backup_append, backup_finish, backup_list, backup_remove, backup_read, port_forward, port_stop, port_list, vscode::vscode_editors, vscode::vscode_install])
         .build(tauri::generate_context!())
         .expect("error while building the C2LY Desk application")
         .run(|app, event| {
