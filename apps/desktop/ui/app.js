@@ -2797,6 +2797,8 @@ E("input").addEventListener("keydown", (ev) => {
   if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
     popIdx = (popIdx + (ev.key === "ArrowDown" ? 1 : popItems.length - 1)) % popItems.length;
     popup.querySelectorAll("button").forEach((b, i) => b.classList.toggle("cur", i === popIdx));
+    // The list scrolls with the keys, so the chosen one stays in sight.
+    const cur = popup.querySelector("button.cur"); if (cur) cur.scrollIntoView({ block: "nearest" });
   } else if (ev.key === "Enter" && popKind === "slash" && popItems.some((it) => it.n.toLowerCase() === (popWord() || {}).w?.toLowerCase())) {
     // The command is already typed in full: Enter sends it rather than completing it again.
     closePopup(); return;

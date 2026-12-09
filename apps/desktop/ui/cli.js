@@ -54,6 +54,7 @@ function drawHist() {
     b.addEventListener("mousedown", (ev) => { ev.preventDefault(); pickHist(k); });
     histPop.appendChild(b);
   });
+  const cur = histPop.querySelector("button.cur"); if (cur) cur.scrollIntoView({ block: "nearest" });
 }
 function pickHist(k) { const h = histItems[k]; closeHist(h != null ? h : histBefore); E("input").focus(); }
 E("input").addEventListener("keydown", (ev) => {
