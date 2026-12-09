@@ -211,7 +211,7 @@
 
 - 只能在云端容器里运行，`place: "computer"` 加 `agent` 会被拒绝。
 - 没有：回到之前某条消息重来（`chat_rewind`）、在终端里打开、搬到本机、插件、订阅额度数字。对这种对话发这些请求会收到错误 `this is only available in a conversation with Claude`。
-- `model` 填那个助手自己的模型名（例如 `gpt-5.5`）；`effort` 填它没有的档位时按它自己的默认。
+- `model` 填那个助手自己的模型名（例如 `gpt-6.2-sol`；能用哪些由用户的账号决定）；`model` 或 `effort` 填了它没有的值时，按它自己的默认，不报错。
 - 一轮进行中再发的消息会排队，等这一轮结束后合并成下一条发出。
 - 助手用**用户自己的账号**登录（ChatGPT 订阅），没登录时发消息会收到错误 `ChatGPT (Codex) is not signed in: …`。登录流程：
   1. 发 `agents_get`，看 `signed_in`。
