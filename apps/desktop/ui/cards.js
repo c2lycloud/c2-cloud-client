@@ -108,7 +108,9 @@ function approveCard(text) {
   let v; try { v = JSON.parse(text); } catch { return; }
   const card = el("div", "qcard actcard", "<div class='ptop'></div><div class='atitle'></div><div class='abody'></div><div class='row qrow2'></div>");
   card.dataset.qid = v.id; card.dataset.session = current || "";
-  card.querySelector(".ptop").textContent = t("act.title");
+  // Another assistant's conversation (agents.js) names that assistant.
+  const who = typeof convAgent === "function" ? convAgent() : "claude";
+  card.querySelector(".ptop").textContent = who === "claude" ? t("act.title") : t("act.titleOther", { n: agentName(who) });
   card.querySelector(".atitle").textContent = v.title || v.name || "";
   const body = card.querySelector(".abody");
   if (v.command) { const c = el("pre", "cccmd", ""); c.textContent = "$ " + v.command; body.appendChild(c); }
