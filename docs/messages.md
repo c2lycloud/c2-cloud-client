@@ -19,7 +19,7 @@
 | t | 字段 | 回复 |
 |---|---|---|
 | `chat_list` | — | `chat_sessions` |
-| `chat_send` | `session?, text, id?, model?, effort?, images?, plan?, ask?, place?, folder?` | `accepted`、`created`、对话事件 |
+| `chat_send` | `session?, text, id?, model?, effort?, images?, plan?, ask?, place?, folder?, agent?` | `accepted`、`created`、对话事件 |
 | `chat_stop` | `session` | 这一轮结束时的 `status: idle` |
 | `chat_answer` | `session, id, answer` | `answer` 事件 |
 | `chat_rewind` | `session, at?, text, model?, effort?, images?, plan?` | 新对话的 `created` 和事件 |
@@ -172,6 +172,7 @@
 | `waiting` | `question` / `plan` / `approve` / 无 |
 | `archived` | 已归档 |
 | `on_computer` | 在用户电脑上运行（不是云端） |
+| `agent` | 用的助手不是 Claude 时才有，例如 `codex`（见 [chat.md](chat.md) 第 8 节） |
 | `folder` | 本机项目文件夹 |
 | `device` | 最近一条消息来自哪台电脑 |
 | `project` / `project_id` | 所属共享项目 |

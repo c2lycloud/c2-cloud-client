@@ -96,6 +96,11 @@ pub enum ClientMsg {
         /// before anything that changes something in the container. `None`: as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask: Option<bool>,
+        /// C2 Cloud, for a new conversation in the cloud container: the assistant it runs
+        /// with (`codex`); `None` or `claude`: Claude Code. Fixed once the conversation
+        /// exists; refused when the server does not offer that assistant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
         /// The app's own id for this message: the server answers a `ChatEvent` of kind
         /// `accepted` with it as soon as it has the message, and takes the same id only
         /// once (an app that did not hear the answer sends it again after reconnecting).
@@ -650,6 +655,9 @@ pub struct ChatSessionInfo {
     /// It waits for its owner: `question`, `plan` or `approve` (an action to allow).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
+    /// C2 Cloud: the assistant it runs with when that is not Claude Code (`codex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// One stored transcript entry (same kinds as `ChatEvent`, without the live ones).

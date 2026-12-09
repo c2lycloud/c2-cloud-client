@@ -139,6 +139,12 @@ fn place() -> Option<String> {
     std::env::var("C2LY_PLACE").ok().filter(|p| !p.is_empty())
 }
 
+/// The assistant a new conversation in the cloud container runs with (`C2LY_AGENT=codex`);
+/// unset: Claude Code.
+fn agent() -> Option<String> {
+    std::env::var("C2LY_AGENT").ok().filter(|a| !a.is_empty())
+}
+
 /// The model to ask for in chat mode (`C2LY_CHAT_MODEL`), else the account's default.
 fn model() -> Option<String> {
     std::env::var("C2LY_CHAT_MODEL").ok().filter(|m| !m.is_empty())
@@ -158,7 +164,7 @@ fn chat_terminal() -> Current {
             let session = cur.lock().unwrap().clone();
             let msg = match line.split_once(' ').unwrap_or((line.as_str(), "")) {
                 ("", _) => continue,
-                ("/new", text) => ClientMsg::ChatSend { session: None, text: text.to_string(), model: model(), effort: None, images: vec![], folder: None, plan: None, place: place(), ask: None, id: None },
+                ("/new", text) => ClientMsg::ChatSend { session: None, text: text.to_string(), model: model(), effort: None, images: vec![], folder: None, plan: None, place: place(), ask: None, agent: agent(), id: None },
                 ("/stop", _) => ClientMsg::ChatStop { session: session.unwrap_or_default() },
                 ("/list", _) => ClientMsg::ChatList,
                 ("/history", _) => ClientMsg::ChatHistory { session: session.unwrap_or_default(), before: None },
@@ -300,7 +306,7 @@ fn chat_terminal() -> Current {
                     }
                     continue;
                 }
-                _ => ClientMsg::ChatSend { session, text: line.clone(), model: model(), effort: None, images: vec![], folder: None, plan: None, place: place(), ask: None, id: None },
+                _ => ClientMsg::ChatSend { session, text: line.clone(), model: model(), effort: None, images: vec![], folder: None, plan: None, place: place(), ask: None, agent: agent(), id: None },
             };
             if let Err(e) = send(msg) {
                 eprintln!("[not sent: {e}]");

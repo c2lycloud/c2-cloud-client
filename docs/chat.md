@@ -54,6 +54,7 @@
 | `ask` | `true`：Claude 在容器里改动任何东西之前都先问用户（`approve` 卡片）；`false` 关闭；不填保持原样 |
 | `place` | 只对新对话有效。`"computer"`：在用户电脑上运行（需要实现设备通道）；其他或不填：云端容器 |
 | `folder` | 本机项目文件夹路径。**只做云端客户端时不要填**（填了会触发设备通道调用） |
+| `agent` | 只对云端容器里的新对话有效：用哪个助手。`"codex"`：ChatGPT（Codex）；不填或 `"claude"`：Claude。对话建立后不能改。服务器没开放这个助手时回错误（见第 8 节） |
 
 消息正文最长 400 KB，更长的请当成文件上传（见 [files.md](files.md)）。
 
@@ -185,3 +186,33 @@
 一个账号同时运行的对话数有上限（默认 1，管理员可调到最多 8）。超过时收到
 `{n} conversations are already working (your limit); wait for one or stop it first`。
 另外每一轮有花费上限（默认 5 美元），到了会自动停止并发 `turn_cap`。
+
+## 8. 其他助手（ChatGPT / Codex）
+
+**状态：服务器端已实现，默认关闭，正式服务器上还没有开放。** 开放后这一节才对你的用户生效；现在发 `agent: "codex"` 会收到错误 `ChatGPT (Codex) is not offered on this server`。
+
+云端容器里除了 Claude，还可以让另一个助手在同一个容器、同一份文件上工作。新对话时带上 `agent`（见第 2 节的可选字段），之后这个对话一直用它。
+
+**你的客户端几乎不用改。** 另一个助手的输出被服务器翻译成和 Claude 对话相同的事件：
+
+| 助手做的事 | 你收到的事件 |
+|---|---|
+| 回答的文字 | `delta`（流式）、`text`（整段） |
+| 思考 | `thinking_delta`、`thinking` |
+| 运行命令、读写文件等 | `step`、`step_done`（格式同第 3 节；认不出类型的工具只有 `id`、`name`、`title`） |
+| 它的任务列表 | `todos` |
+| 一轮结束 | `stats`（多一个字段 `agent`；`cost_usd` 恒为 0，token 数只在助手报告时才有）、`status: idle` |
+| 提问、计划、交付文件 | `question`、`plan`、`file`，回答方式不变 |
+| 改动前先问（`ask: true`） | `approve` 卡片，回答方式不变 |
+
+对话列表里这种对话多一个字段 `agent`（见 [messages.md](messages.md)），用来显示标记。
+
+**和 Claude 对话的差别：**
+
+- 只能在云端容器里运行，`place: "computer"` 加 `agent` 会被拒绝。
+- 没有：回到之前某条消息重来（`chat_rewind`）、在终端里打开、搬到本机、插件、订阅额度数字。对这种对话发这些请求会收到错误 `this is only available in a conversation with Claude`。
+- `model` 填那个助手自己的模型名（例如 `gpt-5.5`）；`effort` 填它没有的档位时按它自己的默认。
+- 一轮进行中再发的消息会排队，等这一轮结束后合并成下一条发出。
+- 助手用**用户自己的账号**登录（ChatGPT 订阅或 OpenAI 密钥），没登录时发消息会收到错误 `ChatGPT (Codex) is not signed in: …`。登录用的消息还没有定，定了以后写在这里。
+- 使用规则、安全守卫、计划模式对它同样生效。
+

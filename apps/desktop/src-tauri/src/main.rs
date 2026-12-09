@@ -1132,7 +1132,7 @@ fn set_keep_running(state: State<'_, AppState>, on: bool) {
 /// Conversations: what the user types goes to the server over the live connection.
 #[tauri::command]
 fn chat_send(session: Option<String>, text: String, model: Option<String>, effort: Option<String>) -> Result<(), String> {
-    c2ly_core::chat::send(ClientMsg::ChatSend { session, text, model, effort, images: Vec::new(), folder: None, plan: None, place: None, ask: None, id: None }).map_err(|e| e.to_string())
+    c2ly_core::chat::send(ClientMsg::ChatSend { session, text, model, effort, images: Vec::new(), folder: None, plan: None, place: None, ask: None, agent: None, id: None }).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
