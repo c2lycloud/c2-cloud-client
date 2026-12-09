@@ -1769,8 +1769,9 @@ function convRow(c) {
   const own = !c.project_id; // a shared project's conversations are not one person's to put away
   const busy = typeof moving !== "undefined" && (c.id === moving || c.id === returning);
   const d = el("div", "conv" + (c.id === current ? " cur" : "") + (c.archived ? " arc" : "") + (c.local ? " local" : "") + (busy ? " moving" : ""),
-    "<span class='t'></span>" + (c.waiting ? "<span class='needs'></span>" : c.running ? "<span class='run'></span>" : doneNew.has(c.id) ? "<span class='fresh'>✓</span>" : "") + (c.local || busy ? "<span class='loc'></span>" : "") + (own ? "<button class='more' type='button'>⋯</button>" : ""));
+    "<span class='t'></span>" + (c.waiting ? "<span class='needs'></span>" : c.running ? "<span class='run'></span>" : doneNew.has(c.id) ? "<span class='fresh'>✓</span>" : "") + (c.local || busy ? "<span class='loc'></span>" : "") + (c.agent ? "<span class='agtag'></span>" : "") + (own ? "<button class='more' type='button'>⋯</button>" : ""));
   d.querySelector(".t").textContent = c.title || t("conv.untitled");
+  if (c.agent) d.querySelector(".agtag").textContent = typeof agentName === "function" ? agentName(c.agent) : c.agent;
   if (c.waiting) d.querySelector(".needs").textContent = t("conv.needs." + c.waiting);
   d.title = (c.folder ? baseName(c.folder) + " · " : "") + new Date(c.updated_at * 1000).toLocaleString() + (c.device ? " · " + t("conv.on", { d: c.device }) : "") + (c.local ? " · " + t("local.mark") : "");
   if (filter && hitsFor === filter && hits[c.id]) d.appendChild(el("small", "snip", escHtml(hits[c.id])));
@@ -2375,6 +2376,7 @@ const CLOUD_IC = "M7 18a4.5 4.5 0 0 1-.5-9 6 6 0 0 1 11.6 1.5A4 4 0 0 1 17 18z";
 const PC_IC = "M4 5h16v10H4zM9 19h6M12 15v4";
 function drawPlaceChip() {
   drawPermMode();
+  if (typeof drawAgentChip === "function") drawAgentChip();
   const b = E("placechip"); if (!b) return;
   b.hidden = !cloudOn();
   if (b.hidden) return;
@@ -2912,10 +2914,11 @@ async function sendMsg() {
       await invoke("control", { msg: { t: "chat_rewind", session: r.session, at: r.at || undefined, text, model: prefs.model || null, effort: prefs.effort || null, images, plan: planOn() } });
     } else {
       const id = "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-      const msg = { t: "chat_send", session: current, text, model: prefs.model || null, effort: prefs.effort || null, images, folder, plan: planOn(), place: !current && cloudOn() ? (newPlace === "cloud" ? "cloud" : "computer") : null, ask: cloudOn() ? !!prefs.askFirst : null, id };
+      const agentNew = !current && typeof newAgent !== "undefined" && newAgent !== "claude" ? newAgent : null;
+      const msg = { t: "chat_send", session: current, text, model: agentNew ? null : prefs.model || null, effort: prefs.effort || null, images, folder, plan: planOn(), place: !current && cloudOn() ? (newPlace === "cloud" ? "cloud" : "computer") : null, ask: cloudOn() ? !!prefs.askFirst : null, agent: agentNew, id };
       unacked.set(id, { msg, typed, at: Date.now(), conn: connKey() });
       await invoke("control", { msg }).catch((e) => { unacked.delete(id); throw e; });
-      if (!current) newPlace = "computer"; // the next new conversation starts on this computer again
+      if (!current) { newPlace = "computer"; if (typeof newAgent !== "undefined") newAgent = "claude"; } // the next new conversation starts on this computer, with Claude, again
       // Not answered at once: the link may be dead without knowing it; check it now.
       setTimeout(() => { if (unacked.has(id)) invoke("probe_link").catch(() => {}); }, 3000);
     }
@@ -3043,6 +3046,7 @@ listen("c2ly-chat", (e) => {
   if (v.t === "event" && /^undo_(done|error)$/.test(v.kind)) { if (typeof onUndoAnswer === "function") onUndoAnswer(v.kind, v.text); return; }
   // The terminal mode: what it draws is the customer's screen, handled before any log.
   if (v.t === "event" && /^term_/.test(v.kind)) { if (typeof onTerm === "function") onTerm(v.kind, v.text); return; }
+  if (v.t === "event" && v.kind === "error" && !v.session && typeof agentErr === "function" && agentErr(v.text)) return;
   if (v.t === "event" && v.kind === "share") { onShare(v.session, v.text); return; }
   if (v.t === "event" && v.kind === "shell_done") { if (typeof onShellDone === "function") onShellDone(v.text); return; }
   // The subscription, invoices and support tickets: they carry secret links, so they go
@@ -3111,6 +3115,7 @@ listen("c2ly-chat", (e) => {
     if (v.events.length) oldestId = v.events[0].id;
     return;
   }
+  if (v.t === "agents") { if (typeof onAgents === "function") onAgents(v.state); return; }
   if (v.t === "settings") { ccValues = v.values; ccSaving = false; if (settingsOpen && currentTab === "claude") renderSettings(); return; }
   if (v.t === "instructions") { instText = v.text; instNotice = instSaving ? t("set.saved") : ""; instSaving = false; if (settingsOpen && currentTab === "instructions") renderSettings(); return; }
   if (v.t === "card") { cardResult(v); return; }
@@ -3119,6 +3124,7 @@ listen("c2ly-chat", (e) => {
   if (v.t === "cloud") { cloud = v.state; cloudBusy = false; if (settingsOpen && currentTab === "account") renderSettings(); return; }
   if (v.t === "account") {
     account = v.state; acctBusy = false; loginReminder(account);
+    if (account && account.cloud && typeof agentsState !== "undefined" && !agentsState) agentsRefresh();
     // Just joined, Claude not signed in yet: straight to where that is done.
     if (justJoined && account && account.cloud && !account.logged_in) { justJoined = false; tell(t("join.signIn")); openSettings("account"); }
     justJoined = false; if (settingsOpen && (currentTab === "account" || currentTab === "subscription")) renderSettings(); return; }

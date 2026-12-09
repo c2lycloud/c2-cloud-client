@@ -1,0 +1,152 @@
+// C2 Cloud: other assistants (ChatGPT's Codex first) beside Claude, in the cloud container.
+// A new conversation picks its assistant from the chip by the box; a started one keeps it.
+// Each customer signs in to the assistant with their own account: the server runs the
+// assistant's own sign-in in their container and hands us a link and a one-time code for
+// their browser. Nothing of the account passes through the app (docs: chat.md, section 8).
+
+let agentsState = null;   // the server's answer to agents_get: { on, agents: [{ id, name, signed_in, login? }] }
+let newAgent = "claude";  // the next new conversation's assistant; back to Claude after each
+let agentWait = "";       // an assistant whose sign-in or sign-out we are waiting on
+const AGENT_SHORT = { claude: "Claude", codex: "ChatGPT" };
+const agentName = (id) => AGENT_SHORT[id] || ((agentsState && agentsState.agents.find((a) => a.id === id)) || {}).name || id;
+const agentsOn = () => cloudOn() && !!(agentsState && agentsState.on && agentsState.agents.length);
+
+function agentsRefresh() {
+  if (!cloudOn()) return;
+  invoke("control", { msg: { t: "agents_get" } }).catch(() => {});
+}
+
+// The open conversation's assistant, or the one chosen for the next new conversation.
+function convAgent() {
+  if (!current) return newAgent;
+  const c = sessions.find((s) => s.id === current);
+  return (c && c.agent) || "claude";
+}
+
+function drawAgentChip() {
+  const b = E("agentchip"); if (!b) return;
+  // A new conversation on this computer is Claude's: the others run in the container only.
+  if (!current && newAgent !== "claude" && newPlace !== "cloud") newAgent = "claude";
+  const who = convAgent();
+  b.hidden = !(agentsOn() || who !== "claude");
+  E("agentt").textContent = agentName(who);
+  b.classList.toggle("fixed", !!current);
+  b.classList.toggle("other", who !== "claude");
+  b.title = t(current ? "agent.fixed" : "agent.pick", { n: agentName(who) });
+  // Claude's models mean nothing to another assistant: it uses its own default.
+  const model = E("model"); if (model) model.classList.toggle("agenthide", who !== "claude");
+}
+
+{
+  const chip = E("agentchip"), wrap = el("span", "selwrap");
+  chip.insertAdjacentElement("afterend", wrap); wrap.append(chip);
+  chip.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (current) return tell(t("agent.fixed", { n: agentName(convAgent()) }));
+    if (wrap.querySelector(".menu")) return closeMenu();
+    closeMenu();
+    agentsRefresh();
+    const m = el("div", "menu sel described");
+    m.appendChild(el("div", "mhead", escHtml(t("agent.head"))));
+    const item = (id, tag, desc, fn, on) => {
+      const b = el("button", on ? "cur" : ""); b.type = "button";
+      const nm = el("span", "mname", "");
+      const top = el("span", "mtop", ""); top.append(el("span", "", escHtml(agentName(id))), el("span", "mtag", escHtml(tag)));
+      nm.append(top, el("small", "mdesc", escHtml(desc)));
+      b.append(nm, el("span", "tick", on ? "✓" : ""));
+      b.addEventListener("click", () => { closeMenu(); fn(); });
+      m.appendChild(b);
+    };
+    item("claude", t("agent.claudeTag"), t("agent.claudeD"), () => { newAgent = "claude"; drawPlaceChip(); }, newAgent === "claude");
+    const list = (agentsState && agentsState.agents) || [];
+    for (const a of list) {
+      if (a.signed_in) {
+        item(a.id, t("agent.cloudOnly"), t("agent.signedD", { n: agentName(a.id) }), () => { newAgent = a.id; newPlace = "cloud"; drawPlaceChip(); }, newAgent === a.id);
+      } else {
+        item(a.id, t("agent.notSigned"), t("agent.signInD", { n: agentName(a.id) }), () => agentSignIn(a.id), false);
+      }
+    }
+    for (const a of list.filter((a) => a.signed_in)) {
+      const b = el("button", "msmall"); b.type = "button"; b.textContent = t("agent.signOut", { n: agentName(a.id) });
+      b.addEventListener("click", () => { closeMenu(); agentSignOut(a.id); });
+      m.appendChild(b);
+    }
+    wrap.appendChild(m);
+    const over = m.getBoundingClientRect().right - (innerWidth - 8);
+    if (over > 0) m.style.left = `${-over}px`;
+  });
+}
+
+function agentSignIn(id) {
+  agentWait = id;
+  invoke("control", { msg: { t: "agent_login", agent: id } }).catch((e) => { agentWait = ""; tell(serverText(String(e))); });
+  agentDialog(id, null);
+}
+
+async function agentSignOut(id) {
+  if (!(await askConfirm(t("agent.signOutAsk", { n: agentName(id) }), t("agent.signOutGo"), true))) return;
+  agentWait = id;
+  if (newAgent === id) newAgent = "claude";
+  invoke("control", { msg: { t: "agent_logout", agent: id } }).catch((e) => { agentWait = ""; tell(serverText(String(e))); });
+}
+
+// The sign-in, while it waits: the link to open and the code to type there.
+function agentDialog(id, login) {
+  const body = el("div", "agentlogin", "");
+  if (!login) {
+    body.appendChild(el("p", "hint", escHtml(t("agent.starting"))));
+  } else {
+    body.appendChild(el("p", "", escHtml(t("agent.steps", { n: agentName(id) }))));
+    const code = el("div", "agentcode", ""); code.textContent = login.code;
+    const copy = el("button", "ghost small", ""); copy.type = "button"; copy.textContent = t("agent.copy");
+    copy.addEventListener("click", () => { navigator.clipboard?.writeText(login.code).then(() => { copy.textContent = t("agent.copied"); }).catch(() => {}); });
+    const row = el("div", "agentrow", ""); row.append(code, copy);
+    body.appendChild(row);
+    const link = el("a", "", ""); link.href = "#"; link.textContent = login.url;
+    link.addEventListener("click", (e) => { e.preventDefault(); invoke("open_url", { url: login.url }).catch(() => {}); });
+    body.appendChild(link);
+    const left = Math.max(0, Math.round((login.expires_at - Date.now() / 1000) / 60));
+    body.appendChild(el("p", "hint", escHtml(t("agent.expires", { m: left }))));
+    body.appendChild(el("p", "hint", escHtml(t("agent.safe"))));
+  }
+  const buttons = login ? [[t("agent.close"), "ghost", null], [t("agent.open"), "primary", "open"]] : [[t("agent.close"), "ghost", null]];
+  dialog(t("agent.signInTitle", { n: agentName(id) }), body, buttons).then((v) => {
+    if (v === "open" && login) { invoke("open_url", { url: login.url }).catch(() => {}); agentDialog(id, login); }
+  });
+  document.querySelector(".dlgback")?.setAttribute("data-agent", id);
+}
+
+// The server's answer, and its word when a sign-in ends.
+function onAgents(state) {
+  const before = agentsState;
+  agentsState = state;
+  const id = agentWait;
+  if (id) {
+    const a = state.agents.find((x) => x.id === id);
+    const was = before && before.agents.find((x) => x.id === id);
+    const open = document.querySelector(`.dlgback[data-agent="${id}"]`);
+    if (a && a.signed_in && !(was && was.signed_in)) {
+      agentWait = ""; open?.remove();
+      newAgent = id; newPlace = "cloud";
+      tell(t("agent.signedIn", { n: agentName(id) }));
+    } else if (a && !a.signed_in && was && was.signed_in) {
+      agentWait = ""; tell(t("agent.signedOut", { n: agentName(id) }));
+    } else if (a && a.login && open && !open.querySelector(".agentcode")) {
+      agentDialog(id, a.login);
+    } else if (a && !a.login && !a.signed_in && open && open.querySelector(".agentcode")) {
+      agentWait = ""; open.remove(); tell(t("agent.expired", { n: agentName(id) }));
+    }
+  }
+  drawPlaceChip();
+}
+
+// An error while we wait on a sign-in is that sign-in's.
+function agentErr(text) {
+  if (!agentWait) return false;
+  const id = agentWait; agentWait = "";
+  document.querySelector(`.dlgback[data-agent="${id}"]`)?.remove();
+  tell(serverText(text));
+  return true;
+}
+
+drawAgentChip();

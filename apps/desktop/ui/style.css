@@ -1204,3 +1204,12 @@ body.cloud.daylight .cube3d ellipse:not(.c3glow) { opacity: .12; }
 .portitem { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; }
 .portitem a { color: var(--accent, #ff5e8e); cursor: pointer; text-decoration: none; }
 .portitem .faint { color: var(--faint); font-size: 12px; }
+
+/* Other assistants (agents.js) */
+.agentchip.other { color: var(--accent); }
+#model.agenthide { display: none; }
+.menu.sel button.msmall { font-size: 12px; color: var(--muted, var(--fg)); justify-content: flex-start; }
+.conv .agtag { font-size: 10px; padding: 0 5px; margin-left: 4px; border-radius: 6px; border: 1px solid var(--border, currentColor); opacity: .75; white-space: nowrap; flex: none; }
+.agentlogin .agentrow { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+.agentlogin .agentcode { font: 600 22px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 2px; padding: 6px 12px; border-radius: 8px; background: var(--hover); user-select: all; }
+.agentlogin a { word-break: break-all; }
