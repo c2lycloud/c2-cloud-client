@@ -266,6 +266,13 @@ pub enum ClientMsg {
     AccountTokenLogin,
     /// Sign in with a token the owner already has; it is kept only in their home.
     AccountToken { token: String },
+    /// C2 Cloud: the other assistants this server offers and whether the owner is signed
+    /// in to each (answered with `Agents`).
+    AgentsGet,
+    /// Start signing in to one, with the owner's own account: `Agents` comes back with a
+    /// link and a one-time code for their own browser, and again once it is done.
+    AgentLogin { agent: String },
+    AgentLogout { agent: String },
     /// C2 Cloud: make (or start) this customer's own container on the server.
     CloudGet,
     /// C2 Cloud: the plugins installed in the owner's home, and those of Claude Code's
@@ -570,6 +577,9 @@ pub enum ServerMsg {
     Cloud { state: Value },
     /// C2 Cloud: the owner's plugins (`installed`, `found`, `total`, `q`, `notice`).
     Plugins { state: Value },
+    /// C2 Cloud: the other assistants (`on`, `agents: [{id, name, signed_in, login?:
+    /// {url, code, expires_at}}]`).
+    Agents { state: Value },
     /// Claude Code's memory files: `{files: [{project, name, size, modified, text}]}`.
     Memory { state: Value },
     /// `more`: older entries exist (ask again with `before` = the first entry's id);

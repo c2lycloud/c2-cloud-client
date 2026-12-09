@@ -213,6 +213,11 @@
 - 没有：回到之前某条消息重来（`chat_rewind`）、在终端里打开、搬到本机、插件、订阅额度数字。对这种对话发这些请求会收到错误 `this is only available in a conversation with Claude`。
 - `model` 填那个助手自己的模型名（例如 `gpt-5.5`）；`effort` 填它没有的档位时按它自己的默认。
 - 一轮进行中再发的消息会排队，等这一轮结束后合并成下一条发出。
-- 助手用**用户自己的账号**登录（ChatGPT 订阅或 OpenAI 密钥），没登录时发消息会收到错误 `ChatGPT (Codex) is not signed in: …`。登录用的消息还没有定，定了以后写在这里。
+- 助手用**用户自己的账号**登录（ChatGPT 订阅），没登录时发消息会收到错误 `ChatGPT (Codex) is not signed in: …`。登录流程：
+  1. 发 `agents_get`，看 `signed_in`。
+  2. 没登录就发 `agent_login {agent: "codex"}`，回复里那个助手带 `login: {url, code, expires_at}`。
+  3. 把链接和一次性码显示给用户：用户在**自己的浏览器**里打开链接、登录自己的 ChatGPT 账号、输入这个码。账号密码不经过你的客户端，也不经过我们的服务器。
+  4. 登录完成（或码过期）时服务器主动推一次 `agents`，`signed_in` 变为 `true`（或 `login` 消失）。
+  5. 退出发 `agent_logout {agent: "codex"}`。
 - 使用规则、安全守卫、计划模式对它同样生效。
 

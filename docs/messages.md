@@ -63,6 +63,9 @@
 | `account_token_login` | — | 同 `account_login`，但生成长期令牌 |
 | `account_token` | `token` | 直接用用户已有的令牌登录（只存在用户自己的家目录里） |
 | `account_logout` | — | `account` |
+| `agents_get` | — | `agents`，`state`：`{on, agents: [{id, name, signed_in, login?}]}`。其他助手（见 [chat.md](chat.md) 第 8 节）；服务器没开放时 `on` 为 `false`、`agents` 为空 |
+| `agent_login` | `agent` | `agents`，那个助手带 `login: {url, code, expires_at}`：让用户在自己的浏览器打开 `url`、登录自己的账号、输入 `code`（15 分钟内有效）。登录完成或过期后服务器会再推一次 `agents` |
+| `agent_logout` | `agent` | `agents` |
 | `settings_get` | — | `settings {values}`：Claude Code 的设置 |
 | `settings_set` | `values` | `settings`。某个键设为 `null` 表示恢复默认 |
 | `instructions_get` | — | `instructions {text}`：用户的全局指令（CLAUDE.md） |
@@ -122,7 +125,7 @@
 | `chat_transcript` | `session, text, done` | 原始 JSONL 的一段 |
 | `chat_search_hits` | `q, hits` | 搜索结果 |
 | `card_result` | `ok, message, expires_at?` | 卡密 / 积分结果 |
-| `settings` / `instructions` / `account` / `cloud` / `plugins` / `memory` | 见上 | 对应请求的回复 |
+| `settings` / `instructions` / `account` / `cloud` / `plugins` / `memory` / `agents` | 见上 | 对应请求的回复（`agents` 在登录完成或过期时也会主动推送） |
 
 ### usage
 
