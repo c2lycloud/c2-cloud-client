@@ -50,10 +50,26 @@ pub(crate) fn line(buf: &[u8]) -> Option<String> {
         ServerMsg::Cloud { state } => serde_json::json!({ "t": "cloud", "state": state }),
         ServerMsg::Plugins { state } => serde_json::json!({ "t": "plugins", "state": state }),
         ServerMsg::Memory { state } => serde_json::json!({ "t": "memory", "state": state }),
+        ServerMsg::Agents { state } => serde_json::json!({ "t": "agents", "state": state }),
         ServerMsg::CardResult { ok, message, expires_at } => {
             serde_json::json!({ "t": "card", "ok": ok, "message": message, "expires_at": expires_at })
         }
         _ => return None,
     };
     Some(format!("chat:{v}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use c2ly_protocol::ServerMsg;
+
+    // The assistants' list reaches the window (it was dropped here, so the app never
+    // offered ChatGPT or Gemini).
+    #[test]
+    fn the_assistants_list_reaches_the_window() {
+        let msg = ServerMsg::Agents { state: serde_json::json!({ "on": true, "agents": [{ "id": "codex" }] }) };
+        let line = super::line(&c2ly_protocol::encode(&msg).unwrap()).expect("forwarded");
+        let v: serde_json::Value = serde_json::from_str(line.strip_prefix("chat:").unwrap()).unwrap();
+        assert_eq!((v["t"].as_str(), v["state"]["agents"][0]["id"].as_str()), (Some("agents"), Some("codex")));
+    }
 }
