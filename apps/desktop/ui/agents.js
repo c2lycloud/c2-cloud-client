@@ -172,6 +172,25 @@ function onAgents(state) {
     }
   }
   drawPlaceChip();
+  if (settingsOpen && currentTab === "account") renderSettings();
+}
+
+// Settings → Account: each other assistant, signed in or not, with its button (the chip
+// by the box is the other way in, easy to miss).
+function agentsSettings(p) {
+  if (!agentsState) { agentsRefresh(); return; }
+  if (!agentsOn()) return;
+  p.appendChild(heading("agent.setTitle"));
+  p.appendChild(el("p", "hint", escHtml(t("agent.setHint"))));
+  for (const a of agentsState.agents) {
+    const b = el("button", "ghost small"); b.type = "button";
+    b.disabled = agentWait === a.id;
+    b.textContent = a.signed_in ? t("agent.signOutGo") : t("agent.signInBtn");
+    b.addEventListener("click", () => (a.signed_in ? agentSignOut(a.id) : agentSignIn(a.id)));
+    const r = row(agentName(a.id), t(a.signed_in ? "agent.signedShort" : "agent.notSigned"), b);
+    r.querySelector("small")?.classList.add(a.signed_in ? "status-ok" : "status-err");
+    p.appendChild(r);
+  }
 }
 
 // An error while we wait on a sign-in is that sign-in's.

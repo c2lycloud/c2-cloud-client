@@ -3985,7 +3985,7 @@ function accountTab(p) {
   if (account.cloud) cloudSection(p);
   const status = account.logged_in ? t("acct.in", { m: account.method || "", s: account.subscription || "" }) : t("acct.out");
   p.appendChild(el("p", account.logged_in ? "status-ok" : "status-err", escHtml(status)));
-  if (account.cloud) cloudSignIn(p);
+  if (account.cloud) { cloudSignIn(p); if (typeof agentsSettings === "function") agentsSettings(p); }
   else p.appendChild(el("p", "hint", escHtml(t(account.logged_in ? "acct.byAdmin" : "acct.askAdmin"))));
   // In C2 Cloud the administrator's button is on the subscription tab (billing.js).
   if (!account.cloud) askButton(p);
