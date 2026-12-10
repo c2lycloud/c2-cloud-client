@@ -34,8 +34,50 @@ function drawAgentChip() {
   b.classList.toggle("fixed", !!current);
   b.classList.toggle("other", who !== "claude");
   b.title = t(current ? "agent.fixed" : "agent.pick", { n: agentName(who) });
-  // Claude's models mean nothing to another assistant: it uses its own default.
-  const model = E("model"); if (model) model.classList.toggle("agenthide", who !== "claude");
+  // Claude's models and efforts mean nothing to another assistant: it has its own, as it
+  // offered them to this customer (the server asks it once), chosen before it starts.
+  const other = who !== "claude";
+  for (const id of ["model", "effort"]) { const w = E(id) && E(id).parentElement; if (w && w.classList.contains("selwrap")) w.hidden = other; }
+  const a = other && !current && agentsState ? agentsState.agents.find((x) => x.id === who) : null;
+  fillAgentSel("amodel", a && a.models, who, "model");
+  fillAgentSel("aeffort", a && a.efforts, who, "effort");
+}
+
+// What the customer picked for an assistant's next conversation ("" or null: its default).
+function agentPick(kind, id) {
+  const v = ((kind === "model" ? prefs.agentModel : prefs.agentEffort) || {})[id] || "";
+  const a = agentsState && agentsState.agents.find((x) => x.id === id);
+  const list = a && (kind === "model" ? a.models : a.efforts);
+  return v && list && list.options.some((o) => o.value === v) ? v : null;
+}
+
+// One chip of another assistant's: its default first, then what it offers.
+function fillAgentSel(id, choice, who, kind) {
+  const sel = E(id); if (!sel) return;
+  const wrap = sel.parentElement;
+  const opts = (choice && choice.options) || [];
+  if (wrap && wrap.classList.contains("selwrap")) wrap.hidden = !opts.length;
+  if (!opts.length) return;
+  const cur = opts.find((o) => o.value === choice.current);
+  const sig = who + "|" + JSON.stringify(choice);
+  if (sel.dataset.sig !== sig) {
+    sel.dataset.sig = sig;
+    sel.textContent = "";
+    const first = el("option"); first.value = "";
+    first.textContent = t(kind === "model" ? "agent.modelDefault" : "agent.effortDefault", { m: cur ? cur.name : "" }).replace(/（）|\(\)| \(\)/, "");
+    sel.appendChild(first);
+    for (const o of opts) { const x = el("option"); x.value = o.value; x.textContent = o.name || o.value; sel.appendChild(x); }
+  }
+  const v = agentPick(kind, who) || "";
+  if (sel.value !== v) { sel.value = v; sel.dispatchEvent(new Event("sync")); }
+}
+
+for (const [id, key] of [["amodel", "agentModel"], ["aeffort", "agentEffort"]]) {
+  const sel = E(id);
+  if (!sel) continue;
+  ownSelect(sel, true);
+  sel.parentElement.hidden = true;
+  sel.addEventListener("change", () => { prefs[key] = { ...(prefs[key] || {}), [convAgent()]: sel.value }; savePrefs(); });
 }
 
 {

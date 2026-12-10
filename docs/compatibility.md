@@ -37,6 +37,7 @@
 
 | 日期 | 改动 | 影响 |
 |---|---|---|
+| 2026-12-10 | `agents` 里已登录的助手新增字段 `models`、`efforts`（它给这个用户的模型和思考强度，见 chat.md 第 8 节）；其他助手的对话里 `effort` 可以是它自己的强度名 | 无；不认识的客户端照旧不显示，助手用自己的默认 |
 | 2026-12-10 | 新增助手 `gemini`（Gemini，用 Antigravity CLI）；`agent_login` 新增可选字段 `code`，`agents` 里的 `login` 新增字段 `paste`（粘贴授权码的登录方式，见 chat.md 第 8 节）。服务器默认关闭 | 无；不认识 `paste` 的客户端照旧显示链接，但用户没法把授权码交回来，只能在支持的客户端里登录 Gemini |
 | 2026-12-09 | `chat_send` 新增可选字段 `agent`，`chat_sessions` 的每一项新增可选字段 `agent`；新增请求 `agents_get`、`agent_login`、`agent_logout` 和回复 `agents`（其他助手，见 chat.md 第 8 节）。服务器默认关闭，正式服务器尚未开放 | 无；不填就是 Claude |
 | 2026-12-03 | 官方 App 桥接第 2 版（0.1.48 起）：程序要先配对拿到自己的 key，按 `normal` / `full` 权限受限，`consent_reply` 不再开放 | 用桥接的程序要改成先配对 |
