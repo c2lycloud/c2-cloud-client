@@ -270,8 +270,9 @@ pub enum ClientMsg {
     /// in to each (answered with `Agents`).
     AgentsGet,
     /// Start signing in to one, with the owner's own account: `Agents` comes back with a
-    /// link and a one-time code for their own browser, and again once it is done.
-    AgentLogin { agent: String },
+    /// link and a one-time code for their own browser, and again once it is done. An
+    /// assistant whose page shows the code instead (`login.paste`): sent again with it.
+    AgentLogin { agent: String, #[serde(default, skip_serializing_if = "Option::is_none")] code: Option<String> },
     AgentLogout { agent: String },
     /// C2 Cloud: make (or start) this customer's own container on the server.
     CloudGet,

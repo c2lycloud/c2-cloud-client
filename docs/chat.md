@@ -187,11 +187,11 @@
 `{n} conversations are already working (your limit); wait for one or stop it first`。
 另外每一轮有花费上限（默认 5 美元），到了会自动停止并发 `turn_cap`。
 
-## 8. 其他助手（ChatGPT / Codex）
+## 8. 其他助手（ChatGPT / Codex、Gemini）
 
 **状态：服务器端已实现，默认关闭，正式服务器上还没有开放。** 开放后这一节才对你的用户生效；现在发 `agent: "codex"` 会收到错误 `ChatGPT (Codex) is not offered on this server`。
 
-云端容器里除了 Claude，还可以让另一个助手在同一个容器、同一份文件上工作。新对话时带上 `agent`（见第 2 节的可选字段），之后这个对话一直用它。
+云端容器里除了 Claude，还可以让另一个助手在同一个容器、同一份文件上工作。新对话时带上 `agent`（见第 2 节的可选字段），之后这个对话一直用它。现在有两个：`codex`（ChatGPT，用 Codex）和 `gemini`（Gemini，用 Google 的 Antigravity CLI）。服务器提供哪些，以 `agents` 回复里的列表为准。
 
 **你的客户端几乎不用改。** 另一个助手的输出被服务器翻译成和 Claude 对话相同的事件：
 
@@ -213,11 +213,13 @@
 - 没有：回到之前某条消息重来（`chat_rewind`）、在终端里打开、搬到本机、插件、订阅额度数字。对这种对话发这些请求会收到错误 `this is only available in a conversation with Claude`。
 - `model` 填那个助手自己的模型名（例如 `gpt-6.2-sol`；能用哪些由用户的账号决定）；`model` 或 `effort` 填了它没有的值时，按它自己的默认，不报错。
 - 一轮进行中再发的消息会排队，等这一轮结束后合并成下一条发出。
-- 助手用**用户自己的账号**登录（ChatGPT 订阅），没登录时发消息会收到错误 `ChatGPT (Codex) is not signed in: …`。登录流程：
+- 助手用**用户自己的账号**登录（ChatGPT 订阅、有 Gemini 的 Google 账号），没登录时发消息会收到错误 `ChatGPT (Codex) is not signed in: …`。登录流程：
   1. 发 `agents_get`，看 `signed_in`。
-  2. 没登录就发 `agent_login {agent: "codex"}`，回复里那个助手带 `login: {url, code, expires_at}`。
-  3. 把链接和一次性码显示给用户：用户在**自己的浏览器**里打开链接、登录自己的 ChatGPT 账号、输入这个码。账号密码不经过你的客户端，也不经过我们的服务器。
-  4. 登录完成（或码过期）时服务器主动推一次 `agents`，`signed_in` 变为 `true`（或 `login` 消失）。
-  5. 退出发 `agent_logout {agent: "codex"}`。
+  2. 没登录就发 `agent_login {agent: "codex"}`，回复里那个助手带 `login: {url, code, expires_at, paste}`。
+  3. `paste` 为 `false`（ChatGPT）：把链接和一次性码 `code` 显示给用户。用户在**自己的浏览器**里打开链接、登录自己的账号、输入这个码（15 分钟内有效）。
+  4. `paste` 为 `true`（Gemini）：`code` 是空的。用户在自己的浏览器里打开链接、登录 Google 账号，页面会显示一个授权码。让用户把它粘贴到你的界面里，然后发 `agent_login {agent: "gemini", code: "<授权码>"}`（5 分钟内有效）。登录后跳到的那个页面的完整网址也可以当作授权码发。码里不能有空格，最长 512 个字符。
+  5. 两种方式下，账号密码都不经过你的客户端，也不经过我们的服务器。
+  6. 登录完成（或码过期）时服务器主动推一次 `agents`，`signed_in` 变为 `true`（或 `login` 消失）。发了授权码之后，又收到 `agents`，但 `signed_in` 仍是 `false` 且 `login` 没有了，说明码不对或已过期，请用户重新点登录。
+  7. 退出发 `agent_logout {agent: "codex"}`。
 - 使用规则、安全守卫、计划模式对它同样生效。
 

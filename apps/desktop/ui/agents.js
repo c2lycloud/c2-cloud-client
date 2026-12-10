@@ -7,7 +7,8 @@
 let agentsState = null;   // the server's answer to agents_get: { on, agents: [{ id, name, signed_in, login? }] }
 let newAgent = "claude";  // the next new conversation's assistant; back to Claude after each
 let agentWait = "";       // an assistant whose sign-in or sign-out we are waiting on
-const AGENT_SHORT = { claude: "Claude", codex: "ChatGPT" };
+let agentPasted = "";     // an assistant whose sign-in code the customer has just sent back
+const AGENT_SHORT = { claude: "Claude", codex: "ChatGPT", gemini: "Gemini" };
 const agentName = (id) => AGENT_SHORT[id] || ((agentsState && agentsState.agents.find((a) => a.id === id)) || {}).name || id;
 const agentsOn = () => cloudOn() && !!(agentsState && agentsState.on && agentsState.agents.length);
 
@@ -78,7 +79,7 @@ function drawAgentChip() {
 }
 
 function agentSignIn(id) {
-  agentWait = id;
+  agentWait = id; agentPasted = "";
   invoke("control", { msg: { t: "agent_login", agent: id } }).catch((e) => { agentWait = ""; tell(serverText(String(e))); });
   agentDialog(id, null);
 }
@@ -90,8 +91,38 @@ async function agentSignOut(id) {
   invoke("control", { msg: { t: "agent_logout", agent: id } }).catch((e) => { agentWait = ""; tell(serverText(String(e))); });
 }
 
+// A sign-in whose page shows a code (Gemini): the link to open, and a box for that code.
+function agentPasteDialog(id, login) {
+  const body = el("div", "agentlogin", "");
+  body.appendChild(el("p", "", escHtml(t("agent.pasteSteps", { n: agentName(id) }))));
+  const link = el("a", "", ""); link.href = "#"; link.textContent = login.url;
+  link.addEventListener("click", (e) => { e.preventDefault(); invoke("open_url", { url: login.url }).catch(() => {}); });
+  body.appendChild(link);
+  const row = el("div", "agentrow agentcode", "");
+  const inp = el("input"); inp.type = "text"; inp.autocomplete = "off"; inp.spellcheck = false; inp.placeholder = t("agent.pasteLabel"); inp.style.width = "100%";
+  row.append(inp);
+  body.appendChild(row);
+  const left = Math.max(0, Math.round((login.expires_at - Date.now() / 1000) / 60));
+  body.appendChild(el("p", "hint", escHtml(t("agent.expires", { m: left }))));
+  body.appendChild(el("p", "hint", escHtml(t("agent.pasteSafe"))));
+  inp.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); inp.closest(".dlg").querySelector("button.primary").click(); } });
+  dialog(t("agent.signInTitle", { n: agentName(id) }), body, [[t("agent.close"), "ghost", null], [t("agent.open"), "ghost", "open"], [t("agent.pasteGo"), "primary", "done"]]).then((v) => {
+    const code = inp.value.trim();
+    if (v === "open") { invoke("open_url", { url: login.url }).catch(() => {}); agentPasteDialog(id, login); return; }
+    if (v !== "done") return;
+    if (!code) { agentPasteDialog(id, login); return; }
+    agentWait = id; agentPasted = id;
+    invoke("control", { msg: { t: "agent_login", agent: id, code } }).catch((e) => { agentPasted = ""; agentErr(String(e)); });
+    const wait = el("div", "agentlogin", ""); wait.appendChild(el("p", "hint", escHtml(t("agent.pasteSent"))));
+    dialog(t("agent.signInTitle", { n: agentName(id) }), wait, [[t("agent.close"), "ghost", null]]);
+    document.querySelector(".dlgback")?.setAttribute("data-agent", id);
+  });
+  document.querySelector(".dlgback")?.setAttribute("data-agent", id);
+}
+
 // The sign-in, while it waits: the link to open and the code to type there.
 function agentDialog(id, login) {
+  if (login && login.paste) return agentPasteDialog(id, login);
   const body = el("div", "agentlogin", "");
   if (!login) {
     body.appendChild(el("p", "hint", escHtml(t("agent.starting"))));
@@ -126,12 +157,15 @@ function onAgents(state) {
     const was = before && before.agents.find((x) => x.id === id);
     const open = document.querySelector(`.dlgback[data-agent="${id}"]`);
     if (a && a.signed_in && !(was && was.signed_in)) {
-      agentWait = ""; open?.remove();
+      agentWait = ""; agentPasted = ""; open?.remove();
       newAgent = id; newPlace = "cloud";
       tell(t("agent.signedIn", { n: agentName(id) }));
     } else if (a && !a.signed_in && was && was.signed_in) {
       agentWait = ""; tell(t("agent.signedOut", { n: agentName(id) }));
-    } else if (a && a.login && open && !open.querySelector(".agentcode")) {
+    } else if (a && !a.login && !a.signed_in && agentPasted === id) {
+      // The code went in, and the sign-in ended without signing in.
+      agentWait = ""; agentPasted = ""; open?.remove(); tell(t("agent.pasteFailed", { n: agentName(id) }));
+    } else if (a && a.login && open && !open.querySelector(".agentcode") && agentPasted !== id) {
       agentDialog(id, a.login);
     } else if (a && !a.login && !a.signed_in && open && open.querySelector(".agentcode")) {
       agentWait = ""; open.remove(); tell(t("agent.expired", { n: agentName(id) }));
@@ -143,7 +177,7 @@ function onAgents(state) {
 // An error while we wait on a sign-in is that sign-in's.
 function agentErr(text) {
   if (!agentWait) return false;
-  const id = agentWait; agentWait = "";
+  const id = agentWait; agentWait = ""; agentPasted = "";
   document.querySelector(`.dlgback[data-agent="${id}"]`)?.remove();
   tell(serverText(text));
   return true;
