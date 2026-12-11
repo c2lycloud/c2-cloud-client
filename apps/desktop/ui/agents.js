@@ -1,4 +1,5 @@
-// C2 Cloud: other assistants (ChatGPT's Codex first) beside Claude, in the cloud container.
+// C2 Cloud: other assistants (ChatGPT's Codex first) beside Claude. They think in the cloud container
+// and work there, or, in a conversation on this computer, in its folder here through the same tools as Claude.
 // A new conversation picks its assistant from the chip by the box; a started one keeps it.
 // Each customer signs in to the assistant with their own account: the server runs the
 // assistant's own sign-in in their container and hands us a link and a one-time code for
@@ -26,8 +27,6 @@ function convAgent() {
 
 function drawAgentChip() {
   const b = E("agentchip"); if (!b) return;
-  // A new conversation on this computer is Claude's: the others run in the container only.
-  if (!current && newAgent !== "claude" && newPlace !== "cloud") newAgent = "claude";
   const who = convAgent();
   b.hidden = !(agentsOn() || who !== "claude");
   E("agentt").textContent = agentName(who);
@@ -104,7 +103,7 @@ for (const [id, key] of [["amodel", "agentModel"], ["aeffort", "agentEffort"]]) 
     const list = (agentsState && agentsState.agents) || [];
     for (const a of list) {
       if (a.signed_in) {
-        item(a.id, t("agent.cloudOnly"), t("agent.signedD", { n: agentName(a.id) }), () => { newAgent = a.id; newPlace = "cloud"; drawPlaceChip(); }, newAgent === a.id);
+        item(a.id, t("agent.bothTag"), t("agent.signedD", { n: agentName(a.id) }), () => { newAgent = a.id; drawPlaceChip(); }, newAgent === a.id);
       } else {
         item(a.id, t("agent.notSigned"), t("agent.signInD", { n: agentName(a.id) }), () => agentSignIn(a.id), false);
       }
@@ -200,7 +199,7 @@ function onAgents(state) {
     const open = document.querySelector(`.dlgback[data-agent="${id}"]`);
     if (a && a.signed_in && !(was && was.signed_in)) {
       agentWait = ""; agentPasted = ""; open?.remove();
-      newAgent = id; newPlace = "cloud";
+      newAgent = id;
       tell(t("agent.signedIn", { n: agentName(id) }));
     } else if (a && !a.signed_in && was && was.signed_in) {
       agentWait = ""; tell(t("agent.signedOut", { n: agentName(id) }));

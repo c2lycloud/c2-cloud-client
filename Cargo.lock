@@ -390,6 +390,7 @@ dependencies = [
  "globset",
  "ignore",
  "keyring",
+ "libc",
  "rcgen",
  "regex",
  "reqwest 0.12.28",

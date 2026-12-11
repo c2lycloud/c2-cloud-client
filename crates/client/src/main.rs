@@ -139,8 +139,8 @@ fn place() -> Option<String> {
     std::env::var("C2LY_PLACE").ok().filter(|p| !p.is_empty())
 }
 
-/// The assistant a new conversation in the cloud container runs with (`C2LY_AGENT=codex`);
-/// unset: Claude Code.
+/// The assistant a new conversation runs with (`C2LY_AGENT=codex`), on this computer or in
+/// the cloud container (`C2LY_PLACE`); unset: Claude Code.
 fn agent() -> Option<String> {
     std::env::var("C2LY_AGENT").ok().filter(|a| !a.is_empty())
 }

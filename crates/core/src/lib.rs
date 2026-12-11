@@ -688,6 +688,8 @@ pub mod device {
         /// The tasks copying its output: waited for once it has ended, so that "ended"
         /// is never said before its last words are in `out`.
         readers: Vec<tokio::task::JoinHandle<()>>,
+        /// Its process group (see `Group`), killed with it.
+        pid: Option<u32>,
     }
     const JOB_KEEP_BYTES: usize = 256 * 1024; // most recent output kept per job
     fn jobs() -> &'static tokio::sync::Mutex<std::collections::BTreeMap<u32, Job>> {
@@ -880,6 +882,10 @@ pub mod device {
                     }
                     let mut command = tokio::process::Command::new(&plan.program);
                     command.args(&plan.args).current_dir(&self.root).kill_on_drop(true);
+                    // Its own process group: a stop or a timeout ends everything the
+                    // command line started (`sleep 9 && …`), not only its shell.
+                    #[cfg(unix)]
+                    command.process_group(0);
                     // The desktop app has no console: without this every command would pop
                     // up a PowerShell window. GUI programs (Unity…) still show theirs.
                     #[cfg(windows)]
@@ -902,14 +908,22 @@ pub mod device {
                         let pid = child.id();
                         let mut all = jobs().lock().await;
                         let id = all.keys().next_back().map_or(1, |k| k + 1);
-                        all.insert(id, Job { child, out, command: shown, readers });
+                        all.insert(id, Job { child, out, command: shown, readers, pid });
                         return Ok(json!({ "job": id, "pid": pid, "sandboxed": plan.sandboxed }));
                     }
                     let limit = opts.timeout.map_or_else(crate::sandbox::exec_timeout, |s| std::time::Duration::from_secs(s.clamp(10, 3600)));
-                    // Dropping the future on timeout kills the child (kill_on_drop).
-                    let out = match tokio::time::timeout(limit, command.output()).await {
-                        Ok(out) => out?,
+                    // A timeout, or the call dropped (the user stopped the turn), kills
+                    // the child and its whole group (kill_on_drop, `Group`).
+                    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+                    let child = command.spawn()?;
+                    let group = Group(child.id());
+                    let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
+                        Ok(out) => {
+                            group.done();
+                            out?
+                        }
                         Err(_) => {
+                            drop(group);
                             return Ok(json!({
                                 "code": null,
                                 "timed_out": true,
@@ -962,6 +976,7 @@ pub mod device {
                 "job_kill" => {
                     let id = arg_usize(args, "job").ok_or_else(|| anyhow!("missing job"))? as u32;
                     let mut job = jobs().lock().await.remove(&id).ok_or_else(|| anyhow!("no background job {id}"))?;
+                    kill_group(job.pid);
                     let _ = job.child.kill().await;
                     Ok(json!({ "job": id, "killed": true }))
                 }
@@ -1316,6 +1331,36 @@ pub mod device {
         }
     }
 
+    /// A command's process group (it runs as the group's leader: `process_group(0)`),
+    /// killed when this is dropped before the command ended: a stop or a timeout ends
+    /// what its command line started too, not only its shell. Windows: nothing yet.
+    struct Group(Option<u32>);
+
+    impl Group {
+        /// It ended on its own: what it left running in the background stays.
+        fn done(mut self) {
+            self.0 = None;
+        }
+    }
+
+    impl Drop for Group {
+        fn drop(&mut self) {
+            kill_group(self.0.take());
+        }
+    }
+
+    fn kill_group(pid: Option<u32>) {
+        #[cfg(unix)]
+        if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
+            // SAFETY: a plain system call; a negative pid names the process group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+    }
+
     /// `text` with `old` replaced by `new`: exactly one occurrence unless `all`. A file
     /// with Windows line endings also matches a snippet written with plain `\n`.
     /// Returns the new text and how many occurrences were replaced.
@@ -1584,6 +1629,26 @@ pub mod device {
             assert!(last["output"].as_str().unwrap().contains("c2ly-bg-done"), "{last}");
             assert!(host.call_tool("job_kill", &json!({ "job": id }), &opts).await.is_ok());
             assert!(host.call_tool("job_output", &json!({ "job": id }), &opts).await.is_err());
+        }
+
+        /// A stop drops the call: what the command line started ends with its shell
+        /// (seen 2026-12-11: `sleep 230 && …` kept its sleep after a stop).
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_stopped_command_leaves_nothing_running() {
+            let dir = std::env::temp_dir().join(format!("c2ly-group-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let host = DeviceHost::new(crate::plain_path(dir.canonicalize().unwrap()));
+            let opts = Opts { access: Access::Full, timeout: None };
+            let args = json!({ "command": "sleep 30 && echo late > late.txt & echo $! > child.pid; wait" });
+            let call = host.call_tool("exec", &args, &opts);
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(2), call).await.is_err(), "still running when stopped");
+            let pid: i32 = std::fs::read_to_string(dir.join("child.pid")).unwrap().trim().parse().unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            // SAFETY: signal 0 only asks whether the process is there.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(!alive, "the command's child {pid} outlived the stop");
         }
 
         #[test]
