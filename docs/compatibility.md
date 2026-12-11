@@ -37,6 +37,7 @@
 
 | 日期 | 改动 | 影响 |
 |---|---|---|
+| 2026-12-11 | 本机对话里的 Claude 也能用 `ask_agent` 把任务交给 ChatGPT、Gemini；它们在云端，通过 `c2-remote` 调用设备的 `bytes_get`、`bytes_put`、`exec` 读写本机对话的文件夹（见 chat.md 第 8 节） | 无；设备收到的还是这三个已有的调用 |
 | 2026-12-11 | 设备的 `initialize` 可回 `desktop`（true/false）；回了的话服务器多给 Claude 7 个鼠标键盘工具 `desktop_*`（见 device-tools.md）| 无；不回这个字段就没有这些工具 |
 | 2026-12-10 | `agents` 里已登录的助手新增字段 `models`、`efforts`（它给这个用户的模型和思考强度，见 chat.md 第 8 节）；其他助手的对话里 `effort` 可以是它自己的强度名 | 无；不认识的客户端照旧不显示，助手用自己的默认 |
 | 2026-12-10 | 新增助手 `gemini`（Gemini，用 Antigravity CLI）；`agent_login` 新增可选字段 `code`，`agents` 里的 `login` 新增字段 `paste`（粘贴授权码的登录方式，见 chat.md 第 8 节）。服务器默认关闭 | 无；不认识 `paste` 的客户端照旧显示链接，但用户没法把授权码交回来，只能在支持的客户端里登录 Gemini |
