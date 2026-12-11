@@ -10,6 +10,7 @@ pub mod activity;
 pub mod browser;
 pub mod screen;
 pub mod consent;
+pub mod desktop;
 pub mod find;
 pub mod folders;
 pub mod hooks;
@@ -761,6 +762,8 @@ pub mod device {
                     "root": self.root.display().to_string(),
                     // Windows: Git Bash is installed, and exec takes `shell: "bash"`.
                     "bash": cfg!(windows) && git_bash().is_some(),
+                    // The mouse and keyboard (macOS): whether the owner switched them on.
+                    "desktop": if cfg!(target_os = "macos") { json!(crate::desktop::enabled()) } else { Value::Null },
                 })),
                 "tools/list" => Ok(json!({ "tools": Self::tools() })),
                 // The owner's own MCP servers (see `mcp`): their tools, and a call to one.
@@ -818,6 +821,13 @@ pub mod device {
                 {"name": "browser_screenshot", "description": "A picture of the browser's viewport"},
                 {"name": "browser_close", "description": "Close C2's browser"},
                 {"name": "screen_capture", "description": "A picture of the device's screen"},
+                {"name": "desktop_apps", "description": "The windows on screen, front to back"},
+                {"name": "desktop_click", "description": "Click at a point of the last screen picture"},
+                {"name": "desktop_type", "description": "Type text into the window in front"},
+                {"name": "desktop_key", "description": "Press a key combination"},
+                {"name": "desktop_scroll", "description": "Scroll at a point of the last screen picture"},
+                {"name": "desktop_focus", "description": "Bring an application to the front"},
+                {"name": "desktop_clipboard", "description": "Read or set the clipboard"},
                 {"name": "job_output", "description": "Status and recent output of a background command"},
                 {"name": "job_kill", "description": "Stop a background command"}
             ])
@@ -1142,6 +1152,18 @@ pub mod device {
                 }
                 n if n.starts_with("browser_") => crate::browser::call(n, args).await,
                 "screen_capture" => crate::screen::capture().await,
+                n if n.starts_with("desktop_") => {
+                    if crate::desktop::acts(n) {
+                        if !crate::desktop::enabled() {
+                            return crate::desktop::call(n, args).await; // says how to switch it on
+                        }
+                        if opts.access != Access::Full {
+                            return Err(anyhow!("using the mouse and keyboard needs full access to this computer (the administrator sets this)"));
+                        }
+                        self.allowed(n, &crate::desktop::summary(n, args)).await?;
+                    }
+                    crate::desktop::call(n, args).await
+                }
                 other => Err(anyhow!("unknown tool: {other}")),
             }
         }

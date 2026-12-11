@@ -144,6 +144,16 @@ fn set_consent_deny(state: State<'_, AppState>, on: bool) {
     state.consent.set_deny(on);
 }
 
+/// The owner's switch: Claude may use the mouse and keyboard (each action still asks).
+/// Switching it off also ends an "allowed for a while".
+#[tauri::command]
+fn set_desktop(state: State<'_, AppState>, on: bool) {
+    c2ly_core::desktop::set_enabled(on);
+    if !on {
+        state.consent.trust_desktop(std::time::Duration::ZERO);
+    }
+}
+
 /// The owner's switch: Claude writes only inside the working folder, whatever the
 /// administrator allows.
 #[tauri::command]
@@ -1152,7 +1162,11 @@ fn chat_history(session: String) -> Result<(), String> {
 
 /// The user's answer to question `id` (late answers, after the timeout, are dropped).
 #[tauri::command]
-fn consent_reply(state: State<'_, AppState>, id: u64, allow: bool) {
+fn consent_reply(state: State<'_, AppState>, id: u64, allow: bool, minutes: Option<u64>) {
+    // "Allow for 10 minutes", offered on the mouse-and-keyboard questions only.
+    if let (true, Some(m)) = (allow, minutes.filter(|m| (1..=60).contains(m))) {
+        state.consent.trust_desktop(std::time::Duration::from_secs(m * 60));
+    }
     if let Some(reply) = state.pending.lock().unwrap().remove(&id) {
         let _ = reply.send(allow);
     }
@@ -1241,6 +1255,11 @@ fn main() {
                     bridge::emit(&handle, "c2ly-consent", serde_json::json!({ "id": next, "tool": ask.tool, "summary": ask.summary }));
                 }
             });
+            // Each use of the mouse and keyboard: the window shows that Claude is at the controls.
+            let seen = app.handle().clone();
+            c2ly_core::desktop::set_watcher(Box::new(move |tool, what| {
+                bridge::emit(&seen, "c2ly-desktop", serde_json::json!({ "tool": tool, "what": what }));
+            }));
             // Other front ends on this computer (the VS Code extension) work through the window.
             bridge::start(app.handle().clone());
             // An editor with an older copy of the extension gets the one this version carries.
@@ -1261,7 +1280,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![quit_app, start, pause, resume, stop, network_back,
-            probe_link, verify_download, set_consent, set_consent_deny, set_writes_in_folder, set_network, consent_reply,
+            probe_link, verify_download, set_consent, set_consent_deny, set_desktop, set_writes_in_folder, set_network, consent_reply,
             chat_send, chat_stop, chat_list, chat_history, control, notify, open_url, set_keep_running, set_mcp, test_mcp, mcp_status, mcp_reconnect, import_mcp, open_in_editor, bridge_reply, bridge_answer, bridge_programs, bridge_forget, set_folders, pick_folder, apply_update, list_dir, read_text,
             find_file, is_running, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, file_stat, file_read, download_begin, download_write, download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, conv_adopt, set_member_name, seats, run_shell,
             backup_append, backup_finish, backup_list, backup_remove, backup_read, port_forward, port_stop, port_list, vscode::vscode_editors, vscode::vscode_install])

@@ -37,7 +37,7 @@
 
 | method | params | 说明 |
 |---|---|---|
-| `initialize` | — | **必须回复**。回 `{"name": "<你的客户端名>", "version": 1, "os": "macos"/"windows"/"linux", "root": "<默认文件夹>", "bash": true/false}` |
+| `initialize` | — | **必须回复**。回 `{"name": "<你的客户端名>", "version": 1, "os": "macos"/"windows"/"linux", "root": "<默认文件夹>", "bash": true/false, "desktop": true/false}`；`desktop` 可不填（见下面的鼠标键盘） |
 | `tools/call` | `{name, arguments, access, timeout, root}` | 执行一个工具，见第 3 节 |
 | `mcp/list` | — | 可选。列出用户本机配置的 MCP 工具：`{tools: [{name, original, description, inputSchema}], errors: [{server, error}]}`。回错误表示没有 |
 | `mcp/call` | `{name, tool, arguments}` | 可选。调用一个本机 MCP 工具，回 MCP 标准内容 |
@@ -70,6 +70,17 @@
 | `bytes_get` / `bytes_put` | `path, offset`（及 `data, sum, size, last`） | 分块复制文件（`c2-remote get/put` 用） |
 | `browser_open` / `browser_read` / `browser_click` / `browser_type` / `browser_screenshot` / `browser_close` | 见开源客户端 `crates/core/src/browser.rs` | 控制本机浏览器，可选 |
 | `screen_capture` | — | 截屏（JPEG，最长边 1600 px），可选 |
+| `desktop_apps` | — | `{text}`：屏幕上的窗口，从前到后，位置按上一张截屏的坐标；只看，可选 |
+| `desktop_click` / `desktop_scroll` | `x, y`（上一张截屏的像素），`button:"right"`、`double`／`direction, amount` | `{text}`；动手前要问用户，可选 |
+| `desktop_type` / `desktop_key` | `text`／`keys`（如 `cmd+shift+t`） | `{text}`；动手前要问用户，可选 |
+| `desktop_focus` / `desktop_clipboard` | `app`／`text`（不填就是读） | `{text}`；动手前要问用户，可选 |
+
+### 鼠标和键盘（`desktop_*`，可选）
+
+`initialize` 回了 `"desktop": true` 或 `false`，服务器就把 `desktop_*` 工具交给 Claude；不回这个字段，就不提供。
+`false` 表示这台电脑支持、但用户还没打开，Claude 会告诉用户去哪里打开。
+官方客户端只在 macOS 上提供，并且：默认关闭，只能在 App 窗口里打开；除 `desktop_apps` 外每一步都先问用户（可选 10 分钟内都允许）；
+不操作系统密码和权限弹窗、钥匙串、密码管理器、系统设置和自己的窗口。自己写客户端时请至少做到这些。
 
 `result` 是一个 JSON 对象，服务器把它交给 Claude。**请沿用官方客户端的字段**（见开源客户端
 `crates/core/src/lib.rs` 的 `call_tool`），服务器和 Claude 的提示词都按那些字段写的。

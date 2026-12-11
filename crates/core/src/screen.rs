@@ -27,6 +27,7 @@ pub async fn capture() -> Result<Value> {
         return Err(anyhow!("the screen picture came out empty"));
     }
     let (w, h) = jpeg_size(&bytes).unwrap_or((0, 0));
+    crate::desktop::note_shot(w, h);
     Ok(json!({
         "base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
         "media_type": "image/jpeg",

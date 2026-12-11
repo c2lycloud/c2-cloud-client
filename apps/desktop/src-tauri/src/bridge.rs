@@ -88,7 +88,7 @@ pub enum Verdict {
 /// Commands of the window no bridge client may call: they change where the app
 /// connects, its safety switches, its updates, or the bridge itself.
 const WINDOW_ONLY_CMDS: &[&str] = &[
-    "start", "set_consent", "set_consent_deny", "set_writes_in_folder", "set_network", "set_hooks", "set_folders",
+    "start", "set_consent", "set_consent_deny", "set_desktop", "set_writes_in_folder", "set_network", "set_hooks", "set_folders",
     "set_mcp", "import_mcp", "set_keep_running", "set_member_name", "consent_reply", "apply_update", "installer_code",
     "quit_app", "vscode_install", "bridge_reply", "bridge_answer", "bridge_programs", "bridge_forget",
 ];
@@ -505,7 +505,7 @@ mod tests {
             assert_eq!(verdict(Scope::Full, c, &json!({})), Verdict::Allow, "{c}");
         }
         assert_eq!(verdict(Scope::Full, "control", &ctl("chat_delete_all")), Verdict::Allow);
-        for c in ["start", "consent_reply", "set_consent", "set_network", "set_folders", "set_mcp", "apply_update", "bridge_reply", "bridge_forget", "vscode_install"] {
+        for c in ["start", "consent_reply", "set_consent", "set_desktop", "set_network", "set_folders", "set_mcp", "apply_update", "bridge_reply", "bridge_forget", "vscode_install"] {
             assert_eq!(verdict(Scope::Full, c, &json!({})), Verdict::Deny, "{c}");
         }
         for t in ["transfer_start", "account_login", "account_token", "mobile_pair", "hello", ""] {

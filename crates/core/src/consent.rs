@@ -64,6 +64,9 @@ pub struct Consent {
     deny: std::sync::atomic::AtomicBool,
     asker: Mutex<Option<mpsc::UnboundedSender<Ask>>>,
     timeout: Duration,
+    /// Until when (unix seconds) the owner lets Claude use the mouse and keyboard
+    /// without asking each time.
+    desktop_until: std::sync::atomic::AtomicU64,
 }
 
 /// How long a question waits for an answer before it counts as "no".
@@ -75,7 +78,7 @@ impl Consent {
     }
 
     pub fn with_timeout(mode: Mode, timeout: Duration) -> Arc<Self> {
-        Arc::new(Self { mode: AtomicU8::new(mode as u8), deny: Default::default(), asker: Mutex::new(None), timeout })
+        Arc::new(Self { mode: AtomicU8::new(mode as u8), deny: Default::default(), asker: Mutex::new(None), timeout, desktop_until: Default::default() })
     }
 
     /// The mode from `C2LY_CONSENT` (skip | exec | all); unset or unknown means skip.
@@ -110,8 +113,18 @@ impl Consent {
         *self.asker.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
-    /// Whether `tool` needs a yes under the current mode.
+    /// Let the mouse and keyboard be used without asking for `for_` (0: ask again).
+    pub fn trust_desktop(&self, for_: Duration) {
+        let until = if for_.is_zero() { 0 } else { now() + for_.as_secs() };
+        self.desktop_until.store(until, Ordering::SeqCst);
+    }
+
+    /// Whether `tool` needs a yes under the current mode. Using the mouse and keyboard
+    /// always does, whatever the mode, unless the owner allowed it for a while.
     pub fn needs(&self, tool: &str) -> bool {
+        if crate::desktop::acts(tool) {
+            return now() >= self.desktop_until.load(Ordering::SeqCst);
+        }
         match self.mode() {
             Mode::Skip => false,
             Mode::AskExec => tool == "exec",
@@ -136,6 +149,10 @@ impl Consent {
         }
         matches!(tokio::time::timeout(self.timeout, answer).await, Ok(Ok(true)))
     }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -217,5 +234,19 @@ mod tests {
         assert_eq!(Mode::parse("all"), Some(Mode::AskAll));
         assert_eq!(Mode::parse("sometimes"), None);
         assert_eq!(Mode::parse(Mode::AskAll.as_str()), Some(Mode::AskAll));
+    }
+
+    #[tokio::test]
+    async fn the_mouse_and_keyboard_always_ask_unless_allowed_for_a_while() {
+        let c = Consent::new(Mode::Skip);
+        assert!(c.needs("desktop_click") && !c.needs("desktop_apps") && !c.needs("exec"));
+        assert!(!c.approve("desktop_type", "type hi").await, "nobody to ask: no");
+        c.trust_desktop(Duration::from_secs(600));
+        assert!(!c.needs("desktop_click"));
+        c.trust_desktop(Duration::ZERO);
+        assert!(c.needs("desktop_click"));
+        c.trust_desktop(Duration::from_secs(600));
+        c.set_deny(true);
+        assert!(c.approve("desktop_click", "click").await, "allowed for a while: not a question, so unattended does not refuse it");
     }
 }

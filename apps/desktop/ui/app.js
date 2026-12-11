@@ -500,6 +500,7 @@ invoke("set_hooks", { on: !!prefs.hooks }).catch(() => {});
 invoke("set_network", { allowed: prefs.net }).catch((err) => line("network: " + err));
 invoke("set_consent_deny", { on: !!prefs.denyAsk }).catch(() => {});
 invoke("set_writes_in_folder", { on: !!prefs.writesInFolder }).catch(() => {});
+invoke("set_desktop", { on: isMac && !!prefs.desktop }).catch(() => {});
 invoke("set_keep_running", { on: prefs.keepRunning }).catch(() => {});
 invoke("set_mcp", { servers: mcpOn() }).catch((err) => line("mcp: " + err));
 listen("c2ly-policy", (e) => { adminNet = JSON.parse(String(e.payload)).network; if (settingsOpen && currentTab === "permissions") renderSettings(); });
@@ -538,12 +539,20 @@ function chime(failed) {
 // ---- consent questions ----------------------------------------------------------------
 listen("c2ly-consent", (e) => {
   const q = e.payload;
-  const what = t(q.tool === "exec" ? "ask.exec" : "ask.write");
+  const desk = String(q.tool || "").startsWith("desktop_");
+  const what = t(q.tool === "exec" ? "ask.exec" : desk ? "ask.desktop" : "ask.write");
   const card = el("div", "ask", "<b></b><code></code><div class='row'><button type='button'></button><button type='button' class='danger'></button><span class='left'></span></div>");
   card.querySelector("b").textContent = t("ask.title", { what });
   card.querySelector("code").textContent = q.summary;
   const [yes, no] = card.querySelectorAll("button");
   yes.textContent = t("ask.allow"); no.textContent = t("ask.deny");
+  // The mouse and keyboard ask at every step: one yes may cover the next ten minutes.
+  let lasting = null;
+  if (desk && !window.__C2_REMOTE) {
+    lasting = el("button", "", "");
+    lasting.type = "button"; lasting.textContent = t("ask.desktop10");
+    yes.after(lasting);
+  }
   if (window.__C2_REMOTE) {
     // Over the bridge (VS Code): only the C2 Cloud window may allow an action on this computer.
     yes.remove(); no.remove();
@@ -554,15 +563,41 @@ listen("c2ly-consent", (e) => {
   }
   let left = 120;
   const tick = setInterval(() => { left -= 1; card.querySelector(".left").textContent = t("ask.left", { s: left }); if (left <= 0) done(false); }, 1000);
-  const done = (allow) => {
+  const done = (allow, minutes) => {
     clearInterval(tick); card.remove();
-    invoke("consent_reply", { id: q.id, allow }).catch(() => {});
+    invoke("consent_reply", { id: q.id, allow, minutes: minutes || null }).catch(() => {});
     line(t(allow ? "ask.allowed" : "ask.denied", { tool: q.tool, s: q.summary }));
   };
   yes.addEventListener("click", () => done(true));
+  if (lasting) lasting.addEventListener("click", () => done(true, 10));
   no.addEventListener("click", () => done(false));
   E("asks").appendChild(card);
   notify("approval", t("ntf.approvalBody", { what }));
+});
+
+// ---- Claude at the controls ------------------------------------------------------------
+// While Claude uses the mouse and keyboard, a bar says so with a button that takes them
+// back at once (the switch in Settings → Permissions goes off).
+let deskBar = null, deskTimer = null;
+listen("c2ly-desktop", (e) => {
+  const p = e.payload || {};
+  if (!deskBar) {
+    deskBar = el("div", "ask deskbar", "<b></b> <span></span><div class='row'><button type='button' class='danger'></button></div>");
+    deskBar.querySelector("b").textContent = t("desk.bar");
+    const stop = deskBar.querySelector("button");
+    stop.textContent = t("desk.stop");
+    stop.addEventListener("click", async () => {
+      prefs.desktop = false; savePrefs();
+      await invoke("set_desktop", { on: false }).catch(() => {});
+      clearTimeout(deskTimer); deskBar.remove(); deskBar = null;
+      line(t("desk.stopped"));
+      if (settingsOpen && currentTab === "permissions") renderSettings();
+    });
+    E("asks").prepend(deskBar);
+  }
+  deskBar.querySelector("span").textContent = p.what || "";
+  clearTimeout(deskTimer);
+  deskTimer = setTimeout(() => { if (deskBar) { deskBar.remove(); deskBar = null; } }, 20000);
 });
 
 // ---- update notice ----------------------------------------------------------------
@@ -1226,6 +1261,13 @@ function toolLine(raw) {
     case "browser_screenshot": return t("tool.browserShot");
     case "browser_close": return t("tool.browserClose");
     case "screen_capture": return t("tool.screen");
+    case "desktop_apps": return t("tool.dApps");
+    case "desktop_click": return t(a.button === "right" ? "tool.dRight" : a.double ? "tool.dDouble" : "tool.dClick", { x: Math.round(a.x || 0), y: Math.round(a.y || 0) });
+    case "desktop_type": return t("tool.dType", { s: String(a.text || "").slice(0, 40) });
+    case "desktop_key": return t("tool.dKey", { k: a.keys || "" });
+    case "desktop_scroll": return t("tool.dScroll");
+    case "desktop_focus": return t("tool.dFocus", { a: a.app || "" });
+    case "desktop_clipboard": return t(a.text != null ? "tool.dClipSet" : "tool.dClipGet");
     case "job_output": return t("tool.job", { n: a.job });
     case "job_kill": return t("tool.jobKill", { n: a.job });
     default: return m[1];
@@ -1511,7 +1553,7 @@ function render(kind, text) {
       const d = el("details", "tool", "<summary></summary><pre></pre>");
       const tn = (text.match(/^([\w-]+)\(/) || [])[1] || "";
       d.dataset.k = /^fs_(read|list|search)$|^read_bytes$/.test(tn) ? "read" : /^fs_(edit|write)$/.test(tn) ? "edit"
-        : /^(exec|job_)/.test(tn) ? "run" : /^browser_/.test(tn) ? "web" : tn === "screen_capture" ? "screen" : tn.includes("__") ? "mcp" : "";
+        : /^(exec|job_)/.test(tn) ? "run" : /^browser_/.test(tn) ? "web" : (tn === "screen_capture" || /^desktop_/.test(tn)) ? "screen" : tn.includes("__") ? "mcp" : "";
       d.querySelector("summary").textContent = toolLine(text);
       if (/^fs_(edit|write)\(/.test(text)) { const m = text.match(/^fs_(?:edit|write)\(\s*"?([^",)]+)/); noteEdit(m ? m[1] : "?", 0, 0); }
       if (/^fs_(edit|write)\(/.test(text) && !sink) {
@@ -3414,6 +3456,10 @@ function permissions(p) {
   })));
   p.appendChild(row(t("perm.folder"), t("perm.folder.d"), check(!!prefs.writesInFolder, async (v) => {
     prefs.writesInFolder = v; savePrefs(); await invoke("set_writes_in_folder", { on: v }).catch(() => {}); renderSettings();
+  })));
+  // Claude's hands on this computer: off until the owner switches it on; each action still asks.
+  if (isMac) p.appendChild(row(t("perm.desktop"), t("perm.desktop.d"), check(!!prefs.desktop, async (v) => {
+    prefs.desktop = v; savePrefs(); await invoke("set_desktop", { on: v }).catch(() => {}); renderSettings();
   })));
   const note = !adminNet ? t("perm.netAdmin") : !prefs.net ? t("perm.netMine") : "";
   p.appendChild(row(t("perm.net"), t("perm.net.d") + (note ? " " + note : ""), check(prefs.net, async (v) => {
