@@ -1204,6 +1204,9 @@ body.cloud.daylight .cube3d ellipse:not(.c3glow) { opacity: .12; }
 .portitem { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; }
 .portitem a { color: var(--accent, #ff5e8e); cursor: pointer; text-decoration: none; }
 .portitem .faint { color: var(--faint); font-size: 12px; }
+.portitem.off a { color: var(--faint); }
+.portauto { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; color: var(--faint); cursor: pointer; white-space: nowrap; }
+.portpanel .portkeep { margin: 12px 0 0; }
 
 /* Other assistants (agents.js) */
 .agentchip.other { color: var(--accent); }

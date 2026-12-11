@@ -65,7 +65,7 @@
           <span class="grow"></span>
           <button class="icon" id="daybtn" type="button" aria-label="light or dark"></button>
           <button class="icon" id="termbtn" type="button" data-i18n-title="term.open" aria-label="terminal" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M7.5 9.5l3 2.5-3 2.5M12.5 15h4"/></svg></button>
-          <button class="icon" id="portbtn" type="button" data-i18n-title="port.open" aria-label="ports" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c2.6 2.2 2.6 13.8 0 16M12 4c-2.6 2.2-2.6 13.8 0 16"/></svg></button>
+          <button class="icon" id="portbtn" type="button" data-i18n-title="port.open" aria-label="ports" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 4.5h6v6M19.5 4.5l-8 8"/><path d="M17.5 13.5v4a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h4"/></svg></button>
           <button class="icon" id="stepsbtn" type="button" data-i18n-title="steps.toggle" aria-label="steps" hidden><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
           <button class="icon" id="exportbtn" type="button" data-i18n-title="export.button" aria-label="export"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14"/></svg></button>
           <button class="icon" id="newconv2" type="button" data-i18n-title="conv.newShort" aria-label="new"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V12"/><path d="M17.5 3.5l3 3L12 15l-3.5.5.5-3.5z"/></svg></button>
@@ -143,9 +143,11 @@
         <div class="portpanel" id="portpanel" hidden>
           <div class="portrow"><b data-i18n="port.title"></b><span class="grow"></span><button type="button" id="portclose" class="ghost small" data-i18n="port.done"></button></div>
           <p class="hint" data-i18n="port.hint"></p>
+          <p class="hint" data-i18n="port.example"></p>
           <form class="portrow" id="portform"><input id="portnum" type="number" min="1024" max="65535" step="1" inputmode="numeric" data-i18n-ph="port.number"><button type="submit" class="small" data-i18n="port.go"></button></form>
           <p class="portnote" id="portnote" hidden></p>
           <div id="portlist"></div>
+          <p class="hint portkeep" data-i18n="port.keep"></p>
         </div>
         <div class="termview" id="termview" hidden>
           <div class="termbar"><button type="button" id="termback" class="ghost small" data-i18n="term.back"></button><b id="termtitle"></b><span class="hint" data-i18n="term.hint"></span><span class="grow"></span><span id="termnote" class="termnote" hidden></span><button type="button" id="termend" class="ghost small danger" data-i18n="term.end"></button></div>

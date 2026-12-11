@@ -50,8 +50,10 @@ pub async fn start(remote: u16, local: Option<u16>) -> Result<u16> {
         bail!("ports below 1024 are not forwarded");
     }
     {
+        // Already open: at any port when none is asked for, else at that very port. The
+        // app asks again for the ports it remembers, so this must not fail.
         let l = LISTENERS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((port, _)) = l.iter().flatten().find(|(_, x)| x.remote == remote && local.is_none()) {
+        if let Some((port, _)) = l.iter().flatten().find(|(p, x)| x.remote == remote && local.is_none_or(|w| w == **p)) {
             return Ok(*port);
         }
     }
@@ -208,4 +210,30 @@ pub(crate) fn reset() {
             let _ = tx.send(Err("the connection to the server was lost".into()));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
+    }
+
+    /// The app asks for the same port again at every start: it gets it, not an error; and
+    /// a port taken by something else is refused, never moved to another one.
+    #[tokio::test]
+    async fn a_port_asked_for_stays_that_port() {
+        let p = free_port();
+        assert_eq!(start(p, Some(p)).await.unwrap(), p);
+        assert_eq!(start(p, Some(p)).await.unwrap(), p);
+        assert_eq!(start(p, None).await.unwrap(), p);
+        assert!(stop(p));
+
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let q = taken.local_addr().unwrap().port();
+        let err = start(q, Some(q)).await.unwrap_err().to_string();
+        assert!(err.contains("not free"), "{err}");
+        assert!(list().as_array().unwrap().iter().all(|r| r["local"] != q));
+    }
 }
