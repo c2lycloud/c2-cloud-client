@@ -2959,7 +2959,10 @@ async function sendMsg() {
     } else {
       const id = "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
       const agentNew = !current && typeof newAgent !== "undefined" && newAgent !== "claude" ? newAgent : null;
-      const msg = { t: "chat_send", session: current, text, model: agentNew ? agentPick("model", agentNew) : prefs.model || null, effort: agentNew ? agentPick("effort", agentNew) : prefs.effort || null, images, folder, plan: planOn(), place: !current && cloudOn() ? (newPlace === "cloud" ? "cloud" : "computer") : null, ask: cloudOn() ? !!prefs.askFirst : null, agent: agentNew, id };
+      // Claude's model and effort go to Claude only; another assistant gets its own picks.
+      const who = typeof convAgent === "function" ? convAgent() || "claude" : "claude";
+      const other = who !== "claude" ? who : null;
+      const msg = { t: "chat_send", session: current, text, model: other ? agentPick("model", other) : prefs.model || null, effort: other ? agentPick("effort", other) : prefs.effort || null, images, folder, plan: planOn(), place: !current && cloudOn() ? (newPlace === "cloud" ? "cloud" : "computer") : null, ask: cloudOn() ? !!prefs.askFirst : null, agent: agentNew, id };
       unacked.set(id, { msg, typed, at: Date.now(), conn: connKey() });
       await invoke("control", { msg }).catch((e) => { unacked.delete(id); throw e; });
       if (!current) { newPlace = "computer"; if (typeof newAgent !== "undefined") newAgent = "claude"; } // the next new conversation starts on this computer, with Claude, again
