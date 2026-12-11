@@ -688,8 +688,8 @@ pub mod device {
         /// The tasks copying its output: waited for once it has ended, so that "ended"
         /// is never said before its last words are in `out`.
         readers: Vec<tokio::task::JoinHandle<()>>,
-        /// Its process group (see `Group`), killed with it.
-        pid: Option<u32>,
+        /// What it started (see `Group`), ended with it by `job_kill`.
+        group: Group,
     }
     const JOB_KEEP_BYTES: usize = 256 * 1024; // most recent output kept per job
     fn jobs() -> &'static tokio::sync::Mutex<std::collections::BTreeMap<u32, Job>> {
@@ -906,9 +906,10 @@ pub mod device {
                             readers.push(collect(e, out.clone()));
                         }
                         let pid = child.id();
+                        let group = Group::of(&child);
                         let mut all = jobs().lock().await;
                         let id = all.keys().next_back().map_or(1, |k| k + 1);
-                        all.insert(id, Job { child, out, command: shown, readers, pid });
+                        all.insert(id, Job { child, out, command: shown, readers, group });
                         return Ok(json!({ "job": id, "pid": pid, "sandboxed": plan.sandboxed }));
                     }
                     let limit = opts.timeout.map_or_else(crate::sandbox::exec_timeout, |s| std::time::Duration::from_secs(s.clamp(10, 3600)));
@@ -916,7 +917,7 @@ pub mod device {
                     // the child and its whole group (kill_on_drop, `Group`).
                     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
                     let child = command.spawn()?;
-                    let group = Group(child.id());
+                    let group = Group::of(&child);
                     let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
                         Ok(out) => {
                             group.done();
@@ -969,15 +970,18 @@ pub mod device {
                         "code": status.and_then(|s| s.code()), "output": text, "truncated": cut,
                     });
                     if status.is_some() && args.get("forget").and_then(Value::as_bool) == Some(true) {
-                        all.remove(&id);
+                        if let Some(j) = all.remove(&id) {
+                            j.group.done();
+                        }
                     }
                     Ok(v)
                 }
                 "job_kill" => {
                     let id = arg_usize(args, "job").ok_or_else(|| anyhow!("missing job"))? as u32;
-                    let mut job = jobs().lock().await.remove(&id).ok_or_else(|| anyhow!("no background job {id}"))?;
-                    kill_group(job.pid);
-                    let _ = job.child.kill().await;
+                    let job = jobs().lock().await.remove(&id).ok_or_else(|| anyhow!("no background job {id}"))?;
+                    let Job { mut child, group, .. } = job;
+                    drop(group); // everything it started
+                    let _ = child.kill().await;
                     Ok(json!({ "job": id, "killed": true }))
                 }
                 "fs_write" => {
@@ -1331,34 +1335,102 @@ pub mod device {
         }
     }
 
-    /// A command's process group (it runs as the group's leader: `process_group(0)`),
-    /// killed when this is dropped before the command ended: a stop or a timeout ends
-    /// what its command line started too, not only its shell. Windows: nothing yet.
-    struct Group(Option<u32>);
+    /// What a command started: on macOS and Linux its process group (it leads one:
+    /// `process_group(0)`), on Windows a job object it was put in as it started. When
+    /// this is dropped before the command ended (a stop, a timeout, `job_kill`), all of
+    /// it ends, not only the shell: `sleep 230 && …` left its sleep running before.
+    struct Group(Option<GroupId>);
+
+    #[cfg(unix)]
+    type GroupId = u32;
+    /// The job object's handle, as a number (a raw handle is not `Send`).
+    #[cfg(windows)]
+    type GroupId = usize;
+    #[cfg(not(any(unix, windows)))]
+    type GroupId = ();
 
     impl Group {
+        fn of(child: &tokio::process::Child) -> Group {
+            #[cfg(unix)]
+            return Group(child.id());
+            #[cfg(windows)]
+            return Group(win_job::start(child));
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = child;
+                Group(None)
+            }
+        }
+
         /// It ended on its own: what it left running in the background stays.
         fn done(mut self) {
+            #[cfg(windows)]
+            if let Some(job) = self.0.take() {
+                win_job::close(job);
+            }
             self.0 = None;
         }
     }
 
     impl Drop for Group {
         fn drop(&mut self) {
-            kill_group(self.0.take());
+            let Some(g) = self.0.take() else { return };
+            #[cfg(unix)]
+            if let Ok(pid) = i32::try_from(g) {
+                if pid > 1 {
+                    // SAFETY: a plain system call; a negative pid names the process group.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
+            }
+            #[cfg(windows)]
+            win_job::kill(g);
+            #[cfg(not(any(unix, windows)))]
+            let _ = g;
         }
     }
 
-    fn kill_group(pid: Option<u32>) {
-        #[cfg(unix)]
-        if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
-            // SAFETY: a plain system call; a negative pid names the process group.
+    /// Windows job objects: the command and every process it starts are in one, ended
+    /// together. A job without "kill on close", so that closing it after a command that
+    /// ended on its own leaves what it started in the background running.
+    #[cfg(windows)]
+    mod win_job {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject};
+
+        /// A new job with the child in it; None when Windows refuses (then only the
+        /// child itself is ended, as before).
+        pub fn start(child: &tokio::process::Child) -> Option<usize> {
+            let process = child.raw_handle()? as HANDLE;
+            // SAFETY: plain system calls on handles this process owns.
             unsafe {
-                libc::kill(-pid, libc::SIGKILL);
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                if AssignProcessToJobObject(job, process) == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(job as usize)
             }
         }
-        #[cfg(not(unix))]
-        let _ = pid;
+
+        pub fn kill(job: usize) {
+            // SAFETY: the handle came from `start` and is closed once, here or in `close`.
+            unsafe {
+                TerminateJobObject(job as HANDLE, 1);
+                CloseHandle(job as HANDLE);
+            }
+        }
+
+        pub fn close(job: usize) {
+            // SAFETY: as in `kill`.
+            unsafe {
+                CloseHandle(job as HANDLE);
+            }
+        }
     }
 
     /// `text` with `old` replaced by `new`: exactly one occurrence unless `all`. A file
@@ -1647,6 +1719,28 @@ pub mod device {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             // SAFETY: signal 0 only asks whether the process is there.
             let alive = unsafe { libc::kill(pid, 0) } == 0;
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(!alive, "the command's child {pid} outlived the stop");
+        }
+
+        /// The same on Windows, where the command and what it starts share a job object.
+        #[cfg(windows)]
+        #[tokio::test]
+        async fn a_stopped_command_leaves_nothing_running_on_windows() {
+            let dir = std::env::temp_dir().join(format!("c2ly-group-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let host = DeviceHost::new(crate::plain_path(dir.canonicalize().unwrap()));
+            let opts = Opts { access: Access::Full, timeout: None };
+            let args = json!({ "command": "$p = Start-Process -PassThru -WindowStyle Hidden -FilePath ping -ArgumentList '-n','60','127.0.0.1'; Set-Content -Path child.pid -Value $p.Id; Wait-Process -Id $p.Id" });
+            let call = host.call_tool("exec", &args, &opts);
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(8), call).await.is_err(), "still running when stopped");
+            let pid = std::fs::read_to_string(dir.join("child.pid")).unwrap();
+            let pid = pid.trim().trim_start_matches('\u{feff}').to_string();
+            assert!(!pid.is_empty());
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let list = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().unwrap();
+            let alive = String::from_utf8_lossy(&list.stdout).contains(&pid);
+            let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &pid]).output();
             let _ = std::fs::remove_dir_all(&dir);
             assert!(!alive, "the command's child {pid} outlived the stop");
         }
