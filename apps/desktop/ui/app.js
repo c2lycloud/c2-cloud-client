@@ -995,11 +995,27 @@ function inline(s) {
   const codes = [];
   let h = escHtml(s).replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return "\u0000" + (codes.length - 1) + "\u0000"; });
   h = h.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)'"<>]+)\)/g, (_, t, u) => `<a class='ext' href='#' data-href='${u}'>${t}</a>`)
+    .replace(/\[([^\]\n]+)\]\(((?:file:\/\/)?[^\s)'"<>]+)\)/g, (_, t, u) => fileLink(t, u))
     .replace(/(^|[\s(（])(https?:\/\/(?:[^\s<>'"&)）]|&amp;)+[^\s<>'"&)）.,;:!?。，])/g, (_, b, u) => `${b}<a class='ext' href='#' data-href='${u}'>${u}</a>`)
     .replace(/~~([^~\n]+)~~/g, "<s>$1</s>")
     .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
     .replace(/(^|[^\w*])\*([^*\s][^*\n]*?)\*(?![\w*])/g, "$1<i>$2</i>");
   return h.replace(/\u0000(\d+)\u0000/g, (_, n) => (isPath(codes[n]) ? `<code class='fp' data-rel='${codes[n]}'>` : "<code>") + codes[n] + "</code>");
+}
+// A markdown link to a file (`[sorted.txt](/Users/me/app/sorted.txt)`, `file:///…` or a
+// path of the project): its name, opened like a path of the project when it is in the
+// shown folder; otherwise just its name, the whole path on hover.
+function fileLink(text, url) {
+  let p = url.replace(/^file:\/\//, "");
+  try { p = decodeURIComponent(p).replace(/['"<>]/g, ""); } catch {}
+  if (/^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1);
+  const root = (typeof shownFolder === "function" ? shownFolder() : "").replace(/[\\/]+$/, "");
+  const norm = (x) => x.replace(/\\/g, "/");
+  let rel = "";
+  if (root && norm(p).startsWith(norm(root) + "/")) rel = norm(p).slice(norm(root).length + 1);
+  else if (isPath(p)) rel = p;
+  if (rel && isPath(rel)) return `<code class='fp' data-rel='${rel}' title='${p}'>${text}</code>`;
+  return `<span title='${p}'>${text}</span>`;
 }
 // The editors a file can open in; the owner's choice is prefs.editor (VS Code by default).
 const EDITORS = [["vscode", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"], ["jetbrains", "JetBrains"], ["system", ""]];
@@ -1784,8 +1800,10 @@ function markLive(node) {
 function placeLive() {
   if (live && msgs.lastElementChild !== live) msgs.appendChild(live);
 }
+// "Claude is working…", or ChatGPT, or Gemini: whoever works in the open conversation.
+const workingText = () => t("chat.working", { n: typeof convAgent === "function" ? agentName(convAgent()) : "Claude" });
 function tickLive() {
-  if (live) live.querySelector(".t").textContent = t("chat.working") + " " + secs(Math.floor((Date.now() - liveSince) / 1000) * 1000).replace(/\.0s$/, "s");
+  if (live) live.querySelector(".t").textContent = workingText() + " " + secs(Math.floor((Date.now() - liveSince) / 1000) * 1000).replace(/\.0s$/, "s");
 }
 function setWorking(on) {
   if (on && !live) {
@@ -1799,6 +1817,7 @@ function setWorking(on) {
     clearInterval(liveTimer); liveTimer = null; live.remove(); live = null;
     msgs.querySelectorAll(".live").forEach((n) => n.classList.remove("live"));
   }
+  E("working").textContent = workingText();
   E("working").classList.toggle("show", on);
   E("halt").disabled = !on;
   E("halt").classList.toggle("show", on);
