@@ -503,7 +503,7 @@ invoke("set_hooks", { on: !!prefs.hooks }).catch(() => {});
 invoke("set_network", { allowed: prefs.net }).catch((err) => line("network: " + err));
 invoke("set_consent_deny", { on: !!prefs.denyAsk }).catch(() => {});
 invoke("set_writes_in_folder", { on: !!prefs.writesInFolder }).catch(() => {});
-invoke("set_desktop", { on: hasDesktop && !!prefs.desktop }).catch(() => {});
+invoke("set_desktop", { on: hasDesktop && prefs.desktop !== false }).catch(() => {});
 invoke("set_keep_running", { on: prefs.keepRunning }).catch(() => {});
 invoke("set_mcp", { servers: mcpOn() }).catch((err) => line("mcp: " + err));
 listen("c2ly-policy", (e) => { adminNet = JSON.parse(String(e.payload)).network; if (settingsOpen && currentTab === "permissions") renderSettings(); });
@@ -3524,8 +3524,8 @@ function permissions(p) {
   p.appendChild(row(t("perm.folder"), t("perm.folder.d"), check(!!prefs.writesInFolder, async (v) => {
     prefs.writesInFolder = v; savePrefs(); await invoke("set_writes_in_folder", { on: v }).catch(() => {}); renderSettings();
   })));
-  // Claude's hands on this computer: off until the owner switches it on; each action still asks.
-  if (hasDesktop) p.appendChild(row(t("perm.desktop"), t("perm.desktop.d") + " " + t(isMac ? "perm.desktop.mac" : "perm.desktop.win"), check(!!prefs.desktop, async (v) => {
+  // Claude's hands on this computer: on unless the owner switched it off; each action still asks.
+  if (hasDesktop) p.appendChild(row(t("perm.desktop"), t("perm.desktop.d") + " " + t(isMac ? "perm.desktop.mac" : "perm.desktop.win"), check(prefs.desktop !== false, async (v) => {
     prefs.desktop = v; savePrefs(); await invoke("set_desktop", { on: v }).catch(() => {}); renderSettings();
   })));
   const note = !adminNet ? t("perm.netAdmin") : !prefs.net ? t("perm.netMine") : "";

@@ -79,7 +79,7 @@
 
 `initialize` 回了 `"desktop": true` 或 `false`，服务器就把 `desktop_*` 工具交给 Claude；不回这个字段，就不提供。
 `false` 表示这台电脑支持、但用户还没打开，Claude 会告诉用户去哪里打开。
-官方客户端在 macOS 和 Windows 上提供（Windows 用 SendInput；`initialize` 回 `"os": "windows"` 时，服务器会告诉 Claude 快捷键用 ctrl、以管理员身份运行的程序够不着），并且：默认关闭，只能在 App 窗口里打开；除 `desktop_apps` 外每一步都先问用户（可选 10 分钟内都允许）；
+官方客户端在 macOS 和 Windows 上提供（Windows 用 SendInput；`initialize` 回 `"os": "windows"` 时，服务器会告诉 Claude 快捷键用 ctrl、以管理员身份运行的程序够不着），并且：默认打开（用户可在 App 设置里关掉，只能在 App 窗口里改）；除 `desktop_apps` 外每一步都先问用户（可选 10 分钟内都允许）；
 不操作系统密码和权限弹窗（Windows 的 UAC、登录凭据框）、钥匙串、密码管理器、系统设置（Windows 的设置和 Windows 安全中心）和自己的窗口。自己写客户端时请至少做到这些。
 
 `result` 是一个 JSON 对象，服务器把它交给 Claude。**请沿用官方客户端的字段**（见开源客户端
