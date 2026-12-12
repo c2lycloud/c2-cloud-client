@@ -899,11 +899,12 @@ mod imp {
                     batch.push(keyboard(vk, 0, KEYEVENTF_KEYUP));
                 }
                 _ => {
+                    // A character outside the BMP is two UTF-16 units: both down, then both
+                    // up (one unit down and up at a time loses it in many programs).
                     let mut units = [0u16; 2];
-                    for u in c.encode_utf16(&mut units).iter() {
-                        batch.push(keyboard(0, *u, KEYEVENTF_UNICODE));
-                        batch.push(keyboard(0, *u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-                    }
+                    let units = c.encode_utf16(&mut units);
+                    batch.extend(units.iter().map(|u| keyboard(0, *u, KEYEVENTF_UNICODE)));
+                    batch.extend(units.iter().map(|u| keyboard(0, *u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)));
                 }
             }
             if batch.len() >= 64 {

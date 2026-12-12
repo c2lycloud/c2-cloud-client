@@ -66,11 +66,13 @@ async fn take(path: &std::path::Path) -> Result<()> {
 
 #[cfg(target_os = "windows")]
 async fn take(path: &std::path::Path) -> Result<()> {
-    // The whole virtual screen (every monitor), at real pixels, scaled to MAX_SIDE.
+    // The whole virtual screen (every monitor), at real pixels, scaled to MAX_SIDE. Per-monitor
+    // DPI awareness (v2), as desktop.rs reads the screen: with the older system-wide one a
+    // second monitor at another scale comes out the wrong size, and clicks miss on it.
     let script = format!(
         r#"Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class C2Dpi {{ [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }}'
-[C2Dpi]::SetProcessDPIAware() | Out-Null
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class C2Dpi {{ [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }}'
+if (-not [C2Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4))) {{ [C2Dpi]::SetProcessDPIAware() | Out-Null }}
 $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
 $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
 $g = [System.Drawing.Graphics]::FromImage($bmp)
