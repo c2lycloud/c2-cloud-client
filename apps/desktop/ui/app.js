@@ -899,8 +899,24 @@ function backupTab(p) {
     }
   }).catch(() => {});
 }
+// ChatGPT's or Gemini's own quota, for a conversation with it: what the customer has left
+// of their own plan there, as the assistant last told the server (`agents[].usage`).
+function agentQuota() {
+  const who = typeof convAgent === "function" ? convAgent() : "claude";
+  if (who === "claude") return null;
+  const a = typeof agentsState !== "undefined" && agentsState ? agentsState.agents.find((x) => x.id === who) : null;
+  const u = a && a.usage;
+  const groups = new Set(((u && u.windows) || []).map((w) => w.group || ""));
+  const rows = ((u && u.windows) || []).map((w) => ({
+    name: w.name, utilization: w.used_pct, resets_at: w.resets_at,
+    label: (groups.size > 1 && w.group ? w.group + " · " : "") + (qname(w.name) || w.name),
+  }));
+  return { who, rows, at: u && u.at, plan: u && u.plan, signed: !!(a && a.signed_in) };
+}
 function drawQuota() {
   const u = lastUsage;
+  const aq = agentQuota();
+  if (aq) return drawAgentQuota(u, aq);
   const rows = ((u && u.quota) || []).filter((w) => qname(w.name));
   if (!rows.length) {
     // No figures for this account yet (none before its first message): say so rather
@@ -923,6 +939,30 @@ function drawQuota() {
       (w.name === "five_hour" && u.forecast && !isReset(w) ? `<div class='hint pace'>${escHtml(t("quota.pace", { t: when(u.forecast) }))}</div>` : "") + `</div>`;
   }).join("") + (u.quota_at ? `<div class='hint'>${escHtml(t("quota.asOf", { t: new Date(u.quota_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }))}</div>` : "");
   const short = rows.filter((w) => w.name === "five_hour" || w.name === "seven_day")
+    .map((w) => (w.name === "five_hour" ? t("quota.short5") : t("quota.shortWeek")) + " " + Math.round(used(w)) + "%").join(" · ");
+  E("quickquota").textContent = short;
+  E("quickquota").classList.toggle("show", prefs.quotaNearComposer && !!short);
+}
+function drawAgentQuota(u, aq) {
+  const head = `<div class='hint qwho'>${escHtml(t("quota.of", { n: agentName(aq.who) + (aq.plan ? " " + aq.plan.replace(/^./, (c) => c.toUpperCase()) : "") }))}</div>`;
+  if (!aq.rows.length) {
+    E("quota").innerHTML = expiryLine(u) + head + escHtml(t(aq.signed ? "quota.agentWait" : "quota.agentSignIn"));
+    E("quickquota").textContent = ""; E("quickquota").classList.remove("show");
+    return;
+  }
+  const when = (s) => new Date(s * 1000).toLocaleString(locale(), { weekday: "short", hour: "2-digit", minute: "2-digit" });
+  const now = Date.now() / 1000;
+  const isReset = (w) => w.resets_at && w.resets_at <= now;
+  const used = (w) => (isReset(w) ? 0 : w.utilization);
+  E("quota").innerHTML = expiryLine(u) + head + aq.rows.map((w) => {
+    const pct = Math.max(0, Math.min(100, Math.round(used(w))));
+    const cls = pct >= 90 ? "high" : pct >= 70 ? "mid" : "";
+    return `<div class='qrow'><div class='top'><span>${escHtml(w.label)}</span><b>${pct}%</b></div>` +
+      `<div class='bar'><i class='${cls}' style='width:${pct}%'></i></div><div class='hint'>${isReset(w) ? escHtml(t("quota.wasReset")) : w.resets_at ? escHtml(t("quota.resets", { t: when(w.resets_at) })) : ""}</div></div>`;
+  }).join("") + (aq.at ? `<div class='hint'>${escHtml(t("quota.asOf", { t: new Date(aq.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }))}</div>` : "");
+  // Near the composer: the first group's windows (Gemini's own models first).
+  const first = aq.rows.filter((w, i, all) => (w.label.split(" · ").length < 2 || w.label.split(" · ")[0] === all[0].label.split(" · ")[0]));
+  const short = first.filter((w) => w.name === "five_hour" || w.name === "seven_day")
     .map((w) => (w.name === "five_hour" ? t("quota.short5") : t("quota.shortWeek")) + " " + Math.round(used(w)) + "%").join(" · ");
   E("quickquota").textContent = short;
   E("quickquota").classList.toggle("show", prefs.quotaNearComposer && !!short);
@@ -1815,6 +1855,8 @@ function setWorking(on) {
     keepBottom();
   } else if (!on && live) {
     clearInterval(liveTimer); liveTimer = null; live.remove(); live = null;
+    // ChatGPT or Gemini finished: how much of the plan is used now (the server asks it).
+    if (typeof convAgent === "function" && convAgent() !== "claude" && typeof agentsRefresh === "function") agentsRefresh();
     msgs.querySelectorAll(".live").forEach((n) => n.classList.remove("live"));
   }
   E("working").textContent = workingText();

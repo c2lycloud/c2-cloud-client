@@ -63,7 +63,7 @@
 | `account_token_login` | — | 同 `account_login`，但生成长期令牌 |
 | `account_token` | `token` | 直接用用户已有的令牌登录（只存在用户自己的家目录里） |
 | `account_logout` | — | `account` |
-| `agents_get` | — | `agents`，`state`：`{on, agents: [{id, name, signed_in, login?, models?, efforts?}]}`。其他助手（见 [chat.md](chat.md) 第 8 节）；服务器没开放时 `on` 为 `false`、`agents` 为空 |
+| `agents_get` | — | `agents`，`state`：`{on, agents: [{id, name, signed_in, login?, models?, efforts?, usage?}]}`。其他助手（见 [chat.md](chat.md) 第 8 节）；服务器没开放时 `on` 为 `false`、`agents` 为空 |
 | `agent_login` | `agent`，可选 `code` | `agents`，那个助手带 `login: {url, code, expires_at, paste}`：让用户在自己的浏览器打开 `url`、登录自己的账号。`paste` 为 `false` 时让用户输入 `code`（15 分钟内有效）；为 `true` 时让用户把页面显示的授权码粘贴回来，再发一次 `agent_login`，带上 `code`（5 分钟内有效，见 chat.md 第 8 节）。登录完成或过期后服务器会再推一次 `agents` |
 | `agent_logout` | `agent` | `agents` |
 | `settings_get` | — | `settings {values}`：Claude Code 的设置 |

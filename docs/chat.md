@@ -210,7 +210,8 @@
 **和 Claude 对话的差别：**
 
 - 本机和云端都能用。本机对话（`place: "computer"`）里，它在服务器上用户的容器里思考（登录也在那里），读写文件和运行命令只能用设备工具，在用户选的文件夹里，和本机对话的 Claude 一样（`tool_call` / `tool_result` 事件也一样）。它自带的命令、文件工具在本机对话里会被服务器拒绝。电脑要一直连着。
-- 没有：回到之前某条消息重来（`chat_rewind`）、在终端里打开、搬到本机、插件、订阅额度数字。对这种对话发这些请求会收到错误 `this is only available in a conversation with Claude`。
+- 额度：`usage` 消息里的 `quota` 是 Claude 的额度。它的额度（用户自己账号的 5 小时和每周用量）在 `agents` 里每个已登录助手的 `usage`：`{windows: [{name, group?, used_pct, resets_at}], plan?, at}`。`name` 和 Claude 的窗口同名（`five_hour`、`seven_day`），`used_pct` 是已用的百分比，`resets_at` 是重置时间（Unix 秒，未知时为 0），`group` 是 Gemini 的模型组（同一组的模型共用额度），`plan` 是 ChatGPT 的套餐（如 `plus`），`at` 是助手报这些数的时间。服务器每个用户每个助手一分钟最多问一次；建议每轮结束后发一次 `agents_get` 取新数。还没问到时没有这个字段。
+- 没有：回到之前某条消息重来（`chat_rewind`）、在终端里打开、搬到本机、插件。对这种对话发这些请求会收到错误 `this is only available in a conversation with Claude`。
 - `model` 填那个助手自己的模型名，`effort` 填它自己的思考强度名（能用哪些由用户的账号决定）。可选值在 `agents` 里每个已登录助手的 `models` 和 `efforts` 里：`{id, current, options: [{value, name, description}]}`，`value` 发给服务器，`name` 显示给用户，`current` 是它的默认。第一次查询时服务器要问一下那个助手，`agents_get` 可能要等几秒；问不到时这两个字段没有。`model` 或 `effort` 填了它没有的值时，按它自己的默认，不报错。模型和强度只在对话开始时生效。
 - 一轮进行中再发的消息会排队，等这一轮结束后合并成下一条发出。
 - 助手用**用户自己的账号**登录（ChatGPT 订阅、有 Gemini 的 Google 账号），没登录时发消息会收到错误 `ChatGPT (Codex) is not signed in: …`。登录流程：

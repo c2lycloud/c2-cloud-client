@@ -579,7 +579,8 @@ pub enum ServerMsg {
     /// C2 Cloud: the owner's plugins (`installed`, `found`, `total`, `q`, `notice`).
     Plugins { state: Value },
     /// C2 Cloud: the other assistants (`on`, `agents: [{id, name, signed_in, login?:
-    /// {url, code, expires_at}}]`).
+    /// {url, code, expires_at}, usage?: {windows: [{name, group?, used_pct, resets_at}],
+    /// plan?, at}}]`): `usage` is what the customer's own account there has used.
     Agents { state: Value },
     /// Claude Code's memory files: `{files: [{project, name, size, modified, text}]}`.
     Memory { state: Value },

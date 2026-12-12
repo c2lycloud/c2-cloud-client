@@ -26,6 +26,7 @@ function convAgent() {
 }
 
 function drawAgentChip() {
+  if (typeof drawQuota === "function") drawQuota(); // the quota shown is the assistant's
   const b = E("agentchip"); if (!b) return;
   const who = convAgent();
   b.hidden = !(agentsOn() || who !== "claude");

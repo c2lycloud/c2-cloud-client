@@ -701,7 +701,7 @@ fn chat_print(current: &Current, line: String) {
                 println!("[session {} {}{run}]", c["id"].as_str().unwrap_or(""), c["title"].as_str().unwrap_or(""));
             }
         }
-        (t @ ("settings" | "instructions" | "account" | "cloud" | "plugins" | "memory"), _) => println!("[{t}] {}", json),
+        (t @ ("settings" | "instructions" | "account" | "cloud" | "plugins" | "memory" | "agents"), _) => println!("[{t}] {}", json),
         ("history", _) => {
             for e in v["events"].as_array().into_iter().flatten() {
                 println!("[history {}] {}", e["kind"].as_str().unwrap_or(""), cut(e["text"].as_str().unwrap_or("").to_string()));
