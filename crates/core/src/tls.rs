@@ -132,14 +132,16 @@ mod tests {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// A TLS server on a local port that shows `cert` and signs with `key`.
+    /// A TLS server on a local port that shows `cert` and signs with `key`. Built without
+    /// rustls's own check that the two belong together: an impostor's server would not check.
     async fn serve(cert: Vec<u8>, key: Vec<u8>) -> u16 {
+        let key = ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key))).unwrap();
+        let shown = rustls::sign::CertifiedKey::new(vec![CertificateDer::from(cert)], key);
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
-            .with_single_cert(vec![CertificateDer::from(cert)], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)))
-            .unwrap();
+            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(shown)));
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
