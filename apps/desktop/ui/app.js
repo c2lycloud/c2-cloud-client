@@ -8,6 +8,9 @@ const E = (id) => document.getElementById(id);
 const el = (tag, cls, html) => { const d = document.createElement(tag); if (cls) d.className = cls; if (html != null) d.innerHTML = html; return d; };
 const escHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const isMac = navigator.platform.toLowerCase().includes("mac");
+const isWin = navigator.platform.toLowerCase().includes("win");
+// Claude's hands on this computer (mouse, keyboard): macOS and Windows.
+const hasDesktop = isMac || isWin;
 
 // ---- preferences ---------------------------------------------------------------
 // C2 Cloud's server: where a new install connects and where short invite codes go.
@@ -500,7 +503,7 @@ invoke("set_hooks", { on: !!prefs.hooks }).catch(() => {});
 invoke("set_network", { allowed: prefs.net }).catch((err) => line("network: " + err));
 invoke("set_consent_deny", { on: !!prefs.denyAsk }).catch(() => {});
 invoke("set_writes_in_folder", { on: !!prefs.writesInFolder }).catch(() => {});
-invoke("set_desktop", { on: isMac && !!prefs.desktop }).catch(() => {});
+invoke("set_desktop", { on: hasDesktop && !!prefs.desktop }).catch(() => {});
 invoke("set_keep_running", { on: prefs.keepRunning }).catch(() => {});
 invoke("set_mcp", { servers: mcpOn() }).catch((err) => line("mcp: " + err));
 listen("c2ly-policy", (e) => { adminNet = JSON.parse(String(e.payload)).network; if (settingsOpen && currentTab === "permissions") renderSettings(); });
@@ -3522,7 +3525,7 @@ function permissions(p) {
     prefs.writesInFolder = v; savePrefs(); await invoke("set_writes_in_folder", { on: v }).catch(() => {}); renderSettings();
   })));
   // Claude's hands on this computer: off until the owner switches it on; each action still asks.
-  if (isMac) p.appendChild(row(t("perm.desktop"), t("perm.desktop.d"), check(!!prefs.desktop, async (v) => {
+  if (hasDesktop) p.appendChild(row(t("perm.desktop"), t("perm.desktop.d") + " " + t(isMac ? "perm.desktop.mac" : "perm.desktop.win"), check(!!prefs.desktop, async (v) => {
     prefs.desktop = v; savePrefs(); await invoke("set_desktop", { on: v }).catch(() => {}); renderSettings();
   })));
   const note = !adminNet ? t("perm.netAdmin") : !prefs.net ? t("perm.netMine") : "";

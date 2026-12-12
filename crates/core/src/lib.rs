@@ -765,7 +765,7 @@ pub mod device {
                     // Windows: Git Bash is installed, and exec takes `shell: "bash"`.
                     "bash": cfg!(windows) && git_bash().is_some(),
                     // The mouse and keyboard (macOS): whether the owner switched them on.
-                    "desktop": if cfg!(target_os = "macos") { json!(crate::desktop::enabled()) } else { Value::Null },
+                    "desktop": if cfg!(any(target_os = "macos", target_os = "windows")) { json!(crate::desktop::enabled()) } else { Value::Null },
                 })),
                 "tools/list" => Ok(json!({ "tools": Self::tools() })),
                 // The owner's own MCP servers (see `mcp`): their tools, and a call to one.
