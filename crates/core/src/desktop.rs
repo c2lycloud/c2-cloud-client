@@ -48,9 +48,200 @@ fn shot() -> Option<(f64, f64)> {
     (w > 0.0 && h > 0.0).then_some((w, h))
 }
 
-/// The tools that act (each asks the owner); `desktop_apps` only looks.
+/// The tools that act (each asks the owner); `desktop_apps` and `desktop_read` only look.
 pub fn acts(tool: &str) -> bool {
-    tool.starts_with("desktop_") && tool != "desktop_apps"
+    tool.starts_with("desktop_") && tool != "desktop_apps" && tool != "desktop_read"
+}
+
+/// One control of a window, as the system's accessibility interface shows it (macOS:
+/// AXUIElement; Windows: UI Automation). Its place is in the display's points (macOS) or
+/// real pixels (Windows), the units the clicks take.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Element {
+    role: String,
+    name: String,
+    /// Its text or value; never that of a password field.
+    value: Option<String>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    focused: bool,
+    enabled: bool,
+}
+
+impl Element {
+    fn center(&self) -> (f64, f64) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+
+    /// The same control in a later reading: same kind, same name, (nearly) the same place.
+    fn same_as(&self, other: &Element) -> bool {
+        let ((x, y), (ox, oy)) = (self.center(), other.center());
+        self.role == other.role && self.name == other.name && (x - ox).abs() <= 6.0 && (y - oy).abs() <= 6.0
+    }
+}
+
+/// The last `desktop_read`: the window read and the controls shown, numbered from 1.
+struct Reading {
+    app: String,
+    /// The window: its process (macOS) or handle (Windows).
+    window: u64,
+    shown: Vec<Element>,
+}
+
+static LAST_READ: Mutex<Option<Reading>> = Mutex::new(None);
+
+/// A role as people say it: `AXPopUpButton` / `ControlType.ComboBox` → "pop up button" / "combo box".
+fn plain_role(raw: &str) -> String {
+    let r = raw.strip_prefix("ControlType.").or_else(|| raw.strip_prefix("AX")).unwrap_or(raw);
+    let mut out = String::new();
+    for (i, c) in r.chars().enumerate() {
+        if c.is_uppercase() && i > 0 && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.extend(c.to_lowercase());
+    }
+    match out.as_str() {
+        "static text" => "text".into(),
+        "edit" => "text field".into(),
+        "hyperlink" => "link".into(),
+        _ => out,
+    }
+}
+
+/// Whether a control is worth a line: what can be clicked, typed into or read. Pure
+/// containers (groups, panes, scroll areas) are left out; their contents are not.
+fn worth_showing(e: &Element) -> bool {
+    const CONTAINERS: &[&str] = &[
+        "group", "scroll area", "split group", "layout area", "layout item", "unknown", "pane", "window", "scroll bar", "splitter",
+        "title bar", "thumb", "value indicator", "matte", "ruler", "growl area", "layout", "web area", "toolbar", "tool bar",
+        "menu bar", "list", "table", "outline", "browser", "tab group", "custom", "separator", "splitter", "header",
+    ];
+    if e.w < 1.0 || e.h < 1.0 {
+        return false;
+    }
+    let editable = matches!(e.role.as_str(), "text field" | "text area" | "secure text field" | "search field" | "combo box" | "document");
+    let named = !e.name.trim().is_empty() || e.value.as_deref().is_some_and(|v| !v.trim().is_empty());
+    (editable || named) && !CONTAINERS.contains(&e.role.as_str())
+}
+
+/// At most this many lines in a reading (`find` narrows a big window down).
+const MAX_SHOWN: usize = 200;
+
+fn cut(s: &str, n: usize) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > n {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    } else {
+        s
+    }
+}
+
+/// The controls worth showing, narrowed to those that mention `find`, and how many more
+/// there were past [`MAX_SHOWN`].
+fn pick(all: Vec<Element>, find: Option<&str>) -> (Vec<Element>, usize) {
+    let want = find.map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty());
+    let mut kept: Vec<Element> = all
+        .into_iter()
+        .filter(worth_showing)
+        .filter(|e| match &want {
+            Some(w) => e.name.to_lowercase().contains(w) || e.value.as_deref().unwrap_or("").to_lowercase().contains(w) || e.role.contains(w.as_str()),
+            None => true,
+        })
+        .collect();
+    let more = kept.len().saturating_sub(MAX_SHOWN);
+    kept.truncate(MAX_SHOWN);
+    (kept, more)
+}
+
+/// A reading as Claude gets it: a numbered line per control, with its center in the last
+/// screen picture when there is one (`to_picture`).
+fn render(app: &str, title: &str, shown: &[Element], more: usize, partial: bool, find: Option<&str>, to_picture: impl Fn(f64, f64) -> Option<(i64, i64)>) -> String {
+    let mut out = format!(
+        "{app}{} — {} control{}{}, numbered for desktop_click {{\"ref\": n}}:\n",
+        if title.is_empty() { String::new() } else { format!(" — {}", cut(title, 80)) },
+        shown.len(),
+        if shown.len() == 1 { "" } else { "s" },
+        find.map(|f| format!(" mentioning {f:?}")).unwrap_or_default(),
+    );
+    for (i, e) in shown.iter().enumerate() {
+        let mut line = format!("[{}] {}", i + 1, e.role);
+        if !e.name.trim().is_empty() {
+            line += &format!(" \"{}\"", cut(&e.name, 80));
+        }
+        if let Some(v) = e.value.as_deref().filter(|v| !v.trim().is_empty() && v.trim() != e.name.trim()) {
+            line += &format!(" = \"{}\"", cut(v, 120));
+        }
+        let (cx, cy) = e.center();
+        if let Some((x, y)) = to_picture(cx, cy) {
+            line += &format!(" at {x},{y}");
+        }
+        // Where typing goes (lists and cells say "focused" of every selected row: left out).
+        if e.focused && matches!(e.role.as_str(), "text field" | "text area" | "search field" | "combo box" | "secure text field" | "document") {
+            line += " (focused)";
+        }
+        if !e.enabled {
+            line += " (disabled)";
+        }
+        out += &line;
+        out.push('\n');
+    }
+    if shown.is_empty() {
+        out += "(nothing readable: this app does not describe its controls; take screen_capture instead)\n";
+    }
+    if more > 0 {
+        out += &format!("({more} more not shown: narrow down with `find`)\n");
+    }
+    if partial {
+        out += "(the window is too big to read whole in time: the rest is left out; narrow down with `find`, or scroll)\n";
+    }
+    out += "Numbers hold until the window changes: after an action, read again.";
+    out
+}
+
+/// What a click on `[n]` of the last reading would hit, for the owner's question.
+fn ref_summary(n: i64) -> String {
+    let last = LAST_READ.lock().unwrap_or_else(|e| e.into_inner());
+    match last.as_ref().and_then(|r| usize::try_from(n - 1).ok().and_then(|i| r.shown.get(i)).map(|e| (r, e))) {
+        Some((r, e)) if e.name.trim().is_empty() => format!("{} in {}", e.role, r.app),
+        Some((r, e)) => format!("{} \"{}\" in {}", e.role, cut(&e.name, 60), r.app),
+        None => format!("[{n}]"),
+    }
+}
+
+/// The control `[n]` of the last reading, its window, and the window's app.
+fn by_ref(n: i64) -> Result<(Element, u64, String)> {
+    let last = LAST_READ.lock().unwrap_or_else(|e| e.into_inner());
+    let r = last.as_ref().ok_or_else(|| anyhow!("ref: a number from desktop_read (read the window first)"))?;
+    let e = usize::try_from(n - 1).ok().and_then(|i| r.shown.get(i)).ok_or_else(|| anyhow!("ref {n}: the last desktop_read shows {} controls", r.shown.len()))?;
+    Ok((e.clone(), r.window, r.app.clone()))
+}
+
+/// One JSON line of the Windows reading (UI Automation) as a control (None: the "cut short" mark, or junk).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn uia_element(line: &str) -> Option<Element> {
+    let j: Value = serde_json::from_str(line.trim()).ok()?;
+    if j.get("cut").is_some() {
+        return None;
+    }
+    let password = j["pw"] == true;
+    let role = if password { "secure text field".to_string() } else { plain_role(j["t"].as_str()?) };
+    Some(Element {
+        role,
+        name: j["n"].as_str().unwrap_or("").to_string(),
+        value: if password { None } else { j["v"].as_str().map(str::to_string) },
+        x: j["x"].as_f64()?,
+        y: j["y"].as_f64()?,
+        w: j["w"].as_f64().unwrap_or(0.0),
+        h: j["h"].as_f64().unwrap_or(0.0),
+        focused: j["f"] == true,
+        enabled: j["e"] != false,
+    })
+}
+
+fn remember(app: &str, window: u64, shown: Vec<Element>) {
+    *LAST_READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(Reading { app: app.to_string(), window, shown });
 }
 
 /// What the owner is asked to allow, in a line.
@@ -65,7 +256,10 @@ pub fn summary(tool: &str, a: &Value) -> String {
                 (_, Some(true)) => "double-click",
                 _ => "click",
             };
-            format!("{how} at {}, {}", n("x"), n("y"))
+            match a["ref"].as_i64() {
+                Some(r) => format!("{how} {}", ref_summary(r)),
+                None => format!("{how} at {}, {}", n("x"), n("y")),
+            }
         }
         "desktop_type" => format!("type \"{}\"", short(s("text"))),
         "desktop_key" => format!("press {}", s("keys")),
@@ -193,6 +387,12 @@ mod imp {
         fn CGRectMakeWithDictionaryRepresentation(d: Ptr, out: *mut Rect) -> bool;
         fn AXIsProcessTrustedWithOptions(options: Ptr) -> bool;
         static kAXTrustedCheckOptionPrompt: Ptr;
+        fn AXUIElementCreateApplication(pid: i32) -> Ptr;
+        fn AXUIElementCreateSystemWide() -> Ptr;
+        fn AXUIElementCopyAttributeValue(e: Ptr, attr: Ptr, out: *mut Ptr) -> i32;
+        fn AXUIElementSetMessagingTimeout(e: Ptr, seconds: f32) -> i32;
+        fn AXValueGetValue(v: Ptr, kind: u32, out: *mut c_void) -> bool;
+        fn AXUIElementCopyMultipleAttributeValues(e: Ptr, attrs: Ptr, options: u32, out: *mut Ptr) -> i32;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
@@ -204,6 +404,16 @@ mod imp {
         fn CFStringCreateWithCString(alloc: Ptr, s: *const c_char, enc: u32) -> Ptr;
         fn CFStringGetCString(s: Ptr, buf: *mut c_char, len: isize, enc: u32) -> bool;
         fn CFNumberGetValue(n: Ptr, kind: isize, out: *mut c_void) -> bool;
+        fn CFGetTypeID(p: Ptr) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFBooleanGetValue(b: Ptr) -> bool;
+        fn CFArrayCreate(alloc: Ptr, values: *const Ptr, n: isize, callbacks: *const c_void) -> Ptr;
+        static kCFTypeArrayCallBacks: c_void;
+        fn CFStringGetLength(s: Ptr) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(len: isize, enc: u32) -> isize;
         static kCFBooleanTrue: Ptr;
         static kCFTypeDictionaryKeyCallBacks: c_void;
         static kCFTypeDictionaryValueCallBacks: c_void;
@@ -547,8 +757,282 @@ mod imp {
         a[k].as_f64().ok_or_else(|| anyhow!("{k}: a number (a point of the last screen_capture picture)"))
     }
 
+    /// An attribute of an accessibility element, owned (null: none).
+    fn attr(e: Ptr, name: &str) -> Cf {
+        let k = cfstr(name);
+        let mut out: Ptr = std::ptr::null();
+        if unsafe { AXUIElementCopyAttributeValue(e, k.0, &mut out) } != 0 {
+            return Cf(std::ptr::null());
+        }
+        Cf(out)
+    }
+
+    /// A CF string of any length.
+    fn long_string(p: Ptr) -> String {
+        if p.is_null() || unsafe { CFGetTypeID(p) != CFStringGetTypeID() } {
+            return String::new();
+        }
+        let len = unsafe { CFStringGetLength(p) }.min(20_000);
+        let cap = unsafe { CFStringGetMaximumSizeForEncoding(len, UTF8) } + 1;
+        let mut buf = vec![0u8; cap.max(1) as usize];
+        if unsafe { CFStringGetCString(p, buf.as_mut_ptr() as *mut c_char, buf.len() as isize, UTF8) } {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[..end]).into_owned()
+        } else {
+            String::new()
+        }
+    }
+
+    fn text_attr(e: Ptr, name: &str) -> String {
+        long_string(attr(e, name).0)
+    }
+
+
+
+    fn frame(e: Ptr) -> Rect {
+        let mut r = Rect::default();
+        let p = attr(e, "AXPosition");
+        let s = attr(e, "AXSize");
+        unsafe {
+            if !p.0.is_null() {
+                AXValueGetValue(p.0, 1, &mut r.origin as *mut Point as *mut c_void); // kAXValueCGPointType
+            }
+            if !s.0.is_null() {
+                AXValueGetValue(s.0, 2, &mut r.size as *mut Size as *mut c_void); // kAXValueCGSizeType
+            }
+        }
+        r
+    }
+
+    /// The attributes read of every control, asked in one call (one round trip to the app
+    /// instead of one per attribute: a big window is read in a fraction of the time).
+    const ATTRS: [&str; 11] =
+        ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXPlaceholderValue", "AXValue", "AXPosition", "AXSize", "AXFocused", "AXEnabled", "AXChildren"];
+
+    struct Attrs(Cf);
+    impl Attrs {
+        fn of(e: Ptr, names: &Cf) -> Option<Attrs> {
+            let mut out: Ptr = std::ptr::null();
+            (unsafe { AXUIElementCopyMultipleAttributeValues(e, names.0, 0, &mut out) } == 0 && !out.is_null()).then(|| Attrs(Cf(out)))
+        }
+        /// Attribute `i` of [`ATTRS`] (not owned: lives as long as `self`).
+        fn get(&self, i: usize) -> Ptr {
+            if (i as isize) < unsafe { CFArrayGetCount(self.0 .0) } {
+                unsafe { CFArrayGetValueAtIndex(self.0 .0, i as isize) }
+            } else {
+                std::ptr::null()
+            }
+        }
+        fn text(&self, i: usize) -> String {
+            long_string(self.get(i))
+        }
+        fn flag(&self, i: usize) -> Option<bool> {
+            let v = self.get(i);
+            (!v.is_null() && unsafe { CFGetTypeID(v) == CFBooleanGetTypeID() }).then(|| unsafe { CFBooleanGetValue(v) })
+        }
+    }
+
+    fn attr_names() -> (Vec<Cf>, Cf) {
+        let names: Vec<Cf> = ATTRS.iter().map(|a| cfstr(a)).collect();
+        let ptrs: Vec<Ptr> = names.iter().map(|n| n.0).collect();
+        let array = Cf(unsafe { CFArrayCreate(std::ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, &kCFTypeArrayCallBacks as *const c_void) });
+        (names, array)
+    }
+
+    /// A string or number value as text (a slider, a check box's 0/1).
+    fn value_text(v: Ptr) -> Option<String> {
+        if v.is_null() {
+            return None;
+        }
+        let t = unsafe { CFGetTypeID(v) };
+        if t == unsafe { CFStringGetTypeID() } {
+            Some(long_string(v))
+        } else if t == unsafe { CFNumberGetTypeID() } {
+            let mut f = 0f64;
+            unsafe { CFNumberGetValue(v, 13, &mut f as *mut f64 as *mut c_void) }; // kCFNumberDoubleType
+            Some(if f.fract() == 0.0 { format!("{}", f as i64) } else { format!("{f:.2}") })
+        } else {
+            None
+        }
+    }
+
+    /// How a reading goes: what is left of its budget, and when it must stop.
+    struct Walk<'a> {
+        names: &'a Cf,
+        budget: usize,
+        until: std::time::Instant,
+        cut_short: bool,
+    }
+
+    /// The controls under `e`, depth first (the order they are read on screen), kept to
+    /// those whose center is inside `within` (what is scrolled away is left out).
+    fn walk(e: Ptr, depth: usize, within: Option<&Rect>, out: &mut Vec<Element>, w: &mut Walk) {
+        if depth > 40 {
+            return;
+        }
+        if w.budget == 0 || std::time::Instant::now() > w.until {
+            w.cut_short = true;
+            return;
+        }
+        w.budget -= 1;
+        let Some(a) = Attrs::of(e, w.names) else { return };
+        let sub = a.text(1);
+        let secret = sub == "AXSecureTextField";
+        let role = match sub.as_str() {
+            "AXSecureTextField" => "secure text field".to_string(),
+            "AXSearchField" => "search field".to_string(),
+            _ => plain_role(&a.text(0)),
+        };
+        let mut name = a.text(2);
+        if name.trim().is_empty() {
+            name = a.text(3);
+        }
+        if name.trim().is_empty() && matches!(role.as_str(), "text field" | "text area" | "search field" | "combo box" | "secure text field") {
+            name = a.text(4);
+        }
+        let mut f = Rect::default();
+        unsafe {
+            let (p, s) = (a.get(6), a.get(7));
+            if !p.is_null() {
+                AXValueGetValue(p, 1, &mut f.origin as *mut Point as *mut c_void); // kAXValueCGPointType
+            }
+            if !s.is_null() {
+                AXValueGetValue(s, 2, &mut f.size as *mut Size as *mut c_void); // kAXValueCGSizeType
+            }
+        }
+        let mut el = Element {
+            role,
+            name,
+            value: if secret { None } else { value_text(a.get(5)) },
+            x: f.origin.x,
+            y: f.origin.y,
+            w: f.size.w,
+            h: f.size.h,
+            focused: a.flag(8) == Some(true),
+            enabled: a.flag(9) != Some(false),
+        };
+        // Text shown as such is its name, not a value beside it.
+        if el.role == "text" && el.name.trim().is_empty() {
+            el.name = el.value.take().unwrap_or_default();
+        }
+        let inside = within.is_none_or(|r| contains(r, Point { x: el.x + el.w / 2.0, y: el.y + el.h / 2.0 }));
+        if inside && depth > 0 {
+            out.push(el);
+        }
+        let kids = a.get(10);
+        if kids.is_null() || unsafe { CFGetTypeID(kids) != CFArrayGetTypeID() } {
+            return;
+        }
+        for i in 0..unsafe { CFArrayGetCount(kids) } {
+            walk(unsafe { CFArrayGetValueAtIndex(kids, i) }, depth + 1, within, out, w);
+        }
+    }
+
+    /// The front window of a process, read: its title, its frame and its controls (with
+    /// the app's open menus first). On a thread of its own, given up after a few seconds:
+    /// an app that hangs must not hang C2.
+    fn read_window(pid: i32) -> Result<(String, Vec<Element>, bool)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_window_now(pid));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap_or_else(|_| Err(anyhow!("the app took too long to describe its window; take screen_capture instead")))
+    }
+
+    fn read_window_now(pid: i32) -> Result<(String, Vec<Element>, bool)> {
+        let wide = Cf(unsafe { AXUIElementCreateSystemWide() });
+        unsafe { AXUIElementSetMessagingTimeout(wide.0, 1.5) };
+        let app = Cf(unsafe { AXUIElementCreateApplication(pid) });
+        let mut win = attr(app.0, "AXFocusedWindow");
+        if win.0.is_null() {
+            win = attr(app.0, "AXMainWindow");
+        }
+        let mut out = Vec::new();
+        let (_names, names) = attr_names();
+        let mut w = Walk { names: &names, budget: 4000, until: std::time::Instant::now() + std::time::Duration::from_secs(5), cut_short: false };
+        // An open menu (or pop-up list) belongs to the app, not to the window.
+        let kids = attr(app.0, "AXChildren");
+        if !kids.0.is_null() && unsafe { CFGetTypeID(kids.0) == CFArrayGetTypeID() } {
+            for i in 0..unsafe { CFArrayGetCount(kids.0) } {
+                let k = unsafe { CFArrayGetValueAtIndex(kids.0, i) };
+                if text_attr(k, "AXRole") == "AXMenu" {
+                    walk(k, 1, None, &mut out, &mut w);
+                }
+            }
+        }
+        if win.0.is_null() {
+            if out.is_empty() {
+                return Err(anyhow!("this app shows no window to read; take screen_capture instead"));
+            }
+            return Ok((String::new(), out, w.cut_short));
+        }
+        let title = text_attr(win.0, "AXTitle");
+        let f = frame(win.0);
+        walk(win.0, 0, Some(&f), &mut out, &mut w);
+        Ok((title, out, w.cut_short))
+    }
+
+    /// The window to read: the app named (as desktop_apps shows it), else the one in front.
+    fn target_window(app: Option<&str>) -> Result<Window> {
+        trusted()?;
+        let ws = windows();
+        if ws.is_empty() {
+            return Err(anyhow!(
+                "C2 cannot see which windows are on screen. Tell the user, in their language: allow C2 under \
+                 System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen C2."
+            ));
+        }
+        let w = match app.map(str::trim).filter(|a| !a.is_empty()) {
+            Some(a) => ws.into_iter().find(|w| w.app.eq_ignore_ascii_case(a)).ok_or_else(|| anyhow!("no window of {a} on screen (desktop_apps lists them; desktop_focus opens an app)"))?,
+            None => ws.into_iter().next().expect("not empty"),
+        };
+        if is_own(&w) {
+            return Err(anyhow!("{} is not for you to read or operate (C2's own window, passwords, keychain or System Settings).", w.app));
+        }
+        Ok(w)
+    }
+
+    fn read(app: Option<String>, find: Option<String>) -> Result<Value> {
+        let w = target_window(app.as_deref())?;
+        let (title, all, partial) = read_window(w.pid)?;
+        let (shown, more) = pick(all, find.as_deref());
+        let text = render(&w.app, if title.is_empty() { &w.title } else { &title }, &shown, more, partial, find.as_deref(), |x, y| to_picture(Point { x, y }));
+        remember(&w.app, w.pid as u64, shown);
+        Ok(json!({ "text": text }))
+    }
+
+    /// A process's front window, read and shown as Claude would get it (tests).
+    #[cfg(test)]
+    pub fn read_pid(pid: i32, find: Option<&str>) -> Result<String> {
+        let (title, all, partial) = read_window(pid)?;
+        let (shown, more) = pick(all, find);
+        Ok(render("app", &title, &shown, more, partial, find, |_, _| None))
+    }
+
+    /// Clicks control `[n]` of the last reading, once its window shows it still there.
+    fn click_ref(n: i64, right: bool, double: bool) -> Result<String> {
+        trusted()?;
+        let (el, pid, app) = by_ref(n)?;
+        let (_, now, _) = read_window(pid as i32)?;
+        if !now.iter().any(|e| e.same_as(&el)) {
+            return Err(anyhow!("[{n}] is no longer where desktop_read saw it (the window changed): read it again"));
+        }
+        let (x, y) = el.center();
+        let p = Point { x, y };
+        if windows().iter().find(|w| contains(&w.bounds, p)).is_some_and(|w| w.pid as u64 != pid) {
+            return Err(anyhow!("[{n}] is covered by another window: bring {app} to the front (desktop_focus) and read it again"));
+        }
+        check_target(Some(p))?;
+        click(p, right, double)?;
+        Ok(format!("clicked [{n}] {} in {app}; desktop_read (or screen_capture) shows the result", if el.name.is_empty() { el.role } else { format!("{} \"{}\"", el.role, cut(&el.name, 60)) }))
+    }
+
     pub async fn call(tool: &str, a: &Value) -> Result<Value> {
         match tool {
+            "desktop_read" => {
+                let (app, find) = (a["app"].as_str().map(str::to_string), a["find"].as_str().map(str::to_string));
+                tokio::task::spawn_blocking(move || read(app, find)).await.map_err(|e| anyhow!("{e}"))?
+            }
             "desktop_apps" => {
                 let front = windows();
                 let mut seen = Vec::new();
@@ -575,6 +1059,11 @@ mod imp {
                 };
                 let note = if shot().is_none() { "\n(positions appear after a screen_capture: they are in its picture's coordinates)" } else { "" };
                 Ok(json!({ "text": format!("{head}:\n{}{note}", lines.join("\n")) }))
+            }
+            "desktop_click" if a["ref"].is_i64() => {
+                let (n, right, double) = (a["ref"].as_i64().unwrap_or(0), a["button"].as_str() == Some("right"), a["double"].as_bool() == Some(true));
+                let said = tokio::task::spawn_blocking(move || click_ref(n, right, double)).await.map_err(|e| anyhow!("{e}"))??;
+                Ok(json!({ "text": said }))
             }
             "desktop_click" => {
                 trusted()?;
@@ -1049,9 +1538,117 @@ mod imp {
         a[k].as_f64().ok_or_else(|| anyhow!("{k}: a number (a point of the last screen_capture picture)"))
     }
 
+    /// Reads a window's controls with UI Automation (the .NET client that comes with
+    /// Windows), in real pixels: one JSON line per control, depth first, stopping after a
+    /// few thousand controls or a few seconds. Password fields never give their value.
+    fn uia_script(hwnd: usize) -> String {
+        format!(
+            r#"[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class C2Dpi {{ [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c); [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }}'
+if (-not [C2Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4))) {{ [C2Dpi]::SetProcessDPIAware() | Out-Null }}
+$A = [System.Windows.Automation.AutomationElement]
+$root = $A::FromHandle([IntPtr]{hwnd})
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$vp = [System.Windows.Automation.ValuePattern]::Pattern
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$stack = New-Object System.Collections.Stack
+$stack.Push(@($root, 0))
+$n = 0
+while ($stack.Count -gt 0) {{
+  if ($n -ge 4000 -or $clock.ElapsedMilliseconds -gt 6000) {{ '{{"cut":true}}'; break }}
+  $item = $stack.Pop(); $e = $item[0]; $d = $item[1]; $n++
+  try {{
+    $c = $e.Current
+    if ($d -gt 0) {{
+      $r = $c.BoundingRectangle
+      if (-not $c.IsOffscreen -and -not [double]::IsInfinity($r.X)) {{
+        $v = $null
+        if (-not $c.IsPassword) {{ $p = $null; if ($e.TryGetCurrentPattern($vp, [ref]$p)) {{ $v = $p.Current.Value }} }}
+        @{{ t = $c.ControlType.ProgrammaticName; n = $c.Name; v = $v; pw = $c.IsPassword; x = $r.X; y = $r.Y; w = $r.Width; h = $r.Height; f = $c.HasKeyboardFocus; e = $c.IsEnabled }} | ConvertTo-Json -Compress
+      }}
+    }}
+    if ($d -lt 40) {{
+      $kids = New-Object System.Collections.ArrayList
+      $k = $walker.GetFirstChild($e)
+      while ($k -ne $null) {{ [void]$kids.Add($k); $k = $walker.GetNextSibling($k) }}
+      for ($i = $kids.Count - 1; $i -ge 0; $i--) {{ $stack.Push(@($kids[$i], ($d + 1))) }}
+    }}
+  }} catch {{ }}
+}}"#
+        )
+    }
+
+    /// A window's controls, and whether the reading was cut short.
+    async fn read_window(hwnd: usize) -> Result<(Vec<Element>, bool)> {
+        let out = tokio::time::timeout(std::time::Duration::from_secs(15), powershell(&uia_script(hwnd), None))
+            .await
+            .map_err(|_| anyhow!("the program took too long to describe its window; take screen_capture instead"))??;
+        let partial = out.lines().any(|l| l.contains("\"cut\""));
+        Ok((out.lines().filter_map(uia_element).collect(), partial))
+    }
+
+    /// The window to read: the program named (as desktop_apps shows it), else the one in
+    /// front; never C2's, a guarding one, or one run as administrator.
+    fn target_window(app: Option<&str>) -> Result<(usize, String, String)> {
+        let w = match app.map(str::trim).filter(|a| !a.is_empty()) {
+            Some(a) => find_window(a).ok_or_else(|| anyhow!("no window of {a} on screen (desktop_apps lists them; desktop_focus opens a program)"))?,
+            None => {
+                let h = unsafe { GetForegroundWindow() };
+                if h.is_null() {
+                    return Err(anyhow!("no window in front; desktop_apps lists them"));
+                }
+                describe(unsafe { GetAncestor(h, GA_ROOT) })
+            }
+        };
+        if is_own(&w) {
+            return Err(anyhow!("{} is not for you to read or operate (C2's own window, passwords or Windows Settings).", w.app));
+        }
+        if out_of_reach(w.pid) {
+            return Err(anyhow!("{} runs as administrator: out of C2's reach. Ask the user to do this part.", w.app));
+        }
+        Ok((w.hwnd as usize, w.app, w.title))
+    }
+
+    async fn read(app: Option<String>, find: Option<String>) -> Result<Value> {
+        let (hwnd, name, title) = blocking(move || target_window(app.as_deref())).await?;
+        let (all, partial) = read_window(hwnd).await?;
+        let (shown, more) = pick(all, find.as_deref());
+        let text = render(&name, &title, &shown, more, partial, find.as_deref(), to_picture);
+        remember(&name, hwnd as u64, shown);
+        Ok(json!({ "text": text }))
+    }
+
+    /// Clicks control `[n]` of the last reading, once its window shows it still there and
+    /// nothing covers it.
+    async fn click_ref(n: i64, right: bool, double: bool) -> Result<String> {
+        let (el, hwnd, app) = by_ref(n)?;
+        let (now, _) = read_window(hwnd as usize).await?;
+        if !now.iter().any(|e| e.same_as(&el)) {
+            return Err(anyhow!("[{n}] is no longer where desktop_read saw it (the window changed): read it again"));
+        }
+        let (x, y) = el.center();
+        let what = if el.name.is_empty() { el.role.clone() } else { format!("{} \"{}\"", el.role, cut(&el.name, 60)) };
+        blocking(move || {
+            let at = unsafe { GetAncestor(WindowFromPoint(POINT { x: x.round() as i32, y: y.round() as i32 }), GA_ROOT) };
+            if at as usize != hwnd as usize {
+                return Err(anyhow!("[{n}] is covered by another window: bring {app} to the front (desktop_focus) and read it again"));
+            }
+            check_target(Some((x, y)))?;
+            click(x, y, right, double)?;
+            Ok(format!("clicked [{n}] {what} in {app}; desktop_read (or screen_capture) shows the result"))
+        })
+        .await
+    }
+
     pub async fn call(tool: &str, a: &Value) -> Result<Value> {
         let a = a.clone();
         match tool {
+            "desktop_read" => read(a["app"].as_str().map(str::to_string), a["find"].as_str().map(str::to_string)).await,
+            "desktop_click" if a["ref"].is_i64() => {
+                let said = click_ref(a["ref"].as_i64().unwrap_or(0), a["button"].as_str() == Some("right"), a["double"].as_bool() == Some(true)).await?;
+                Ok(json!({ "text": said }))
+            }
             "desktop_apps" => blocking(move || {
                 let front = windows();
                 let lines: Vec<String> = front
@@ -1205,10 +1802,59 @@ mod tests {
 
     #[test]
     fn the_owner_is_asked_in_plain_words() {
-        assert!(acts("desktop_click") && acts("desktop_clipboard") && !acts("desktop_apps") && !acts("screen_capture"));
+        assert!(acts("desktop_click") && acts("desktop_clipboard") && !acts("desktop_apps") && !acts("desktop_read") && !acts("screen_capture"));
         assert_eq!(summary("desktop_click", &json!({ "x": 10.4, "y": 20, "double": true })), "double-click at 10, 20");
         assert_eq!(summary("desktop_key", &json!({ "keys": "cmd+v" })), "press cmd+v");
         assert_eq!(summary("desktop_clipboard", &json!({})), "read the clipboard");
+    }
+
+    fn el(role: &str, name: &str, x: f64) -> Element {
+        Element { role: role.into(), name: name.into(), x, y: 10.0, w: 20.0, h: 10.0, enabled: true, ..Default::default() }
+    }
+
+    #[test]
+    fn roles_are_said_plainly() {
+        assert_eq!(plain_role("AXPopUpButton"), "pop up button");
+        assert_eq!(plain_role("AXStaticText"), "text");
+        assert_eq!(plain_role("ControlType.Edit"), "text field");
+        assert_eq!(plain_role("ControlType.Hyperlink"), "link");
+        assert_eq!(plain_role("ControlType.CheckBox"), "check box");
+    }
+
+    #[test]
+    fn a_reading_numbers_what_can_be_used_and_leaves_containers_out() {
+        let all = vec![el("group", "Toolbar", 0.0), el("button", "Save", 10.0), el("text field", "", 40.0), el("text", "", 60.0), el("button", "Cancel", 80.0)];
+        let (shown, more) = pick(all.clone(), None);
+        assert_eq!(shown.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Save", "", "Cancel"], "a nameless field stays, empty text goes");
+        assert_eq!(more, 0);
+        let (found, _) = pick(all, Some("cancel"));
+        assert_eq!(found.len(), 1);
+        let text = render("TextEdit", "Untitled", &shown, 0, false, None, |x, y| Some((x as i64, y as i64)));
+        assert!(text.contains("[1] button \"Save\" at 20,15") && text.contains("[3] button \"Cancel\""), "{text}");
+        let many: Vec<Element> = (0..250).map(|i| el("button", &format!("b{i}"), i as f64)).collect();
+        let (shown, more) = pick(many, None);
+        assert_eq!((shown.len(), more), (MAX_SHOWN, 50));
+        assert!(render("A", "", &shown, more, true, None, |_, _| None).contains("50 more not shown"));
+    }
+
+    #[test]
+    fn a_click_by_number_needs_the_control_still_there() {
+        let save = el("button", "Save", 100.0);
+        assert!(save.same_as(&el("button", "Save", 104.0)), "a few points off: the same");
+        assert!(!save.same_as(&el("button", "Save", 140.0)), "moved: not the same");
+        assert!(!save.same_as(&el("button", "Delete", 100.0)), "another control in its place");
+        remember("TextEdit", 42, vec![save]);
+        assert_eq!(summary("desktop_click", &json!({ "ref": 1 })), "click button \"Save\" in TextEdit");
+        assert!(by_ref(2).is_err() && by_ref(1).is_ok());
+    }
+
+    #[test]
+    fn password_fields_never_give_their_value() {
+        let e = uia_element(r#"{"t":"ControlType.Edit","n":"Password","v":"hunter2","pw":true,"x":1,"y":2,"w":30,"h":10,"f":true,"e":true}"#).unwrap();
+        assert_eq!((e.role.as_str(), e.value), ("secure text field", None));
+        let e = uia_element(r#"{"t":"ControlType.Button","n":"OK","v":null,"pw":false,"x":1,"y":2,"w":30,"h":10,"f":false,"e":false}"#).unwrap();
+        assert_eq!((e.role.as_str(), e.name.as_str(), e.enabled), ("button", "OK", false));
+        assert!(uia_element(r#"{"cut":true}"#).is_none());
     }
 
     #[tokio::test]
@@ -1230,5 +1876,30 @@ mod live {
         let t = v["text"].as_str().unwrap();
         println!("{} lines; starts with {:?}", t.lines().count(), t.split(':').next().unwrap_or(""));
         assert!(t.starts_with("In front:") || t.starts_with("No window"));
+    }
+
+    /// Reads a window's controls (looks only), when this process may already read them:
+    /// `C2LY_READ_APP=Finder cargo test -p c2ly-core desktop::live -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn reads_a_window() {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
+        }
+        if !unsafe { AXIsProcessTrustedWithOptions(std::ptr::null()) } {
+            println!("skipped: this process may not read other apps (Accessibility)");
+            return;
+        }
+        super::set_enabled(true);
+        if let Some(pid) = std::env::var("C2LY_READ_PID").ok().and_then(|p| p.parse().ok()) {
+            let t = std::time::Instant::now();
+            let text = super::imp::read_pid(pid, std::env::var("C2LY_READ_FIND").ok().as_deref()).unwrap();
+            println!("{text}\n({} ms)", t.elapsed().as_millis());
+            return;
+        }
+        let app = std::env::var("C2LY_READ_APP").ok();
+        let v = super::call("desktop_read", &serde_json::json!({ "app": app })).await.unwrap();
+        println!("{}", v["text"].as_str().unwrap());
     }
 }

@@ -71,7 +71,8 @@
 | `browser_open` / `browser_read` / `browser_click` / `browser_type` / `browser_screenshot` / `browser_close` | 见开源客户端 `crates/core/src/browser.rs` | 控制本机浏览器，可选 |
 | `screen_capture` | — | 截屏（JPEG，最长边 1600 px），可选 |
 | `desktop_apps` | — | `{text}`：屏幕上的窗口，从前到后，位置按上一张截屏的坐标；只看，可选 |
-| `desktop_click` / `desktop_scroll` | `x, y`（上一张截屏的像素），`button:"right"`、`double`／`direction, amount` | `{text}`；动手前要问用户，可选 |
+| `desktop_read` | `app`（不填就是最前面的窗口）、`find`（只留提到这个词的控件） | `{text}`：窗口里的控件，一行一个、编号 `[n]`：角色、名字、值、在上一张截屏里的中心点；密码框不给值；只看，可选 |
+| `desktop_click` / `desktop_scroll` | `x, y`（上一张截屏的像素）或 `ref`（上一次 `desktop_read` 的编号，只有点击能用），`button:"right"`、`double`／`direction, amount` | `{text}`；动手前要问用户，可选 |
 | `desktop_type` / `desktop_key` | `text`／`keys`（如 `cmd+shift+t`） | `{text}`；动手前要问用户，可选 |
 | `desktop_focus` / `desktop_clipboard` | `app`／`text`（不填就是读） | `{text}`；动手前要问用户，可选 |
 
@@ -81,6 +82,11 @@
 `false` 表示这台电脑支持、但用户还没打开，Claude 会告诉用户去哪里打开。
 官方客户端在 macOS 和 Windows 上提供（Windows 用 SendInput；`initialize` 回 `"os": "windows"` 时，服务器会告诉 Claude 快捷键用 ctrl、以管理员身份运行的程序够不着），并且：默认打开（用户可在 App 设置里关掉，只能在 App 窗口里改）；除 `desktop_apps` 外每一步都先问用户（可选 10 分钟内都允许）；
 不操作系统密码和权限弹窗（Windows 的 UAC、登录凭据框）、钥匙串、密码管理器、系统设置（Windows 的设置和 Windows 安全中心）和自己的窗口。自己写客户端时请至少做到这些。
+
+`initialize` 再回 `"desktop_read": true`，服务器才提供 `desktop_read`，并允许 `desktop_click` 用 `ref` 代替坐标。
+官方客户端（0.1.60 起）在 macOS 用辅助功能接口（AXUIElement）、在 Windows 用 UI Automation 读控件，并且：
+密码框（macOS 的 AXSecureTextField、Windows 的 IsPassword）只给名字不给值；不读上面那些不让操作的窗口；
+按编号点之前，先重新读一遍那个窗口，确认同一个控件（同角色、同名字、位置差不超过 6 点）还在，也没有被别的窗口挡住，否则报错让 Claude 重新读。
 
 `result` 是一个 JSON 对象，服务器把它交给 Claude。**请沿用官方客户端的字段**（见开源客户端
 `crates/core/src/lib.rs` 的 `call_tool`），服务器和 Claude 的提示词都按那些字段写的。

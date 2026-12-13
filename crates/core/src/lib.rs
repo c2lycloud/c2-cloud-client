@@ -766,6 +766,8 @@ pub mod device {
                     "bash": cfg!(windows) && git_bash().is_some(),
                     // The mouse and keyboard (macOS): whether the owner switched them on.
                     "desktop": if cfg!(any(target_os = "macos", target_os = "windows")) { json!(crate::desktop::enabled()) } else { Value::Null },
+                    // …and reads a window's controls (desktop_read, desktop_click by ref): 0.1.60 on.
+                    "desktop_read": cfg!(any(target_os = "macos", target_os = "windows")),
                 })),
                 "tools/list" => Ok(json!({ "tools": Self::tools() })),
                 // The owner's own MCP servers (see `mcp`): their tools, and a call to one.
@@ -824,7 +826,8 @@ pub mod device {
                 {"name": "browser_close", "description": "Close C2's browser"},
                 {"name": "screen_capture", "description": "A picture of the device's screen"},
                 {"name": "desktop_apps", "description": "The windows on screen, front to back"},
-                {"name": "desktop_click", "description": "Click at a point of the last screen picture"},
+                {"name": "desktop_read", "description": "A window's controls, numbered (role, name, value)"},
+                {"name": "desktop_click", "description": "Click at a point of the last screen picture, or control [n]"},
                 {"name": "desktop_type", "description": "Type text into the window in front"},
                 {"name": "desktop_key", "description": "Press a key combination"},
                 {"name": "desktop_scroll", "description": "Scroll at a point of the last screen picture"},

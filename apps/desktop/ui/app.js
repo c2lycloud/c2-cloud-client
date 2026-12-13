@@ -117,7 +117,7 @@ if (!prefs.look) { prefs.look = "cloud"; prefs.theme = "system"; savePrefs(); }
 (() => {
   const c = (prefs.connections || []).find((x) => x.id === prefs.active);
   if (c && c.root && !prefs.folders.includes(c.root)) prefs.folders.unshift(c.root);
-  if (!prefs.lastFolder && prefs.folders.length) prefs.lastFolder = prefs.folders[0];
+  if (!prefs.lastFolder && !prefs.noFolder && prefs.folders.length) prefs.lastFolder = prefs.folders[0];
 })();
 function savePrefs() { try { localStorage.setItem("c2ly-prefs", JSON.stringify(prefs)); } catch {} }
 const activeConn = () => prefs.connections.find((c) => c.id === prefs.active) || prefs.connections[0];
@@ -1321,7 +1321,10 @@ function toolLine(raw) {
     case "browser_close": return t("tool.browserClose");
     case "screen_capture": return t("tool.screen");
     case "desktop_apps": return t("tool.dApps");
-    case "desktop_click": return t(a.button === "right" ? "tool.dRight" : a.double ? "tool.dDouble" : "tool.dClick", { x: Math.round(a.x || 0), y: Math.round(a.y || 0) });
+    case "desktop_read": return a.app ? t("tool.dReadApp", { a: a.app }) : t("tool.dRead");
+    case "desktop_click":
+      if (a.ref != null) return t("tool.dClickRef", { n: a.ref });
+      return t(a.button === "right" ? "tool.dRight" : a.double ? "tool.dDouble" : "tool.dClick", { x: Math.round(a.x || 0), y: Math.round(a.y || 0) });
     case "desktop_type": return t("tool.dType", { s: String(a.text || "").slice(0, 40) });
     case "desktop_key": return t("tool.dKey", { k: a.keys || "" });
     case "desktop_scroll": return t("tool.dScroll");
@@ -2086,8 +2089,12 @@ function syncFolders() {
   const all = [...new Set([...prefs.folders, activeConn().root].filter(Boolean))];
   invoke("set_folders", { folders: all }).catch(() => {});
 }
+// A new conversation can also go without a folder (just talking): prefs.noFolder, chosen
+// in the chip's menu, until a folder is chosen again.
+const newWithoutFolder = () => !current && !pendingFolder && !!prefs.noFolder;
 function shownFolder() {
   const cur = sessions.find((c) => c.id === current);
+  if (newWithoutFolder()) return "";
   return pendingFolder || (cur ? cur.folder : prefs.lastFolder) || activeConn().root || "";
 }
 function drawFolder() {
@@ -2099,7 +2106,7 @@ function drawFolder() {
 }
 function useFolder(path) {
   prefs.folders = [path, ...prefs.folders.filter((x) => x !== path)].slice(0, 12);
-  if (current) pendingFolder = path; else prefs.lastFolder = path;
+  if (current) pendingFolder = path; else { prefs.lastFolder = path; prefs.noFolder = false; }
   savePrefs(); syncFolders(); drawFolder();
 }
 async function pickFolder() {
@@ -2221,6 +2228,14 @@ E("folderchip").addEventListener("click", (ev) => {
     b.querySelector("span").textContent = "📁 " + baseName(f); b.querySelector("small").textContent = f;
     b.addEventListener("click", () => { closeMenu(); useFolder(f); });
     m.appendChild(b);
+  }
+  // A new conversation without a folder, as before any folder was added.
+  if (!current && prefs.folders.length) {
+    const none = el("button", newWithoutFolder() ? "cur" : ""); none.type = "button";
+    none.innerHTML = "<span></span><small></small>";
+    none.querySelector("span").textContent = "💬 " + t("folder.without"); none.querySelector("small").textContent = t("folder.withoutD");
+    none.addEventListener("click", () => { closeMenu(); prefs.noFolder = true; savePrefs(); drawFolder(); });
+    m.appendChild(none);
   }
   const pick = el("button", "pick"); pick.type = "button"; pick.textContent = t("folder.pick");
   pick.addEventListener("click", () => { closeMenu(); pickFolder(); });
@@ -3012,7 +3027,7 @@ async function sendMsg() {
     if (!current) { wantNew = true; echoText = text; }
     const images = pending.map(({ media_type, data }) => ({ media_type, data }));
     sentImages = pending.map((a) => a.url);
-    const folder = pendingFolder || (!current ? prefs.lastFolder || activeConn().root || null : null);
+    const folder = pendingFolder || (!current && !prefs.noFolder ? prefs.lastFolder || activeConn().root || null : null);
     if (rewindFrom) {
       const r = rewindFrom;
       // Files first, as the owner asked; a refusal or a failure stops the send.
