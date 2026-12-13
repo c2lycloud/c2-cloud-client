@@ -488,6 +488,9 @@ pub enum ServerMsg {
     /// This device's own model spend, sent after login and after each session. Older
     /// clients ignore control frames once logged in, so adding it needs no version bump.
     Usage {
+        /// The last 5 hours (newer servers).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        five_hours: Option<UsageSummary>,
         today: UsageSummary,
         week: UsageSummary,
         month: UsageSummary,

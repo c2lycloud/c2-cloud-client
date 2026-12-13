@@ -4241,7 +4241,7 @@ function usage(p) {
   p.appendChild(heading("use.title"));
   const u = lastUsage;
   if (!u) { p.appendChild(el("p", "hint", escHtml(t("use.none")))); return; }
-  const spans = [["24 h", u.today], ["7 d", u.week], ["30 d", u.month]];
+  const spans = [...(u.five_hours ? [["5 h", u.five_hours]] : []), ["24 h", u.today], ["7 d", u.week], ["30 d", u.month]];
   const hit = (s) => { const a = s.input + s.cache_write + s.cache_read; return a ? Math.round(100 * s.cache_read / a) + "%" : "—"; };
   const r = (k, f) => "<tr><td>" + escHtml(t(k)) + "</td>" + spans.map(([, s]) => "<td>" + f(s) + "</td>").join("") + "</tr>";
   const tbl = el("table", "usage",
