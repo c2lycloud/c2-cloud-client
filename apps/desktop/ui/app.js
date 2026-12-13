@@ -74,7 +74,7 @@ const defaults = () => ({
   connections: [{ id: "c1", name: "C2 Cloud", url: HOME_SERVER.u, pin: HOME_SERVER.p, root: "" }],
   active: "c1", wait: 15, connected: false,
   consent: "skip", net: true,
-  notify: { enabled: true, sound: true, chime: true, done: true, failed: true, approval: true, question: true, connection: true },
+  notify: { enabled: true, sound: true, chime: true, done: true, failed: true, approval: true, question: true, connection: true, quota: true },
   view: "standard",
   stats: { enabled: false, fields: { tokens: true, time: true, requests: true } },
   sessionBar: { enabled: false, fields: { turns: true, steps: true, tokens: true, cost: true } },
@@ -939,12 +939,15 @@ function drawQuota() {
     const cls = pct >= 90 ? "high" : pct >= 70 ? "mid" : "";
     return `<div class='qrow'><div class='top'><span>${escHtml(qname(w.name))}</span><b>${pct}%</b></div>` +
       `<div class='bar'><i class='${cls}' style='width:${pct}%'></i></div><div class='hint'>${isReset(w) ? escHtml(t("quota.wasReset")) : w.resets_at ? escHtml(t("quota.resets", { t: when(w.resets_at) })) : ""}</div>` +
-      (w.name === "five_hour" && u.forecast && !isReset(w) ? `<div class='hint pace'>${escHtml(t("quota.pace", { t: when(u.forecast) }))}</div>` : "") + `</div>`;
+      (w.name === "five_hour" && u.forecast && !isReset(w) ? `<div class='hint pace'>${escHtml(t("quota.pace", { t: when(u.forecast) }))}</div>`
+        : w.name === "five_hour" && u.forecast_pct != null && !isReset(w) ? `<div class='hint'>${escHtml(t("quota.paceAt", { p: Math.round(u.forecast_pct) }))}</div>` : "") +
+      weekPace(w, used(w), when) + `</div>`;
   }).join("") + (u.quota_at ? `<div class='hint'>${escHtml(t("quota.asOf", { t: new Date(u.quota_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }))}</div>` : "");
   const short = rows.filter((w) => w.name === "five_hour" || w.name === "seven_day")
     .map((w) => (w.name === "five_hour" ? t("quota.short5") : t("quota.shortWeek")) + " " + Math.round(used(w)) + "%").join(" · ");
   E("quickquota").textContent = short;
   E("quickquota").classList.toggle("show", prefs.quotaNearComposer && !!short);
+  quotaAlerts("Claude", rows.filter((w) => !isReset(w)).map((w) => ({ ...w, label: qname(w.name) })), when);
 }
 function drawAgentQuota(u, aq) {
   const head = `<div class='hint qwho'>${escHtml(t("quota.of", { n: agentName(aq.who) + (aq.plan ? " " + aq.plan.replace(/^./, (c) => c.toUpperCase()) : "") }))}</div>`;
@@ -961,7 +964,8 @@ function drawAgentQuota(u, aq) {
     const pct = Math.max(0, Math.min(100, Math.round(used(w))));
     const cls = pct >= 90 ? "high" : pct >= 70 ? "mid" : "";
     return `<div class='qrow'><div class='top'><span>${escHtml(w.label)}</span><b>${pct}%</b></div>` +
-      `<div class='bar'><i class='${cls}' style='width:${pct}%'></i></div><div class='hint'>${isReset(w) ? escHtml(t("quota.wasReset")) : w.resets_at ? escHtml(t("quota.resets", { t: when(w.resets_at) })) : ""}</div></div>`;
+      `<div class='bar'><i class='${cls}' style='width:${pct}%'></i></div><div class='hint'>${isReset(w) ? escHtml(t("quota.wasReset")) : w.resets_at ? escHtml(t("quota.resets", { t: when(w.resets_at) })) : ""}</div>` +
+      weekPace(w, used(w), when) + `</div>`;
   }).join("") + (aq.at ? `<div class='hint'>${escHtml(t("quota.asOf", { t: new Date(aq.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }))}</div>` : "");
   // Near the composer: the first group's windows (Gemini's own models first).
   const first = aq.rows.filter((w, i, all) => (w.label.split(" · ").length < 2 || w.label.split(" · ")[0] === all[0].label.split(" · ")[0]));
@@ -969,6 +973,38 @@ function drawAgentQuota(u, aq) {
     .map((w) => (w.name === "five_hour" ? t("quota.short5") : t("quota.shortWeek")) + " " + Math.round(used(w)) + "%").join(" · ");
   E("quickquota").textContent = short;
   E("quickquota").classList.toggle("show", prefs.quotaNearComposer && !!short);
+  quotaAlerts(agentName(aq.who), aq.rows.filter((w) => !isReset(w)), when);
+}
+// A weekly window used faster than the week goes by: when it runs out at the pace so far,
+// if before it resets. Said only once a tenth of the week has gone, so one busy morning
+// does not sound the alarm.
+function weekPace(w, usedPct, when) {
+  const WEEK = 7 * 86400, now = Date.now() / 1000;
+  if (!/^seven_day/.test(w.name) || w.name === "seven_day_oauth_apps" || !w.resets_at || w.resets_at <= now) return "";
+  const start = w.resets_at - WEEK, gone = (now - start) / WEEK;
+  if (gone < 0.1 || gone > 1 || usedPct < 5) return "";
+  const runsOut = start + (now - start) * 100 / usedPct;
+  if (runsOut >= w.resets_at) return "";
+  return `<div class='hint pace'>${escHtml(t("quota.weekFast", { e: Math.round(gone * 100), u: Math.round(usedPct), t: when(Math.max(now, runsOut)) }))}</div>`;
+}
+// A system notification when a 5-hour or weekly window passes 80% and again at 95%: once
+// per window and level (remembered across restarts), on again after the window resets.
+const QUOTA_ALERT_KEY = "c2ly-quota-alerts";
+function quotaAlerts(who, rows, when) {
+  let told = {};
+  try { told = JSON.parse(localStorage.getItem(QUOTA_ALERT_KEY) || "{}") || {}; } catch {}
+  const now = Date.now() / 1000, me = (lastUsage && lastUsage.me) || "";
+  let changed = false;
+  for (const [k, v] of Object.entries(told)) if (!(v.until > now)) { delete told[k]; changed = true; }
+  for (const w of rows) {
+    if (!(w.name === "five_hour" || (/^seven_day/.test(w.name) && w.name !== "seven_day_oauth_apps")) || !w.resets_at) continue;
+    const level = w.utilization >= 95 ? 2 : w.utilization >= 80 ? 1 : 0;
+    const key = [me, who, w.name, w.label || "", w.resets_at].join("|");
+    if (!level || (told[key] && told[key].level >= level)) continue;
+    told[key] = { level, until: w.resets_at }; changed = true;
+    notify("quota", t("ntf.quotaBody", { n: who + " " + (w.label || qname(w.name) || w.name), p: Math.round(w.utilization), t: when(w.resets_at) }));
+  }
+  if (changed) try { localStorage.setItem(QUOTA_ALERT_KEY, JSON.stringify(told)); } catch {}
 }
 // A window may pass its reset while nothing new comes in: look again every minute.
 setInterval(() => { if (lastUsage) drawQuota(); }, 60_000);
@@ -3668,7 +3704,7 @@ function notifyTab(p) {
   p.appendChild(row(t("ntf.enabled"), t("ntf.enabled.d"), check(n.enabled, set("enabled"))));
   p.appendChild(row(t("ntf.chime"), t("ntf.chime.d"), check(n.chime, (v) => { set("chime")(v); if (v) chime(false); })));
   p.appendChild(row(t("ntf.sound"), "", check(n.sound, set("sound"))));
-  for (const k of ["done", "failed", "approval", "question", "connection"])
+  for (const k of ["done", "failed", "approval", "question", "connection", "quota"])
     p.appendChild(row(t("ntf." + k), k === "question" ? t("ntf.question.d") : "", check(n[k], set(k))));
 }
 

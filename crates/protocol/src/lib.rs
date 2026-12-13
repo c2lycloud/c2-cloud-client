@@ -498,6 +498,10 @@ pub enum ServerMsg {
         /// resets (unix seconds).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         forecast: Option<i64>,
+        /// When the 5-hour window lasts until it resets at that pace: how full it is then
+        /// (percent).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forecast_pct: Option<f64>,
         /// Set while the whole service is locked: why, and when it reopens if known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         locked: Option<String>,
