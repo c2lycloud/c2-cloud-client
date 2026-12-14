@@ -12,6 +12,23 @@ let agentPasted = "";     // an assistant whose sign-in code the customer has ju
 const AGENT_SHORT = { claude: "Claude", codex: "ChatGPT", gemini: "Gemini" };
 const agentName = (id) => AGENT_SHORT[id] || ((agentsState && agentsState.agents.find((a) => a.id === id)) || {}).name || id;
 const agentsOn = () => cloudOn() && !!(agentsState && agentsState.on && agentsState.agents.length);
+// In an open conversation: another assistant that answers the next message ({ conv, id }),
+// sent as "@Name …" (the server's guest.rs); after it is sent, the conversation's own again.
+let replyTo = null;
+const replyId = () => (replyTo && replyTo.conv === current ? replyTo.id : null);
+// Our own simple mark for an assistant: a shape and its letters (no maker's logo).
+const AGENT_MARK = { claude: ["c", "C"], codex: ["g", "G"], gemini: ["m", "Ge"] };
+function avatar(id, small) {
+  const [k, l] = AGENT_MARK[id] || ["u", (agentName(id) || "?").slice(0, 1)];
+  const s = el("span", "av " + k + (small ? " sm" : ""), ""); s.textContent = l; return s;
+}
+// "C Claude": who says what follows.
+function whoLine(id, extra) {
+  const d = el("div", "who", "");
+  d.append(avatar(id, true), el("b", "", escHtml(agentName(id))));
+  if (extra) d.appendChild(el("span", "", escHtml(" · " + extra)));
+  return d;
+}
 
 function agentsRefresh() {
   if (!cloudOn()) return;
@@ -30,10 +47,11 @@ function drawAgentChip() {
   const b = E("agentchip"); if (!b) return;
   const who = convAgent();
   b.hidden = !(agentsOn() || who !== "claude");
-  E("agentt").textContent = agentName(who);
-  b.classList.toggle("fixed", !!current);
-  b.classList.toggle("other", who !== "claude");
-  b.title = t(current ? "agent.fixed" : "agent.pick", { n: agentName(who) });
+  const to = replyId();
+  E("agentt").textContent = current ? t("agent.replyBy", { n: agentName(to || who) }) : agentName(who);
+  b.classList.toggle("fixed", !!current && !agentsOn());
+  b.classList.toggle("other", current ? !!to : who !== "claude");
+  b.title = t(current ? (agentsOn() ? "agent.replyHint" : "agent.fixed") : "agent.pick", { n: agentName(who) });
   // Claude's models and efforts mean nothing to another assistant: it has its own, as it
   // offered them to this customer (the server asks it once), chosen before it starts.
   const other = who !== "claude";
@@ -85,8 +103,9 @@ for (const [id, key] of [["amodel", "agentModel"], ["aeffort", "agentEffort"]]) 
   chip.insertAdjacentElement("afterend", wrap); wrap.append(chip);
   chip.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    if (current) return tell(t("agent.fixed", { n: agentName(convAgent()) }));
+    if (current && !agentsOn()) return tell(t("agent.fixed", { n: agentName(convAgent()) }));
     if (wrap.querySelector(".menu")) return closeMenu();
+    if (current) return replyMenu(wrap);
     closeMenu();
     agentsRefresh();
     const m = el("div", "menu sel described");
@@ -118,6 +137,35 @@ for (const [id, key] of [["amodel", "agentModel"], ["aeffort", "agentEffort"]]) 
     const over = m.getBoundingClientRect().right - (innerWidth - 8);
     if (over > 0) m.style.left = `${-over}px`;
   });
+}
+
+// In an open conversation: who answers the next message. Its own assistant, or another
+// signed-in one, which is told the conversation so far and answers in it.
+function replyMenu(wrap) {
+  closeMenu();
+  agentsRefresh();
+  const own = convAgent(), to = replyId() || own;
+  const m = el("div", "menu sel described");
+  m.appendChild(el("div", "mhead", escHtml(t("agent.replyHead"))));
+  const item = (id, desc, fn, on) => {
+    const b = el("button", on ? "cur" : ""); b.type = "button";
+    const nm = el("span", "mname", "");
+    const top = el("span", "mtop", ""); top.append(avatar(id, true), el("span", "", escHtml(agentName(id))));
+    nm.append(top, el("small", "mdesc", escHtml(desc)));
+    b.append(nm, el("span", "tick", on ? "✓" : ""));
+    b.addEventListener("click", () => { closeMenu(); fn(); });
+    m.appendChild(b);
+  };
+  const pick = (id) => { replyTo = id === own ? null : { conv: current, id }; drawAgentChip(); E("input").focus(); };
+  item(own, t("agent.replyOwn"), () => pick(own), to === own);
+  const others = [{ id: "claude", signed_in: true }, ...((agentsState && agentsState.agents) || [])].filter((a) => a.id !== own);
+  for (const a of others) {
+    if (a.signed_in) item(a.id, t("agent.replyOther", { n: agentName(a.id), o: agentName(own) }), () => pick(a.id), to === a.id);
+    else item(a.id, t("agent.notSigned"), () => agentSignIn(a.id), false);
+  }
+  wrap.appendChild(m);
+  const over = m.getBoundingClientRect().right - (innerWidth - 8);
+  if (over > 0) m.style.left = `${-over}px`;
 }
 
 function agentSignIn(id) {

@@ -1439,6 +1439,13 @@ function stepEnd(d, v) {
     d.querySelector(".ccbody").appendChild(out);
   }
 }
+// The answers of another assistant called in this conversation, by its conversation.
+const guestCards = new Map();
+// Once a turn: who answers, where more than one assistant may (C2 Cloud).
+function whoFor() {
+  if (!turn || turn.who || typeof agentsOn !== "function" || !agentsOn()) return;
+  turn.who = true; add(whoLine(convAgent()));
+}
 function newTurn() { closeTurn(); turn = { group: null, streaming: null, thinking: null, lastTool: null, steps: 0, started: Date.now(), edits: new Map() }; }
 // What a turn changed, counted as its steps come: file → lines added and removed.
 function noteEdit(path, added, removed) {
@@ -1615,13 +1622,14 @@ function render(kind, text) {
     case "delta":
       if (!turn) newTurn();
       turn.group = null;
-      if (!turn.streaming) turn.streaming = add(el("div", "m ai", ""));
+      if (!turn.streaming) { whoFor(); turn.streaming = add(el("div", "m ai", "")); }
       turn.streaming.dataset.raw = (turn.streaming.dataset.raw || "") + text;
       turn.streaming.innerHTML = md(turn.streaming.dataset.raw);
       keepBottom();
       return;
     case "text":
       if (!turn) newTurn();
+      if (!turn.streaming) whoFor();
       const m = turn.streaming || add(el("div", "m ai", ""));
       m.innerHTML = md(text); m.dataset.raw = text; copyable(m); speakable(m);
       turn.streaming = null; turn.group = null;
@@ -1714,6 +1722,32 @@ function render(kind, text) {
       group().querySelector(".list").appendChild(d);
       agentCards.set(a.id, d); turn.steps++; convStats.steps++;
       updateGroup();
+      return;
+    }
+    case "guest": {
+      // Another assistant called by name in this conversation (@ChatGPT …): its answer,
+      // under its name; while it works, a line that opens its own conversation.
+      let g = {}; try { g = JSON.parse(text); } catch {}
+      closeTurn(); turn = null;
+      let card = g.child && guestCards.get(g.child);
+      if (!card) {
+        card = add(el("div", "m ai guest", ""));
+        if (g.child) guestCards.set(g.child, card);
+      }
+      card.textContent = "";
+      card.appendChild(whoLine(g.agent || "", g.state === "running" ? t("guest.working") : ""));
+      if (g.state === "done") {
+        const body = el("div", "gbody", md(g.text || "")); card.appendChild(body);
+        card.dataset.raw = g.text || ""; copyable(card); guestCards.delete(g.child);
+      } else if (g.state === "failed") {
+        card.appendChild(el("div", "note err", escHtml(serverText(g.error || "")))); guestCards.delete(g.child);
+      }
+      if (g.child && g.state !== "failed") {
+        const o = el("button", "cpy whole gopen", ""); o.type = "button"; o.textContent = t("guest.open");
+        o.addEventListener("click", () => openConv(g.child));
+        card.appendChild(o);
+      }
+      card.classList.toggle("live", g.state === "running");
       return;
     }
     case "agent_text": case "agent_done": {
@@ -1910,13 +1944,16 @@ function setWorking(on) {
 // Sidebar: the employee's own conversations, then each shared project's, foldable;
 // the search box filters both.
 let filter = "", closedGroups = new Set(), doneNew = new Set();
+// More than one assistant on offer: each conversation shows its assistant's mark.
+const multiAgent = () => typeof agentsOn === "function" && agentsOn();
 function convRow(c) {
   const own = !c.project_id; // a shared project's conversations are not one person's to put away
   const busy = typeof moving !== "undefined" && (c.id === moving || c.id === returning);
   const d = el("div", "conv" + (c.id === current ? " cur" : "") + (c.archived ? " arc" : "") + (c.local ? " local" : "") + (busy ? " moving" : ""),
-    "<span class='t'></span>" + (c.waiting ? "<span class='needs'></span>" : c.running ? "<span class='run'></span>" : doneNew.has(c.id) ? "<span class='fresh'>✓</span>" : "") + (c.local || busy ? "<span class='loc'></span>" : "") + (c.agent ? "<span class='agtag'></span>" : "") + (own ? "<button class='more' type='button'>⋯</button>" : ""));
+    "<span class='t'></span>" + (c.waiting ? "<span class='needs'></span>" : c.running ? "<span class='run'></span>" : doneNew.has(c.id) ? "<span class='fresh'>✓</span>" : "") + (c.local || busy ? "<span class='loc'></span>" : "") + (c.agent && !multiAgent() ? "<span class='agtag'></span>" : "") + (own ? "<button class='more' type='button'>⋯</button>" : ""));
   d.querySelector(".t").textContent = c.title || t("conv.untitled");
-  if (c.agent) d.querySelector(".agtag").textContent = typeof agentName === "function" ? agentName(c.agent) : c.agent;
+  if (multiAgent()) d.prepend(avatar(c.agent || "claude", true));
+  else if (c.agent) d.querySelector(".agtag").textContent = typeof agentName === "function" ? agentName(c.agent) : c.agent;
   if (c.waiting) d.querySelector(".needs").textContent = t("conv.needs." + c.waiting);
   d.title = (c.folder ? baseName(c.folder) + " · " : "") + new Date(c.updated_at * 1000).toLocaleString() + (c.device ? " · " + t("conv.on", { d: c.device }) : "") + (c.local ? " · " + t("local.mark") : "");
   if (filter && hitsFor === filter && hits[c.id]) d.appendChild(el("small", "snip", escHtml(hits[c.id])));
@@ -2328,7 +2365,7 @@ function templates() {
   return box;
 }
 function resetChat(emptyKey) {
-  handoff = null;
+  handoff = null; guestCards.clear();
   turn = null; convStats = { turns: 0, steps: 0, tokens: 0, cost: 0 }; lastMark = undefined; drawContext(0);
   findHits = []; findIdx = -1; if (!E("findbar").hidden) E("findn").textContent = "";
   live?.remove();
@@ -3056,7 +3093,7 @@ async function sendMsg() {
   const own = pending.length || ups.length ? null : await expandCustom(typed);
   const said = takeShellNotes() + (own ?? typed);
   // Files that went to the cloud container: the message ends with where they are.
-  const text = said + (ups.length ? (said ? "\n\n" : "") + FILES_MARK + " " + ups.map((u) => u.remote).join(" | ") : "");
+  let text = said + (ups.length ? (said ? "\n\n" : "") + FILES_MARK + " " + ups.map((u) => u.remote).join(" | ") : "");
   // A conversation kept on this computer goes back to the server first.
   if (typeof ensureOnServer === "function" && !(await ensureOnServer(rewindFrom ? rewindFrom.session : current))) return;
   try {
@@ -3077,6 +3114,10 @@ async function sendMsg() {
       // Claude's model and effort go to Claude only; another assistant gets its own picks.
       const who = typeof convAgent === "function" ? convAgent() || "claude" : "claude";
       const other = who !== "claude" ? who : null;
+      // Another assistant picked to answer this one: "@Name …" (unless already typed).
+      const to = current && typeof replyId === "function" ? replyId() : null;
+      if (to && !/^\s*[@＠]/.test(text)) text = "@" + agentName(to) + " " + text;
+      if (to) { replyTo = null; drawAgentChip(); }
       const msg = { t: "chat_send", session: current, text, model: other ? agentPick("model", other) : prefs.model || null, effort: other ? agentPick("effort", other) : prefs.effort || null, images, folder, plan: planOn(), place: !current && cloudOn() ? (newPlace === "cloud" ? "cloud" : "computer") : null, ask: cloudOn() ? !!prefs.askFirst : null, agent: agentNew, id };
       unacked.set(id, { msg, typed, at: Date.now(), conn: connKey() });
       await invoke("control", { msg }).catch((e) => { unacked.delete(id); throw e; });

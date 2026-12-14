@@ -1216,3 +1216,20 @@ body.cloud.daylight .cube3d ellipse:not(.c3glow) { opacity: .12; }
 .agentlogin .agentrow { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
 .agentlogin .agentcode { font: 600 22px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 2px; padding: 6px 12px; border-radius: 8px; background: var(--hover); user-select: all; }
 .agentlogin a { word-break: break-all; }
+
+/* C2 Cloud: our own simple marks for the assistants (a shape and letters, no maker's logo),
+   who says what, and another assistant's answer called by @ in a conversation. */
+.av { width: 22px; height: 22px; flex: none; display: inline-grid; place-items: center; color: #fff; font-weight: 700; font-size: 11px; letter-spacing: -.3px; }
+.av.sm { width: 18px; height: 18px; font-size: 9.5px; }
+.av.c { background: #e5702a; border-radius: 50%; }
+.av.g { background: #2f8f7a; border-radius: 5px; }
+.av.m { background: #5b6fd6; clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }
+.av.u { background: var(--faint); border-radius: 50%; }
+.conv > .av { margin-right: 7px; }
+.who { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted); margin: 6px 0 -4px; align-self: stretch; }
+.who b { color: var(--fg); font-weight: 600; }
+.mtop .av { margin-right: 6px; }
+.m.ai.guest { align-self: stretch; line-height: 1.7; }
+.m.ai.guest > .who { margin: 0 0 4px; }
+.m.ai.guest.live > .who span:last-child { animation: guestpulse 1.2s infinite; }
+@keyframes guestpulse { 50% { opacity: .35; } }
