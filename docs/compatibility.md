@@ -37,6 +37,7 @@
 
 | 日期 | 改动 | 影响 |
 |---|---|---|
+| 2026-12-14 | `ask_agent` 新增 `mode: "review"`（只读复核，接任务的对话在计划模式）；对方额度用完时交不出去（见 chat.md 第 8 节） | 无；接任务的对话照常出现在列表里，是计划模式 |
 | 2026-12-13 | 新增 `desktop_read`（按控件读窗口）和 `desktop_click` 的 `ref`；客户端在 `initialize` 回 `"desktop_read": true` 才提供 | 无；不回这个字段，照旧只有截屏加坐标 |
 | 2026-12-12 | Windows 电脑也可以回 `"desktop": true/false`，服务器给 Windows 上的 Claude 多一段说明（ctrl 快捷键、管理员程序够不着） | 无；不回 `desktop` 照旧不提供鼠标键盘 |
 | 2026-12-12 | `agents` 里已登录的助手多了 `usage`：用户自己账号的 5 小时和每周用量（见 chat.md 第 8 节） | 无；新加的字段，不读也照常工作 |
