@@ -1132,7 +1132,13 @@ pub mod device {
                         }
                         let _ = tokio::fs::remove_file(&part).await;
                     }
-                    let mut f = tokio::fs::OpenOptions::new().create(offset == 0).write(true).open(&part).await.map_err(|_| anyhow!("this file is not being written; send it again from the start"))?;
+                    // Opened again for each part: a link put in its place meanwhile (by a
+                    // command, which may write only in the folder) is not followed out of it.
+                    let mut oo = tokio::fs::OpenOptions::new();
+                    oo.create(offset == 0).write(true);
+                    #[cfg(unix)]
+                    oo.custom_flags(libc::O_NOFOLLOW);
+                    let mut f = oo.open(&part).await.map_err(|_| anyhow!("this file is not being written; send it again from the start"))?;
                     let have = f.metadata().await?.len();
                     if offset > have {
                         return Ok(json!({ "next": have }));
@@ -1242,11 +1248,12 @@ pub mod device {
             }
             // Symlink hardening: the deepest component that already exists must still
             // resolve (through any symlinks) to inside the root. Walk up only within
-            // the root, so a not-yet-created file is fine.
+            // the root, so a not-yet-created file is fine. "Exists" counts a link itself,
+            // even one to nothing yet: writing through it would create its target, outside.
             let root_canon = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
             let mut probe = out.clone();
             while probe.starts_with(&self.root) {
-                if probe.exists() {
+                if probe.symlink_metadata().is_ok() {
                     let canon = probe
                         .canonicalize()
                         .map_err(|e| anyhow!("cannot resolve {}: {e}", probe.display()))?;
@@ -1573,6 +1580,44 @@ pub mod device {
             assert!(host.call_tool("bytes_get", &json!({ "path": "/etc/hosts", "offset": 0 }), &o).await.is_err());
             assert!(host.call_tool("bytes_put", &json!({ "path": "../escape.bin", "offset": 0, "data": "", "sum": sha(b""), "last": true }), &o).await.is_err());
             let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_link_to_a_file_not_there_yet_does_not_lead_out_of_the_folder() {
+            let base = std::env::temp_dir().join(format!("c2ly-dangling-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("proj/sub")).unwrap();
+            std::fs::create_dir_all(base.join("outside")).unwrap();
+            let base = crate::plain_path(base.canonicalize().unwrap());
+            let root = base.join("proj");
+            // Links planted in the folder (a cloned repository, or a command, which may write
+            // only inside it): to a file outside that does not exist yet, and to a folder outside.
+            std::os::unix::fs::symlink(base.join("outside/new.txt"), root.join("x")).unwrap();
+            std::os::unix::fs::symlink(base.join("outside"), root.join("sub/out")).unwrap();
+            let host = DeviceHost::new(root.clone());
+            let o = Opts { access: Access::Project, timeout: None };
+            for path in ["x", "sub/out/new2.txt"] {
+                let r = host.call_tool("fs_write", &json!({ "path": path, "text": "pwned" }), &o).await;
+                assert!(r.is_err(), "{path}: {r:?}");
+            }
+            assert!(!base.join("outside/new.txt").exists() && !base.join("outside/new2.txt").exists(), "nothing written outside");
+            // A file sent in parts whose temporary file is swapped for a link between parts.
+            use base64::Engine as _;
+            use sha2::Digest;
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let sha = |b: &[u8]| sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect::<String>();
+            std::fs::write(base.join("outside/victim.txt"), "keep me").unwrap();
+            let put = |off: u64, part: &[u8], last: bool| json!({ "path": "up.bin", "offset": off, "size": 6, "data": b64.encode(part), "sum": sha(part), "last": last });
+            host.call_tool("bytes_put", &put(0, b"abc", false), &o).await.unwrap();
+            std::fs::remove_file(root.join(".up.bin.c2part")).unwrap();
+            std::os::unix::fs::symlink(base.join("outside/victim.txt"), root.join(".up.bin.c2part")).unwrap();
+            assert!(host.call_tool("bytes_put", &put(3, b"def", true), &o).await.is_err());
+            assert_eq!(std::fs::read_to_string(base.join("outside/victim.txt")).unwrap(), "keep me", "the file outside is untouched");
+            // A plain new file inside is still fine.
+            host.call_tool("fs_write", &json!({ "path": "sub/ok.txt", "text": "ok" }), &o).await.unwrap();
+            assert_eq!(std::fs::read_to_string(root.join("sub/ok.txt")).unwrap(), "ok");
+            let _ = std::fs::remove_dir_all(&base);
         }
 
         #[tokio::test]
