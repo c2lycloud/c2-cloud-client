@@ -1186,6 +1186,12 @@ fn is_running(state: State<'_, AppState>) -> bool {
     state.ctl.lock().unwrap().as_ref().is_some_and(|c| !c.is_stopped())
 }
 
+/// The latest connection state, sent again for a page that was reloaded.
+#[tauri::command]
+fn replay_state(app: AppHandle) {
+    bridge::replay(&app);
+}
+
 #[tauri::command]
 fn pause(state: State<'_, AppState>) {
     if let Some(c) = state.ctl.lock().unwrap().as_ref() {
@@ -1282,7 +1288,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![quit_app, start, pause, resume, stop, network_back,
             probe_link, verify_download, set_consent, set_consent_deny, set_desktop, set_writes_in_folder, set_network, consent_reply,
             chat_send, chat_stop, chat_list, chat_history, control, notify, open_url, set_keep_running, set_mcp, test_mcp, mcp_status, mcp_reconnect, import_mcp, open_in_editor, bridge_reply, bridge_answer, bridge_programs, bridge_forget, set_folders, pick_folder, apply_update, list_dir, read_text,
-            find_file, is_running, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, file_stat, file_read, download_begin, download_write, download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, conv_adopt, set_member_name, seats, run_shell,
+            find_file, is_running, replay_state, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, file_stat, file_read, download_begin, download_write, download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, conv_adopt, set_member_name, seats, run_shell,
             backup_append, backup_finish, backup_list, backup_remove, backup_read, port_forward, port_stop, port_list, vscode::vscode_editors, vscode::vscode_install])
         .build(tauri::generate_context!())
         .expect("error while building the C2LY Desk application")

@@ -4356,7 +4356,9 @@ privacyGate(prefs.lang, (chosen) => {
   // The language picked while reading the notice is the app's from now on.
   if (chosen && chosen !== prefs.lang && typeof setLanguage === "function") setLanguage(chosen);
   invoke("is_running").catch(() => false).then((on) => {
-    if (on) { running = true; if (settingsOpen) renderSettings(); }
+    // The page was reloaded under a running loop: its state (online, the employee's
+    // name, usage) is asked again, or the corner would say "offline" while it works.
+    if (on) { running = true; invoke("replay_state").catch(() => {}); if (settingsOpen) renderSettings(); }
     else if (prefs.autoConnect && prefs.connected) connect();
     // Never joined yet: the activation key from the purchase email, asked at once.
     else if (!joined(activeConn()) && typeof firstKey === "function") firstKey();

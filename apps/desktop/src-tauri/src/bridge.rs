@@ -167,6 +167,15 @@ pub fn emit<P: serde::Serialize + Clone>(app: &AppHandle, name: &str, payload: P
     CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.tx.send(msg.clone()).is_ok());
 }
 
+/// Send the latest state events to the window again: a reloaded page starts from its
+/// defaults ("offline") while the device loop it reconnects to is still online.
+pub fn replay(app: &AppHandle) {
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (name, v) in last {
+        let _ = app.emit(&name, v);
+    }
+}
+
 /// The window's answer to a client's call.
 pub fn reply(conn: u64, id: u64, ok: bool, value: Value) {
     let clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
