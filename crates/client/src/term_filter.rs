@@ -375,6 +375,55 @@ fn emit_csi(params: &[u8], final_byte: u8, out: &mut Vec<u8>) {
     out.push(final_byte);
 }
 
+/// Positive allowlist for characters permitted inside OSC 0/2 window titles.
+///
+/// Rejects all control characters (`Cc`), Unicode line/paragraph separators (`Zl`/`Zp`:
+/// U+2028, U+2029), all Unicode Format characters (`Cf`, including U+061C Arabic Letter
+/// Mark, zero-width & BiDi override/isolate controls U+200B..=U+200F, U+202A..=U+202E,
+/// U+2060..=U+206F, U+FEFF, U+E0000..=U+E007F tags, etc.), and Unicode noncharacters.
+fn is_safe_title_char(c: char) -> bool {
+    if c.is_control() {
+        return false;
+    }
+    let u = c as u32;
+    // Line Separator (Zl) and Paragraph Separator (Zp).
+    if u == 0x2028 || u == 0x2029 {
+        return false;
+    }
+    // Complete Unicode General Category `Cf` (Format) ranges + deprecated Mongolian vowel sep.
+    let is_cf = matches!(
+        u,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE007F
+    );
+    if is_cf {
+        return false;
+    }
+    // Unicode noncharacters.
+    if (0xFDD0..=0xFDEF).contains(&u) || (u & 0xFFFF) >= 0xFFFE {
+        return false;
+    }
+    // Allow plain ASCII space and all remaining visible (non-whitespace) characters.
+    c == ' ' || !c.is_whitespace()
+}
+
 /// Emit `OSC` only for window title (`OSC 0` and `OSC 2`), sanitized to visible text and
 /// truncated to `MAX_TITLE_CHARS`. All other OSCs (52 clipboard, 7 cwd, 8 hyperlinks,
 /// 1337 iTerm2, 10/11/12 color queries, etc.) are dropped.
@@ -390,13 +439,7 @@ fn emit_allowed_osc(payload: &[u8], out: &mut Vec<u8>) {
     let text = String::from_utf8_lossy(raw_title);
     let sanitized: String = text
         .chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !('\u{202A}'..='\u{202E}').contains(&c)
-                && !('\u{2066}'..='\u{2069}').contains(&c)
-                && c != '\u{200E}'
-                && c != '\u{200F}'
-        })
+        .filter(|&c| is_safe_title_char(c))
         .take(MAX_TITLE_CHARS)
         .collect();
     out.push(0x1B);
@@ -513,6 +556,23 @@ mod tests {
         let dirty = "X\x1b]0;hi\x08\x05\u{202E}evil\u{009B}ok\x1b\\Y";
         let out = filter_both(dirty.as_bytes());
         assert_eq!(String::from_utf8(out).unwrap(), "X\x1b]0;hievilok\x07Y");
+
+        // NIT-1: Unicode Cf (including U+061C Arabic Letter Mark, ZWSP, BOM, Tags) and
+        // Zl/Zp line/paragraph separators (U+2028/U+2029) are all stripped even when split!
+        let unicode_spoof = concat!(
+            "P\x1b]2;safe",
+            "\u{061C}", // Arabic Letter Mark (Cf)
+            "\u{200B}", // Zero-Width Space (Cf)
+            "\u{2028}", // Line Separator (Zl)
+            "\u{2029}", // Paragraph Separator (Zp)
+            "\u{2066}", // LRI (Cf)
+            "\u{FEFF}", // BOM (Cf)
+            "\u{00AD}", // Soft Hyphen (Cf)
+            "\u{E0001}", // Language Tag (Cf)
+            " 中文 title\x07Q"
+        );
+        let out_u = filter_both(unicode_spoof.as_bytes());
+        assert_eq!(String::from_utf8(out_u).unwrap(), "P\x1b]2;safe 中文 title\x07Q");
 
         let long_title = format!("\x1b]2;{}\x07", "A".repeat(200));
         let out = filter_both(long_title.as_bytes());

@@ -150,6 +150,7 @@ impl DetachScanner {
 struct RawTermGuard {
     fd: libc::c_int,
     saved: libc::termios,
+    restored: bool,
 }
 
 #[cfg(unix)]
@@ -171,17 +172,24 @@ impl RawTermGuard {
         if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &raw) } != 0 {
             return Err(std::io::Error::last_os_error()).context("tcsetattr raw");
         }
-        Ok(Some(Self { fd, saved }))
+        Ok(Some(Self { fd, saved, restored: false }))
+    }
+
+    fn restore(&mut self) {
+        if !self.restored {
+            self.restored = true;
+            // SAFETY: restores the exact `termios` saved from `self.fd`.
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.saved);
+            }
+        }
     }
 }
 
 #[cfg(unix)]
 impl Drop for RawTermGuard {
     fn drop(&mut self) {
-        // SAFETY: restores the exact `termios` saved from `self.fd`.
-        unsafe {
-            libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.saved);
-        }
+        self.restore();
     }
 }
 
@@ -193,6 +201,7 @@ impl RawTermGuard {
     fn enter_if_tty() -> Result<Option<Self>> {
         Ok(None)
     }
+    fn restore(&mut self) {}
 }
 
 /// Query the current local terminal window dimensions `(cols, rows)`, falling back to 80x24.
@@ -412,8 +421,24 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
     // Wait for `term_opened` (or error).
     let (term_id, mut buffered_out) = wait_term_opened(&mut session.control, &req_id).await?;
 
-    // Enter raw mode with RAII restore guarantee.
-    let raw_guard = RawTermGuard::enter_if_tty()?;
+    // Install catchable termination & resize signal handlers BEFORE entering raw mode
+    // so there is zero race window where HUP/TERM/QUIT/INT could terminate the process
+    // without restoring local `termios`. (Note: in raw mode `cfmakeraw` clears ISIG, so
+    // keyboard Ctrl-C sends raw byte 0x03 to Claude Code on stdin, whereas external
+    // `kill -INT` / `SIGHUP` / `SIGTERM` / `SIGQUIT` are caught here and restore termios.)
+    #[cfg(unix)]
+    let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut sigquit = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())?;
+    #[cfg(unix)]
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+
+    // Enter raw mode with explicit + RAII restore guarantee.
+    let mut raw_guard = RawTermGuard::enter_if_tty()?;
     let mut filter = TermFilter::new();
     let mut stdout = std::io::stdout();
 
@@ -445,14 +470,10 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
         }
     });
 
-    #[cfg(unix)]
-    let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
-    #[cfg(unix)]
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-
     let mut detach_scanner = DetachScanner::new();
     let mut utf8_in_pending: Vec<u8> = Vec::new();
     let mut detached = false;
+    let mut terminated_by_signal: Option<&'static str> = None;
     let mut exit_err: Option<String> = None;
 
     loop {
@@ -462,9 +483,24 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
         let winch_fut = std::future::pending::<Option<()>>();
 
         #[cfg(unix)]
+        let hup_fut = sighup.recv();
+        #[cfg(not(unix))]
+        let hup_fut = std::future::pending::<Option<()>>();
+
+        #[cfg(unix)]
         let term_fut = sigterm.recv();
         #[cfg(not(unix))]
         let term_fut = std::future::pending::<Option<()>>();
+
+        #[cfg(unix)]
+        let quit_fut = sigquit.recv();
+        #[cfg(not(unix))]
+        let quit_fut = std::future::pending::<Option<()>>();
+
+        #[cfg(unix)]
+        let int_fut = sigint.recv();
+        #[cfg(not(unix))]
+        let int_fut = tokio::signal::ctrl_c();
 
         tokio::select! {
             _ = winch_fut => {
@@ -477,13 +513,23 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
                     break;
                 }
             }
-            _ = term_fut => {
+            _ = hup_fut => {
+                terminated_by_signal = Some("SIGHUP");
                 detached = true;
                 break;
             }
-            _ = tokio::signal::ctrl_c(), if raw_guard.is_none() => {
-                // Only intercept Ctrl-C as local detach when NOT in raw TTY mode
-                // (in raw mode, Ctrl-C byte 0x03 goes straight to Claude Code!).
+            _ = term_fut => {
+                terminated_by_signal = Some("SIGTERM");
+                detached = true;
+                break;
+            }
+            _ = quit_fut => {
+                terminated_by_signal = Some("SIGQUIT");
+                detached = true;
+                break;
+            }
+            _ = int_fut => {
+                terminated_by_signal = Some("SIGINT");
                 detached = true;
                 break;
             }
@@ -575,13 +621,22 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
         }
     }
 
-    // Always restore terminal settings BEFORE printing post-session messages.
+    // Explicitly restore terminal settings BEFORE printing post-session messages or exiting.
+    if let Some(ref mut g) = raw_guard {
+        g.restore();
+    }
     drop(raw_guard);
 
     if detached {
-        eprintln!(
-            "\n[detached from terminal {term_id}; reattach with: c2ly-client term {term_id}]"
-        );
+        if let Some(sig) = terminated_by_signal {
+            eprintln!(
+                "\n[exited on {sig}, detached from terminal {term_id}; reattach with: c2ly-client term {term_id}]"
+            );
+        } else {
+            eprintln!(
+                "\n[detached from terminal {term_id}; reattach with: c2ly-client term {term_id}]"
+            );
+        }
         return Ok(());
     }
     if let Some(err) = exit_err {
