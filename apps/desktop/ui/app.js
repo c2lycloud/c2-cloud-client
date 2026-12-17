@@ -2220,6 +2220,24 @@ function showPhonePair(text) {
   document.body.appendChild(back);
 }
 
+// One-time terminal companion pairing code (valid 10 min, never logged).
+function showCompanionPair(text) {
+  let v = {}; try { v = JSON.parse(text); } catch {}
+  document.querySelector(".dlgback")?.remove();
+  const until = v.until ? new Date(v.until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  const cmd = "c2ly-client pair " + (v.text || v.code || "");
+  const back = el("div", "dlgback", `<div class="dlg"><b></b><div class="movecode"></div><div class="hint"></div>
+    <div class="row"><span class="grow"></span><button type="button" class="ghost"></button><button type="button" class="primary">OK</button></div></div>`);
+  back.querySelector("b").textContent = t("comp.codeTitle");
+  back.querySelector(".movecode").textContent = v.code || "";
+  back.querySelector(".hint").textContent = t("comp.steps", { t: until, cmd });
+  const [copy, ok] = back.querySelectorAll("button");
+  copy.textContent = t("comp.copyCmd");
+  copy.addEventListener("click", () => navigator.clipboard?.writeText(cmd).then(() => { copy.textContent = t("move.copied"); }).catch(() => {}));
+  ok.addEventListener("click", () => { back.remove(); send({ t: "companion_list" }); });
+  document.body.appendChild(back);
+}
+
 // ---- problem reports ---------------------------------------------------------------
 let reportDlg = null;
 // The app's own dialogs: the webview's prompt() does nothing in Tauri, and alert()
@@ -3255,6 +3273,8 @@ listen("c2ly-chat", (e) => {
   // The subscription, invoices and support tickets: they carry secret links, so they go
   // to their own code before anything is copied into the log a problem report carries.
   if (v.t === "event" && !v.session && /^(sub|inv|tk)_/.test(v.kind)) { if (typeof onBilling === "function") onBilling(v.kind, v.text); return; }
+  // Terminal companion pairing code is one-time secret: never copy into recent log.
+  if (v.t === "event" && !v.session && v.kind === "companion_pair") { showCompanionPair(v.text); return; }
   if (v.t !== "history" && v.t !== "sessions") logRecent(v.t === "event" ? "event:" + v.kind : v.t, v.t === "event" ? (v.session || "").slice(0, 8) + " " + v.text : JSON.stringify(v));
   if (v.kind === "report_ok") { reportSent(v.text); return; }
   if (v.kind === "accepted") { unacked.delete(v.text); return; }
@@ -3265,6 +3285,7 @@ listen("c2ly-chat", (e) => {
   if (v.kind === "transfer_code") { showTransfer(v.text); return; }
   if (v.kind === "login_code") { showTransfer(v.text, "code.newTitle", "code.steps"); return; }
   if (v.kind === "mobile_pair") { showPhonePair(v.text); return; }
+  if (v.kind === "companion_list") { try { companions = JSON.parse(v.text).companions || []; } catch { companions = []; } if (settingsOpen && currentTab === "account") renderSettings(); return; }
   if (v.kind === "lbackup_chunk") { onBackupChunk(v.text); return; }
   if (v.kind === "export_chunk") { onExportChunk(v.text); return; }
   if (/^import_(part|done|error)$/.test(v.kind)) { onImportAnswer(v.kind, v.text); return; }
@@ -3402,6 +3423,7 @@ let cloud = null, cloudBusy = false, cloudCode = "";
 let plugins = null, plugBusy = "", plugQ = ""; // C2 Cloud: my plugins and the directory ({installed, found, total, q, notice})
 let account = null, acctBusy = false, acctAskBusy = false, acctAskNote = "";
 let shop = null, shopBusy = false; // the company's plans and my orders ({plans, orders})
+let companions = null; // terminal companion devices ([{device_id, label, created_at, last_seen, online}])
 for (const tab of TABS) {
   const b = el("button", "", "");
   b.type = "button"; b.dataset.tab = tab; b.dataset.i18n = "set." + tab; b.textContent = t("set." + tab);
@@ -4266,6 +4288,37 @@ function accountTab(p) {
   nc.addEventListener("click", async () => { if (await askConfirm(t("code.ask"))) send({ t: "login_code_new" }); });
   p.appendChild(el("div", "row")); p.lastChild.append(nc);
   p.appendChild(el("p", "hint", escHtml(t("code.hint"))));
+  // Terminal companion devices: use your own terminal emulator (`c2ly-client term`)
+  // alongside the app without taking a computer slot (at most 2 per account).
+  if (companions === null) { companions = []; send({ t: "companion_list" }); }
+  p.appendChild(heading("comp.title"));
+  const addComp = el("button", "ghost"); addComp.type = "button"; addComp.textContent = t("comp.add");
+  addComp.addEventListener("click", () => send({ t: "companion_pair_start" }));
+  const refComp = el("button", "ghost"); refComp.type = "button"; refComp.textContent = t("comp.refresh");
+  refComp.addEventListener("click", () => send({ t: "companion_list" }));
+  p.appendChild(el("div", "row")); p.lastChild.append(addComp, refComp);
+  if (companions.length === 0) {
+    p.appendChild(el("p", "hint", escHtml(t("comp.empty"))));
+  } else {
+    const box = el("div", "orders");
+    for (const c of companions) {
+      const r = el("div", "row");
+      const name = c.label || (c.device_id || "").slice(0, 12);
+      const seen = c.last_seen ? new Date(c.last_seen * 1000).toLocaleString(locale()) : "—";
+      const st = c.online ? `<span class="status-ok">${escHtml(t("comp.online"))}</span>` : escHtml(t("comp.offline"));
+      const info = el("span", "hint grow", `${escHtml(name)} · ${st} · ${escHtml(t("comp.lastSeen", { t: seen }))}`);
+      const rev = el("button", "bad"); rev.type = "button"; rev.textContent = t("comp.revoke");
+      rev.addEventListener("click", async () => {
+        if (await askConfirm(t("comp.revokeAsk", { name }), t("comp.revoke"), true)) {
+          send({ t: "companion_revoke", device_id: c.device_id });
+        }
+      });
+      r.append(info, rev);
+      box.appendChild(r);
+    }
+    p.appendChild(box);
+  }
+  p.appendChild(el("p", "hint", escHtml(t("comp.hint"))));
   // The employee's own data: every conversation of theirs goes on request (usage and
   // violation records are the company's and stay).
   p.appendChild(heading("acct.data"));

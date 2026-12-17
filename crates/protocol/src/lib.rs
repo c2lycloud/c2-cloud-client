@@ -422,6 +422,16 @@ pub enum ClientMsg {
     TermClose { term: String },
     /// The account's terminals that are running (`term_list` {terms}).
     TermList,
+    /// Issue a one-time short pairing code (10 min TTL) for a terminal-only companion
+    /// device (`c2ly-client pair <code>`). Answered with a `ChatEvent` of kind
+    /// `companion_pair`: JSON `{code, text?, until}`.
+    CompanionPairStart,
+    /// List this account's terminal companion devices (`companion_list`: JSON
+    /// `{companions: [{device_id, label, created_at, last_seen, online}]}`).
+    CompanionList,
+    /// Revoke one of this account's terminal companion devices immediately (disconnects it
+    /// and prevents further logins). Answered with updated `companion_list`.
+    CompanionRevoke { device_id: String },
     /// C2 Cloud: one connection to a port of the account's own container (what the
     /// customer started there, listening on its loopback), for the app's listener on
     /// 127.0.0.1 of the customer's computer. Answered with `port_opened` {id, stream,

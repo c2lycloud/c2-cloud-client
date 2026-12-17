@@ -55,6 +55,9 @@
 //! For the M3 demo ("read an image") the client seeds a tiny PNG into the root so the
 //! agent has an image to read, unless one is already present.
 
+mod companion;
+mod term_filter;
+
 use anyhow::Result;
 use base64::Engine;
 use std::path::PathBuf;
@@ -67,8 +70,11 @@ const SEED_PNG_B64: &str =
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("release") {
-        return release(&args[1..]);
+    match args.first().map(String::as_str) {
+        Some("release") => return release(&args[1..]),
+        Some("pair") => return companion::cmd_pair(&args[1..]).await,
+        Some("term") => return companion::cmd_term(&args[1..]).await,
+        _ => {}
     }
 
     let invite = std::env::var("C2LY_INVITE").ok().filter(|s| !s.is_empty());

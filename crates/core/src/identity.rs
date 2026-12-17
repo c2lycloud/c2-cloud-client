@@ -54,19 +54,60 @@ pub fn load_or_create() -> Result<DeviceKey> {
 }
 
 fn load_or_create_file(path: &str) -> Result<DeviceKey> {
-    if let Ok(contents) = std::fs::read_to_string(path) {
-        if !contents.trim().is_empty() {
-            return seed_to_key(&contents);
+    let p = std::path::Path::new(path);
+    match std::fs::symlink_metadata(p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing to use symlink as device key file: {path}");
+            }
+            if !meta.file_type().is_file() {
+                anyhow::bail!("device key path is not a regular file: {path}");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                if mode != 0o600 {
+                    anyhow::bail!(
+                        "device key file {path} has permissions {mode:04o}; must be 0600 (run: chmod 600 {path})"
+                    );
+                }
+            }
+            let contents = std::fs::read_to_string(p).context("read device key file")?;
+            if !contents.trim().is_empty() {
+                return seed_to_key(&contents);
+            }
+            let key = DeviceKey::generate();
+            std::fs::write(p, b64().encode(key.to_seed())).context("write device key file")?;
+            Ok(key)
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).context("create parent directory for device key file")?;
+            }
+            let key = DeviceKey::generate();
+            let encoded = b64().encode(key.to_seed());
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(p)
+                    .context("create device key file")?;
+                f.write_all(encoded.as_bytes()).context("write device key file")?;
+                f.sync_all().context("sync device key file")?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::write(p, encoded).context("write device key file")?;
+            }
+            Ok(key)
+        }
+        Err(e) => Err(e).context("stat device key file"),
     }
-    let key = DeviceKey::generate();
-    std::fs::write(path, b64().encode(key.to_seed())).context("write device key file")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(key)
 }
 
 fn load_or_create_keychain(account: &str) -> Result<DeviceKey> {
@@ -99,6 +140,45 @@ mod tests {
         assert_eq!(load_or_create_file(&base).unwrap().device_id(), a.device_id());
         assert_eq!(account(""), "device-key");
         assert_eq!(account("p1/../x"), "device-key-p1x");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_file_rejects_loose_permissions_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("c2ly-id-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key_path = dir.join("companion.key");
+        let key_str = key_path.to_string_lossy().to_string();
+        let created = load_or_create_file(&key_str).unwrap();
+        let mode = std::fs::symlink_metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "newly created key file must be 0600");
+        assert_eq!(load_or_create_file(&key_str).unwrap().device_id(), created.device_id());
+
+        // Loosen permissions -> must refuse to start.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = match load_or_create_file(&key_str) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected 0644 refusal"),
+        };
+        assert!(err.contains("0600"), "expected 0600 refusal, got: {err}");
+
+        // Restore 0600 -> works again.
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_or_create_file(&key_str).unwrap().device_id(), created.device_id());
+
+        // Symlink -> must refuse.
+        let link_path = dir.join("link.key");
+        std::os::unix::fs::symlink(&key_path, &link_path).unwrap();
+        let sym_err = match load_or_create_file(&link_path.to_string_lossy()) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected symlink refusal"),
+        };
+        assert!(sym_err.contains("symlink"), "expected symlink refusal, got: {sym_err}");
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
