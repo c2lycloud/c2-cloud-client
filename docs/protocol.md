@@ -286,3 +286,17 @@ if hashlib.sha256(der).hexdigest() != pin:
 - 收到下面这些错误时**不要自动重连**，要让用户处理：`device is disabled`、`this computer was blocked…`、
   `this account was signed in on another computer…`、`unknown device — …`、`protocol mismatch…`。
 - 重连后对话不会丢：正在运行的一轮会继续，事件会推给新连接。用 `chat_history` 补上断线期间错过的内容。
+
+## 7. 终端专用设备（Companion）
+
+客户可以在自己的终端软件里用 `c2ly-client term` 直接连接云端容器里的官方 Claude Code，而不挤下桌面端 App。
+
+- **配对**：桌面端（设置 → 账户 →「添加终端设备」）发送 `{"t": "companion_pair_start"}`，服务器回 `event`（`kind: "companion_pair"`，内容 JSON `{code, text?, until}`）：
+  - `code` 为一次性短码（如 `TERM-XXXXX-XXXXX`），有效期 10 分钟；服务器只存其 SHA-256 哈希，不存明文。
+  - `text`（配置了 `C2LY_PUBLIC_URL` 时）为完整 `c2ly1.` 邀请串，内含地址与证书指纹。
+  - 命令行运行 `c2ly-client pair <code-or-invite>`，以独立 Ed25519 密钥完成 `Hello`（`invite` 填配对码）→ `Challenge` → `Proof` → `Welcome`，登记为该账号的终端设备。
+- **并发与名额**：终端设备**不占**两台电脑的名额（不受 `keep_two` / 换电脑影响），**可以与 App 同时在线**，不触发第二台电脑接手或拉黑。
+- **权限白名单（服务端强制）**：终端设备登录后仅允许发送 `hello`、`echo`、`term_open`、`term_input`、`term_resize`、`term_close`、`term_list`；其他一切消息（聊天、文件、导出、备份、登录码、续费、工单、端口转发、设置、设备管理等）均在服务端拒绝并返回 `{"t": "error", "message": "terminal devices may only use terminal commands"}`。
+- **列表与撤销**：桌面端可发 `{"t": "companion_list"}`（回 `kind: "companion_list"`，`{companions: [{device_id, label, created_at, last_seen, online}]}`）和 `{"t": "companion_revoke", "device_id": "..."}`（撤销后立即断开该终端设备并拒绝再次登录）。账号停用、暂停或到期时，终端设备同样被拒。
+- **终端输出过滤（客户端）**：`c2ly-client term` 对 `term_out` 实施有状态流式控制字符白名单过滤（支持跨包切分），仅放行颜色、光标、清屏、备用屏幕、括号粘贴、鼠标、同步输出与经可见字符正名单清洗截断（丢弃全部 Unicode `Cf` 格式符与行/段分隔符 `U+2028`/`U+2029`）的窗口标题（OSC 0/2），丢弃 OSC 52/7/8/1337、DCS/APC/PM/SOS、ENQ 及各类终端回写查询（DSR/CPR、DA、XTWINOPS、XTVERSION、DECRQM、DECID 等）。脱离键为 `Ctrl-]` 后按 `d`（本地退出，云端终端保持运行，可用 `c2ly-client term <终端号>` 接回）。
+- **原始模式恢复**：进入原始模式前已注册 `SIGHUP`、`SIGTERM`、`SIGQUIT`、`SIGINT` 信号处理，退出前均先恢复本地 `termios`（正常原始模式下键盘 `Ctrl-C` 直接作为 `0x03` 字节发给容器内的 Claude Code）。操作系统层面 `SIGKILL`（`kill -9`）不可捕获，若被 `SIGKILL` 强制结束，请在本地终端运行 `reset`（或 `stty sane`）恢复显示。

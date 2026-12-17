@@ -370,6 +370,100 @@ async fn within<F: std::future::Future>(f: F) -> Result<F::Output> {
         .map_err(|_| anyhow!("could not reach the server within {secs} s"))
 }
 
+/// An authenticated control-plane connection (used by terminal companion CLI commands
+/// `pair` and `term`, without starting a desktop device-tool host).
+pub struct ControlSession {
+    pub tx: c2ly_protocol::transport::MuxSender,
+    pub control: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    pub device_id: String,
+    pub server: String,
+    pub member: Option<String>,
+}
+
+/// Dial, authenticate with Challenge/Proof (and optional server proof / TLS pin), and
+/// return an open control-plane session for lightweight CLI commands (`pair`, `term`).
+pub async fn connect_control(
+    url: &str,
+    invite: Option<String>,
+    device_name: Option<String>,
+) -> Result<ControlSession> {
+    let key = identity::load_or_create()?;
+    let invite = invite.map(|i| invite_parts(&i).map(|(_, _, c)| c).unwrap_or(i));
+    let server_nonce = c2ly_protocol::crypto::random_nonce();
+    let name = device_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(computer_name);
+    let hello = ClientMsg::Hello {
+        proto: PROTOCOL_VERSION,
+        device_id: key.device_id(),
+        public_key: key.public_b64(),
+        invite,
+        name,
+        takeover: false,
+        member_name: None,
+        zip: true,
+        server_nonce: Some(server_nonce.clone()),
+    };
+    let pin = tls::pin().filter(|p| !p.trim().is_empty());
+    let quick = pin.as_deref().map(|pin| {
+        let nonce = c2ly_protocol::crypto::random_nonce();
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let signature = key.sign_b64(&c2ly_protocol::quick_login_message(&nonce, at, &key.device_id(), pin));
+        c2ly_protocol::QuickLogin { hello: hello.clone(), nonce, at, signature }.to_header()
+    });
+
+    let ((ws, act), _via_alt) = dial(url, quick).await?;
+    let (tx, mut control, _device) = c2ly_protocol::transport::mux_watched(ws, act);
+    tx.send_json(PLANE_CONTROL, &hello).await?;
+
+    let mut reply = recv_json::<ServerMsg>(&mut control).await?;
+    if let ServerMsg::Challenge { nonce, cert, proof } = reply {
+        if let (Some(pin), Some(cert), Some(proof)) = (pin.as_deref(), cert, proof) {
+            tls::check_server_proof(
+                pin,
+                &cert,
+                &proof,
+                &c2ly_protocol::server_proof_message(&server_nonce, &key.device_id()),
+            )
+            .map_err(|e| anyhow!("the server could not prove who it is: {e}"))?;
+        }
+        let signed = match pin.as_deref() {
+            Some(pin) => c2ly_protocol::login_message(&nonce, &key.device_id(), pin),
+            None => nonce.as_bytes().to_vec(),
+        };
+        tx.send_json(PLANE_CONTROL, &ClientMsg::Proof { signature: key.sign_b64(&signed) }).await?;
+        reply = recv_json::<ServerMsg>(&mut control).await?;
+    }
+
+    match reply {
+        ServerMsg::Welcome { server, member, zip, cert, proof, .. } => {
+            if let (Some(pin), Some(cert), Some(proof)) = (pin.as_deref(), cert, proof) {
+                tls::check_server_proof(
+                    pin,
+                    &cert,
+                    &proof,
+                    &c2ly_protocol::server_proof_message(&server_nonce, &key.device_id()),
+                )
+                .map_err(|e| anyhow!("the server could not prove who it is: {e}"))?;
+            }
+            tx.set_zip(zip);
+            Ok(ControlSession {
+                tx,
+                control,
+                device_id: key.device_id(),
+                server,
+                member,
+            })
+        }
+        ServerMsg::Error { message } => bail!("server rejected the device: {message}"),
+        other => Err(anyhow!("expected a challenge or welcome, got {other:?}")),
+    }
+}
+
 /// (M5) can stream it live. The CLI passes a `println!` logger.
 pub async fn run_m2_logged(
     url: &str,

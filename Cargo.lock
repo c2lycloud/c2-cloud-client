@@ -373,9 +373,12 @@ dependencies = [
  "base64 0.22.1",
  "c2ly-core",
  "c2ly-protocol",
+ "libc",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

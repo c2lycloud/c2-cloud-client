@@ -96,7 +96,8 @@ const WINDOW_ONLY_CMDS: &[&str] = &[
 /// sign-in, pairing a phone, and the link's own.
 const WINDOW_ONLY_MSGS: &[&str] = &[
     "transfer_start", "login_code_new", "account_login", "account_code", "account_logout", "account_token", "account_token_login",
-    "mobile_pair", "hello", "proof", "node_hello", "node_response", "node_stats", "echo",
+    "mobile_pair", "companion_pair_start", "companion_list", "companion_revoke",
+    "hello", "proof", "node_hello", "node_response", "node_stats", "echo",
 ];
 /// A `normal` program's own commands (beside `control`).
 const NORMAL_CMDS: &[&str] = &["chat_send", "chat_stop", "chat_list", "chat_history", "is_running", "__version", "__prefs"];
@@ -491,7 +492,7 @@ mod tests {
         assert_eq!(verdict(Scope::Normal, "control", &ctl("file_get")), Verdict::Allow);
         assert_eq!(verdict(Scope::Normal, "control", &ctl("chat_delete")), Verdict::Ask("chat_delete s1".into()));
         assert!(matches!(verdict(Scope::Normal, "control", &ctl("settings_set")), Verdict::Ask(_)));
-        for t in ["chat_delete_all", "transfer_start", "login_code_new", "account_logout", "conv_stored", "mobile_pair", "import_chunk", "made_up"] {
+        for t in ["chat_delete_all", "transfer_start", "login_code_new", "account_logout", "conv_stored", "mobile_pair", "companion_pair_start", "companion_list", "companion_revoke", "import_chunk", "made_up"] {
             assert_eq!(verdict(Scope::Normal, "control", &ctl(t)), Verdict::Deny, "{t}");
         }
         for c in ["run_shell", "file_read", "read_text", "consent_reply", "start", "set_consent", "list_dir", "__recent", "bridge_forget"] {
@@ -508,7 +509,7 @@ mod tests {
         for c in ["start", "consent_reply", "set_consent", "set_desktop", "set_network", "set_folders", "set_mcp", "apply_update", "bridge_reply", "bridge_forget", "vscode_install"] {
             assert_eq!(verdict(Scope::Full, c, &json!({})), Verdict::Deny, "{c}");
         }
-        for t in ["transfer_start", "account_login", "account_token", "mobile_pair", "hello", ""] {
+        for t in ["transfer_start", "account_login", "account_token", "mobile_pair", "companion_pair_start", "companion_list", "companion_revoke", "hello", ""] {
             assert_eq!(verdict(Scope::Full, "control", &ctl(t)), Verdict::Deny, "{t:?}");
         }
         // A control call with no message type is refused, whatever the scope.
