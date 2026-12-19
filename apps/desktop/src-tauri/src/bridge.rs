@@ -591,4 +591,48 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn company_quota_replies_parse_proto2_closed_and_legacy_shapes() {
+        use c2ly_protocol::{CompanyQuotaError, CompanyQuotaReply, COMPANY_QUOTA_PROTO};
+
+        // Closed reply when company quota is disabled: switch off, no balance fields.
+        let closed: CompanyQuotaReply = serde_json::from_value(json!({
+            "proto": COMPANY_QUOTA_PROTO,
+            "request_id": "cq-off",
+            "allowed": false,
+            "closed": true,
+            "company_quota_unavailable": true
+        })).unwrap();
+        assert_eq!(closed.proto, Some(2));
+        assert_eq!(closed.request_id.as_deref(), Some("cq-off"));
+        assert_eq!(closed.allowed, Some(false));
+        assert_eq!(closed.closed, Some(true));
+        assert_eq!(closed.company_quota_unavailable, Some(true));
+        assert_eq!(closed.balance_micro, None);
+        assert_eq!(closed.available_micro, None);
+
+        // Legacy reply without proto still parses so the client can detect proto < 2.
+        let legacy: CompanyQuotaReply = serde_json::from_value(json!({
+            "allowed": true,
+            "balance_micro": 0
+        })).unwrap();
+        assert_eq!(legacy.proto, None);
+        assert_eq!(legacy.allowed, Some(true));
+
+        // Proto 2 and legacy company_quota_error replies both parse.
+        let err_v2: CompanyQuotaError = serde_json::from_value(json!({
+            "proto": 2,
+            "request_id": "cq-err",
+            "message": "company quota is currently disabled or unavailable"
+        })).unwrap();
+        assert_eq!(err_v2.proto, Some(2));
+        assert_eq!(err_v2.request_id.as_deref(), Some("cq-err"));
+
+        let err_legacy: CompanyQuotaError = serde_json::from_value(json!({
+            "message": "disabled"
+        })).unwrap();
+        assert_eq!(err_legacy.proto, None);
+        assert_eq!(err_legacy.request_id, None);
+    }
 }

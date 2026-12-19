@@ -192,10 +192,12 @@ pub enum ClientMsg {
     LimitResetUse { grant_id: String },
     /// V2-604 3b: the employee's own company quota, read only: balance, what running steps
     /// hold, pending-verification amounts, the latest statement lines and their setting
-    /// (answered with a `ChatEvent` of kind `company_quota`: JSON `{request_id?, allowed,
-    /// balance_micro, available_micro, held_micro, running_held_micro, unknown_micro,
-    /// balance, available, held, unknown, holds, lines, …}`, or kind `company_quota_error`:
-    /// JSON `{request_id?, message}`).
+    /// (answered with a `ChatEvent` of kind `company_quota`: JSON `{proto: 2, request_id?,
+    /// allowed, balance_micro, available_micro, held_micro, running_held_micro, unknown_micro,
+    /// balance, available, held, running_held, unknown, holds, lines, …}` or, when turning off
+    /// while disabled, `{proto: 2, request_id?, allowed: false, closed: true,
+    /// company_quota_unavailable: true}`; or kind `company_quota_error`:
+    /// JSON `{proto: 2, request_id?, message}`).
     CompanyQuotaGet {
         #[serde(
             default,
@@ -206,7 +208,8 @@ pub enum ClientMsg {
     },
     /// Their own setting "allow the company quota" (on by default); off, no new company-quota
     /// calls start (calls that have already started processing still settle). Answered like
-    /// `CompanyQuotaGet` (or `company_quota_error`: JSON `{request_id?, message}`).
+    /// `CompanyQuotaGet` (including a `closed` reply when company quota is disabled and
+    /// `allowed: false`, or `company_quota_error`: JSON `{proto: 2, request_id?, message}`).
     CompanyQuotaSet {
         allowed: bool,
         #[serde(
@@ -1715,14 +1718,65 @@ pub mod crypto {
     }
 }
 
-/// `ChatEvent` kind for a company-quota reply (`{request_id?, allowed, balance_micro, …}`).
+/// Minimum `proto` version required on `company_quota` / `company_quota_error` replies
+/// (R-103: guarantees `request_id` correlation, split holds, and `closed` reply support).
+pub const COMPANY_QUOTA_PROTO: u32 = 2;
+/// `ChatEvent` kind for a company-quota reply (`{proto?, request_id?, allowed, …}`).
 pub const COMPANY_QUOTA_EVENT: &str = "company_quota";
-/// `ChatEvent` kind for a company-quota error (`{request_id?, message}`).
+/// `ChatEvent` kind for a company-quota error (`{proto?, request_id?, message}`).
 pub const COMPANY_QUOTA_ERROR_EVENT: &str = "company_quota_error";
+
+/// Payload of a `ChatEvent` of kind [`COMPANY_QUOTA_EVENT`].
+///
+/// Covers normal snapshots, disabled-mode `closed` replies (no balance fields), and legacy
+/// replies that omit `proto`, `request_id`, or split hold fields.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompanyQuotaReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_none_or_empty",
+        deserialize_with = "deserialize_non_empty_opt"
+    )]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_quota_unavailable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_micro: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_micro: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_micro: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_held_micro: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_micro: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_held: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<serde_json::Value>>,
+}
 
 /// Payload of a `ChatEvent` of kind [`COMPANY_QUOTA_ERROR_EVENT`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompanyQuotaError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<u32>,
     #[serde(
         default,
         skip_serializing_if = "is_none_or_empty",
@@ -1839,49 +1893,64 @@ mod tests {
 
     #[test]
     fn company_quota_error_event_round_trips() {
-        // Non-empty request_id round-trips in both directions.
+        // Proto 2 with non-empty request_id round-trips in both directions.
         let payload = CompanyQuotaError {
+            proto: Some(COMPANY_QUOTA_PROTO),
             request_id: Some("cq-9".into()),
             message: "company quota unavailable".into(),
         };
         let v = serde_json::to_value(&payload).unwrap();
-        assert_eq!(v, json!({ "request_id": "cq-9", "message": "company quota unavailable" }));
+        assert_eq!(v, json!({ "proto": 2, "request_id": "cq-9", "message": "company quota unavailable" }));
         let decoded: CompanyQuotaError = serde_json::from_value(v).unwrap();
         assert_eq!(decoded, payload);
 
-        // Missing key, empty string, and null all deserialize to None and omit request_id on serialize.
+        // Legacy replies without proto (or with proto: null / proto: 1) remain parseable;
+        // missing key, empty string, and null request_id all normalize to None and omit on serialize.
         for wire in [
             json!({ "message": "failed" }),
-            json!({ "request_id": "", "message": "failed" }),
+            json!({ "proto": null, "request_id": "", "message": "failed" }),
             json!({ "request_id": null, "message": "failed" }),
         ] {
             let decoded: CompanyQuotaError = serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(decoded, CompanyQuotaError { request_id: None, message: "failed".into() }, "{wire}");
+            assert_eq!(
+                decoded,
+                CompanyQuotaError { proto: None, request_id: None, message: "failed".into() },
+                "{wire}"
+            );
             assert_eq!(serde_json::to_value(&decoded).unwrap(), json!({ "message": "failed" }));
         }
 
+        // Legacy proto < 2 parses with its numeric proto intact.
+        let legacy_v1: CompanyQuotaError =
+            serde_json::from_value(json!({ "proto": 1, "message": "old err" })).unwrap();
+        assert_eq!(
+            legacy_v1,
+            CompanyQuotaError { proto: Some(1), request_id: None, message: "old err".into() }
+        );
+
         // Serializing None or Some("") omits request_id and round-trips to None.
         for req in [None, Some(String::new())] {
-            let err = CompanyQuotaError { request_id: req, message: "failed".into() };
+            let err = CompanyQuotaError { proto: Some(2), request_id: req, message: "failed".into() };
             let v = serde_json::to_value(&err).unwrap();
-            assert_eq!(v, json!({ "message": "failed" }));
+            assert_eq!(v, json!({ "proto": 2, "message": "failed" }));
             let decoded: CompanyQuotaError = serde_json::from_value(v).unwrap();
-            assert_eq!(decoded, CompanyQuotaError { request_id: None, message: "failed".into() });
+            assert_eq!(decoded, CompanyQuotaError { proto: Some(2), request_id: None, message: "failed".into() });
         }
 
-        // Non-string request_id is rejected.
+        // Non-string request_id and non-integer proto are rejected.
         assert!(serde_json::from_value::<CompanyQuotaError>(json!({ "request_id": 42, "message": "failed" })).is_err());
+        assert!(serde_json::from_value::<CompanyQuotaError>(json!({ "proto": "2", "message": "failed" })).is_err());
 
-        // Round-trip inside ServerMsg::ChatEvent with kind `company_quota_error` (with and without request_id, including server null).
+        // Round-trip inside ServerMsg::ChatEvent with kind `company_quota_error` (with and without proto/request_id, including server null).
         for (raw_text, expected) in [
             (serde_json::to_string(&payload).unwrap(), payload.clone()),
             (
                 json!({ "request_id": null, "message": "no employee" }).to_string(),
-                CompanyQuotaError { request_id: None, message: "no employee".into() },
+                CompanyQuotaError { proto: None, request_id: None, message: "no employee".into() },
             ),
             (
-                serde_json::to_string(&CompanyQuotaError { request_id: None, message: "no employee".into() }).unwrap(),
-                CompanyQuotaError { request_id: None, message: "no employee".into() },
+                serde_json::to_string(&CompanyQuotaError { proto: Some(2), request_id: None, message: "no employee".into() }).unwrap(),
+                CompanyQuotaError { proto: Some(2), request_id: None, message: "no employee".into() },
             ),
         ] {
             let ev = ServerMsg::ChatEvent {
@@ -1898,6 +1967,109 @@ mod tests {
                 }
                 other => panic!("expected ChatEvent, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn company_quota_reply_parses_normal_closed_and_legacy_payloads() {
+        // 1. Proto 2 normal snapshot reply with split holds and request_id.
+        let normal_wire = json!({
+            "proto": 2,
+            "request_id": "cq-10",
+            "allowed": true,
+            "balance_micro": 5_000_000,
+            "available_micro": 4_200_000,
+            "held_micro": 800_000,
+            "running_held_micro": 500_000,
+            "unknown_micro": 300_000,
+            "balance": "5.00 €",
+            "available": "4.20 €",
+            "held": "0.80 €",
+            "running_held": "0.50 €",
+            "unknown": "0.30 €",
+            "holds": [{ "reference": "job-1", "amount": 500_000, "spent": 100_000 }],
+            "lines": [{ "kind": "grant", "delta": 5_000_000 }]
+        });
+        let normal: CompanyQuotaReply = serde_json::from_value(normal_wire.clone()).unwrap();
+        assert_eq!(normal.proto, Some(2));
+        assert_eq!(normal.request_id.as_deref(), Some("cq-10"));
+        assert_eq!(normal.allowed, Some(true));
+        assert_eq!(normal.closed, None);
+        assert_eq!(normal.company_quota_unavailable, None);
+        assert_eq!(normal.balance_micro, Some(5_000_000));
+        assert_eq!(normal.running_held_micro, Some(500_000));
+        assert_eq!(normal.unknown_micro, Some(300_000));
+        assert_eq!(serde_json::to_value(&normal).unwrap(), normal_wire);
+
+        // 2. Proto 2 disabled-mode closed reply without balance fields.
+        let closed_wire = json!({
+            "proto": 2,
+            "request_id": "cq-off",
+            "allowed": false,
+            "closed": true,
+            "company_quota_unavailable": true
+        });
+        let closed: CompanyQuotaReply = serde_json::from_value(closed_wire.clone()).unwrap();
+        assert_eq!(closed.proto, Some(2));
+        assert_eq!(closed.request_id.as_deref(), Some("cq-off"));
+        assert_eq!(closed.allowed, Some(false));
+        assert_eq!(closed.closed, Some(true));
+        assert_eq!(closed.company_quota_unavailable, Some(true));
+        assert_eq!(closed.balance_micro, None);
+        assert_eq!(closed.available_micro, None);
+        assert_eq!(closed.held_micro, None);
+        assert_eq!(closed.running_held_micro, None);
+        assert_eq!(closed.unknown_micro, None);
+        assert_eq!(closed.balance, None);
+        assert_eq!(closed.holds, None);
+        assert_eq!(closed.lines, None);
+        assert_eq!(serde_json::to_value(&closed).unwrap(), closed_wire);
+
+        // 3. Legacy reply without proto, request_id, closed, or split hold fields still parses.
+        let legacy_wire = json!({
+            "allowed": true,
+            "balance_micro": 1_000_000,
+            "available_micro": 1_000_000,
+            "held_micro": 0,
+            "balance": "1.00 €",
+            "available": "1.00 €",
+            "held": "0.00 €",
+            "holds": [],
+            "lines": []
+        });
+        let legacy: CompanyQuotaReply = serde_json::from_value(legacy_wire).unwrap();
+        assert_eq!(legacy.proto, None);
+        assert_eq!(legacy.request_id, None);
+        assert_eq!(legacy.allowed, Some(true));
+        assert_eq!(legacy.closed, None);
+        assert_eq!(legacy.balance_micro, Some(1_000_000));
+        assert_eq!(legacy.running_held_micro, None);
+        assert_eq!(legacy.unknown_micro, None);
+
+        // 4. Legacy proto: 1 reply and empty/null request_id normalization.
+        let legacy_v1: CompanyQuotaReply = serde_json::from_value(json!({
+            "proto": 1,
+            "request_id": "",
+            "allowed": false
+        })).unwrap();
+        assert_eq!(legacy_v1.proto, Some(1));
+        assert_eq!(legacy_v1.request_id, None);
+        assert_eq!(legacy_v1.allowed, Some(false));
+
+        // 5. Round-trip closed reply inside ServerMsg::ChatEvent.
+        let ev = ServerMsg::ChatEvent {
+            session: String::new(),
+            kind: COMPANY_QUOTA_EVENT.into(),
+            text: serde_json::to_string(&closed).unwrap(),
+        };
+        match decode::<ServerMsg>(&encode(&ev).unwrap()).unwrap() {
+            ServerMsg::ChatEvent { session, kind, text } => {
+                assert!(session.is_empty());
+                assert_eq!(kind, COMPANY_QUOTA_EVENT);
+                let parsed: CompanyQuotaReply = serde_json::from_str(&text).unwrap();
+                assert_eq!(parsed, closed);
+            }
+            other => panic!("expected ChatEvent, got {other:?}"),
         }
     }
 }

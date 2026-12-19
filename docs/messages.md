@@ -87,8 +87,8 @@
 | `redeem_month` | — | `card_result`：用一个积分换下一个月 |
 | `limit_resets` | `fresh` | `limit_resets`：Anthropic 赠送的限额重置次数 |
 | `limit_reset_use` | `grant_id` | `limit_resets`（带 `used`） |
-| `company_quota_get` | `request_id?` | `company_quota`：`{request_id?, allowed, balance_micro, available_micro, held_micro, running_held_micro, unknown_micro, balance, available, held, unknown, holds, lines}`（只读，查看本人的公司额度、运行中占用、待核对和最近明细；`request_id` 缺省、`null` 或空串一律视同未提供并在序列化时省略，非空时原样带回）；失败时回 `company_quota_error`：`{request_id?, message}`（无 `request_id` 时省略，读取兼容 `null` 和空串） |
-| `company_quota_set` | `allowed, request_id?` | `company_quota`（开关本人「允许用公司额度」设置；关闭后不再开始新的公司额度调用，已开始处理的调用仍会结算；`request_id` 规则同上）；失败时回 `company_quota_error`：`{request_id?, message}` |
+| `company_quota_get` | `request_id?` | `company_quota`：`{proto: 2, request_id?, allowed, balance_micro, available_micro, held_micro, running_held_micro, unknown_micro, balance, available, held, running_held, unknown, holds, lines}`（只读，查看本人的公司额度、运行中占用、待核对和最近明细；`request_id` 缺省、`null` 或空串一律视同未提供并在序列化时省略，非空时原样带回）；失败时回 `company_quota_error`：`{proto: 2, request_id?, message}`（无 `request_id` 时省略，读取兼容 `null` 和空串；客户端要求 `proto >= 2`） |
+| `company_quota_set` | `allowed, request_id?` | `company_quota`（开关本人「允许用公司额度」设置；关闭后不再开始新的公司额度调用，已开始处理的调用仍会结算；若服务器已禁用公司额度且请求 `allowed: false`，返回 `{proto: 2, request_id?, allowed: false, closed: true, company_quota_unavailable: true}`，不带余额字段；`request_id` 规则同上）；失败时回 `company_quota_error`：`{proto: 2, request_id?, message}` |
 | `shop_get` / `shop_order` | `plan, note` | `shop` |
 | `transfer_start` | — | `transfer_code {code, text}`：把账号搬到新电脑用的加入码，新电脑登录后这台被停用 |
 | `mobile_pair` | — | `mobile_pair`：手机配对码 |

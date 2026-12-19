@@ -5,7 +5,7 @@
 // Loaded after app.js and uses its helpers. Globals here start with sub/tk/billing.
 let subState = null, subBusy = false, subNote = "", subNoteErr = false;
 let tkList = null, tkThread = null, tkBusy = false, tkErr = "", tkNew = false;
-let cqState = null, cqPending = false, cqBusy = false, cqErr = "", cqUnsupported = false, cqTimer = null;
+let cqState = null, cqPending = false, cqBusy = false, cqErr = "", cqUnsupported = false, cqOldServer = false, cqTimer = null;
 let cqReqId = "", cqReqSeq = 0, cqEverAnswered = false;
 const tkDraft = { subject: "", text: "", reply: "" };
 
@@ -193,13 +193,24 @@ function cqNextReqId() {
 function cqReplyReqId(v) {
   return (v && typeof v.request_id === "string" && v.request_id) ? v.request_id : null;
 }
+function cqProto(v) {
+  return (v && typeof v.proto === "number" && Number.isFinite(v.proto)) ? v.proto : 0;
+}
 function cqHasNum(v) {
   return typeof v === "number" && Number.isFinite(v);
 }
 function cqForget() {
   cqClearTimer();
-  cqState = null; cqPending = false; cqBusy = false; cqErr = ""; cqUnsupported = false;
+  cqState = null; cqPending = false; cqBusy = false; cqErr = ""; cqUnsupported = false; cqOldServer = false;
   cqReqId = ""; cqEverAnswered = false;
+}
+function cqFailOldServer() {
+  cqClearTimer();
+  cqReqId = "";
+  cqPending = false; cqBusy = false;
+  cqState = null; cqUnsupported = false; cqOldServer = true;
+  cqErr = "";
+  cqRedraw();
 }
 function cqRedraw() {
   if (settingsOpen && currentTab === "company_quota") renderSettings();
@@ -209,7 +220,7 @@ function cqRefresh() {
   cqClearTimer();
   const reqId = cqNextReqId();
   cqReqId = reqId;
-  cqPending = true; cqBusy = false; cqErr = ""; cqUnsupported = false;
+  cqPending = true; cqBusy = false; cqErr = ""; cqUnsupported = false; cqOldServer = false;
   const initial = !cqEverAnswered && !cqState;
   cqTimer = setTimeout(() => {
     if (cqReqId !== reqId) return;
@@ -233,7 +244,7 @@ function cqSetAllowed(allowed) {
   cqClearTimer();
   const reqId = cqNextReqId();
   cqReqId = reqId;
-  cqPending = true; cqBusy = true; cqErr = "";
+  cqPending = true; cqBusy = true; cqErr = ""; cqOldServer = false;
   cqRedraw();
   cqTimer = setTimeout(() => {
     if (cqReqId !== reqId) return;
@@ -252,21 +263,21 @@ function cqSetAllowed(allowed) {
     cqRedraw();
   });
 }
-// Match replies strictly by our active non-empty request_id (missing, null, and "" all
-// normalize to null, matching c2ly-protocol's Option<String>). Never treat an unnumbered
-// reply as the result of a pending request—in particular, never mistake an unnumbered
-// reply (e.g. from an older server or an unnumbered bridge request) for the result of the
-// latest company_quota_set write. Against an older server that does not echo request_id,
-// the initial read ignores unnumbered replies and times out to cqUnsupported ("本服务器未开放").
+// Require proto >= 2 (R-103) and correlate replies strictly by our active non-empty request_id
+// (missing, null, and "" all normalize to null, matching c2ly-protocol's Option<String>).
+// While a request is waiting, any company_quota / company_quota_error reply without proto or
+// with proto < 2 immediately ends waiting with cqOldServer instead of timing out.
 function onCompanyQuota(text) {
   let v = null;
   try { v = JSON.parse(text); } catch {}
-  if (!v || typeof v !== "object") return;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return;
+  if (!cqPending || !cqReqId) return;
+  if (cqProto(v) < 2) { cqFailOldServer(); return; }
   const rid = cqReplyReqId(v);
-  if (!cqPending || !cqReqId || !rid || rid !== cqReqId) return;
+  if (!rid || rid !== cqReqId) return;
   cqClearTimer();
   cqReqId = "";
-  cqPending = false; cqBusy = false; cqUnsupported = false; cqEverAnswered = true;
+  cqPending = false; cqBusy = false; cqUnsupported = false; cqOldServer = false; cqEverAnswered = true;
   cqErr = "";
   cqState = v;
   cqRedraw();
@@ -274,12 +285,14 @@ function onCompanyQuota(text) {
 function onCompanyQuotaError(text) {
   let v = null;
   try { v = JSON.parse(text); } catch {}
-  if (!v || typeof v !== "object") return;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return;
+  if (!cqPending || !cqReqId) return;
+  if (cqProto(v) < 2) { cqFailOldServer(); return; }
   const rid = cqReplyReqId(v);
-  if (!cqPending || !cqReqId || !rid || rid !== cqReqId) return;
+  if (!rid || rid !== cqReqId) return;
   cqClearTimer();
   cqReqId = "";
-  cqPending = false; cqBusy = false; cqEverAnswered = true;
+  cqPending = false; cqBusy = false; cqOldServer = false; cqEverAnswered = true;
   const msg = typeof v.message === "string" ? v.message : "";
   if (/not enabled|not supported|disabled/i.test(msg)) {
     cqState = null; cqUnsupported = true; cqErr = "";
@@ -312,8 +325,18 @@ function cqCell(tag, text, cls) {
   return c;
 }
 
+function cqSwitchRow(allowed) {
+  const ctl = el("div", "cqctl", "");
+  const badge = el("span", "hint" + (allowed ? " status-ok" : ""), "");
+  badge.textContent = cqBusy ? t("set.saving") : t(allowed ? "cq.allowedOn" : "cq.allowedOff");
+  const sw = check(allowed, (v) => cqSetAllowed(v));
+  sw.disabled = cqBusy || !online;
+  ctl.append(badge, sw);
+  return row(t("cq.allow"), t(allowed ? "cq.allowOnD" : "cq.allowOffD"), ctl);
+}
+
 function companyQuotaTab(p) {
-  if (!cqState && online && !cqUnsupported && !cqPending && !cqErr) cqRefresh();
+  if (!cqState && online && !cqUnsupported && !cqOldServer && !cqPending && !cqErr) cqRefresh();
   const head = el("div", "cqhead", "");
   head.appendChild(heading("cq.title"));
   const ref = el("button", "ghost small", "");
@@ -328,6 +351,7 @@ function companyQuotaTab(p) {
   }
   if (!cqState) {
     if (!online) { p.appendChild(el("p", "hint", escHtml(t("cq.offline")))); return; }
+    if (cqOldServer) { p.appendChild(el("p", "hint", escHtml(t("cq.oldServer")))); return; }
     if (cqUnsupported) { p.appendChild(el("p", "hint", escHtml(t("cq.notEnabled")))); return; }
     if (cqPending) p.appendChild(el("p", "hint", escHtml(t("cq.loading"))));
     return;
@@ -336,6 +360,12 @@ function companyQuotaTab(p) {
   const s = cqState;
   if (s.enabled === false) {
     p.appendChild(el("p", "hint", escHtml(t("cq.notEnabled"))));
+    return;
+  }
+  const isClosed = s.closed === true;
+  if (isClosed || s.company_quota_unavailable === true) {
+    p.appendChild(cqSwitchRow(isClosed ? false : s.allowed !== false));
+    p.appendChild(el("p", "hint", escHtml(t("cq.unavailable"))));
     return;
   }
   const balMicro = cqHasNum(s.balance_micro) ? s.balance_micro : 0;
@@ -363,14 +393,7 @@ function companyQuotaTab(p) {
     p.appendChild(el("p", "hint", escHtml(t("cq.zeroBalance"))));
   }
 
-  const allowed = s.allowed !== false;
-  const ctl = el("div", "cqctl", "");
-  const badge = el("span", "hint" + (allowed ? " status-ok" : ""), "");
-  badge.textContent = cqBusy ? t("set.saving") : t(allowed ? "cq.allowedOn" : "cq.allowedOff");
-  const sw = check(allowed, (v) => cqSetAllowed(v));
-  sw.disabled = cqBusy || !online;
-  ctl.append(badge, sw);
-  p.appendChild(row(t("cq.allow"), t(allowed ? "cq.allowOnD" : "cq.allowOffD"), ctl));
+  p.appendChild(cqSwitchRow(s.allowed !== false));
 
   const val = (txt, cls) => { const b = el("b", "cqval" + (cls ? " " + cls : ""), ""); b.textContent = txt; return b; };
   p.appendChild(row(t("cq.balance"), t("cq.balanceD"), val(balText)));
