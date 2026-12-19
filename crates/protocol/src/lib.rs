@@ -27,6 +27,17 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+fn is_none_or_empty(s: &Option<String>) -> bool {
+    s.as_deref().map_or(true, str::is_empty)
+}
+
+fn deserialize_non_empty_opt<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|s| !s.is_empty()))
+}
+
 /// Control-plane frames the client sends. M4 login is a challenge/response:
 /// `Hello` (identity + optional invite) → server `Challenge` → client `Proof`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,18 +195,26 @@ pub enum ClientMsg {
     /// (answered with a `ChatEvent` of kind `company_quota`: JSON `{request_id?, allowed,
     /// balance_micro, available_micro, held_micro, running_held_micro, unknown_micro,
     /// balance, available, held, unknown, holds, lines, …}`, or kind `company_quota_error`:
-    /// JSON `{request_id, message}`).
+    /// JSON `{request_id?, message}`).
     CompanyQuotaGet {
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        request_id: String,
+        #[serde(
+            default,
+            skip_serializing_if = "is_none_or_empty",
+            deserialize_with = "deserialize_non_empty_opt"
+        )]
+        request_id: Option<String>,
     },
     /// Their own setting "allow the company quota" (on by default); off, no new company-quota
-    /// calls start (calls already sent still settle). Answered like `CompanyQuotaGet` (or
-    /// `company_quota_error`: JSON `{request_id, message}`).
+    /// calls start (calls that have already started processing still settle). Answered like
+    /// `CompanyQuotaGet` (or `company_quota_error`: JSON `{request_id?, message}`).
     CompanyQuotaSet {
         allowed: bool,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        request_id: String,
+        #[serde(
+            default,
+            skip_serializing_if = "is_none_or_empty",
+            deserialize_with = "deserialize_non_empty_opt"
+        )]
+        request_id: Option<String>,
     },
     /// A backup of the employee's own conversations for this computer: sent back as
     /// `ChatEvent`s of kind `lbackup_chunk`, JSON {name, seq, data (base64), last, size},
@@ -1698,14 +1717,18 @@ pub mod crypto {
 
 /// `ChatEvent` kind for a company-quota reply (`{request_id?, allowed, balance_micro, …}`).
 pub const COMPANY_QUOTA_EVENT: &str = "company_quota";
-/// `ChatEvent` kind for a company-quota error (`{request_id, message}`).
+/// `ChatEvent` kind for a company-quota error (`{request_id?, message}`).
 pub const COMPANY_QUOTA_ERROR_EVENT: &str = "company_quota_error";
 
 /// Payload of a `ChatEvent` of kind [`COMPANY_QUOTA_ERROR_EVENT`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompanyQuotaError {
-    #[serde(default)]
-    pub request_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "is_none_or_empty",
+        deserialize_with = "deserialize_non_empty_opt"
+    )]
+    pub request_id: Option<String>,
     pub message: String,
 }
 
@@ -1716,61 +1739,109 @@ mod tests {
 
     #[test]
     fn company_quota_msgs_serialize_and_deserialize() {
-        // Legacy wire format without request_id stays compatible in both directions.
-        let get_plain = ClientMsg::CompanyQuotaGet { request_id: String::new() };
-        let v = serde_json::to_value(&get_plain).unwrap();
-        assert_eq!(v, json!({ "t": "company_quota_get" }));
-        match decode::<ClientMsg>(&encode(&get_plain).unwrap()).unwrap() {
-            ClientMsg::CompanyQuotaGet { request_id } => assert!(request_id.is_empty()),
-            other => panic!("expected CompanyQuotaGet, got {other:?}"),
-        }
-        match serde_json::from_value::<ClientMsg>(json!({ "t": "company_quota_get" })).unwrap() {
-            ClientMsg::CompanyQuotaGet { request_id } => assert!(request_id.is_empty()),
-            other => panic!("expected CompanyQuotaGet, got {other:?}"),
+        // Missing key, empty string, and null all deserialize to None and omit request_id when re-serialized.
+        for wire in [
+            json!({ "t": "company_quota_get" }),
+            json!({ "t": "company_quota_get", "request_id": "" }),
+            json!({ "t": "company_quota_get", "request_id": null }),
+        ] {
+            let decoded: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
+            match &decoded {
+                ClientMsg::CompanyQuotaGet { request_id } => assert_eq!(request_id, &None, "{wire}"),
+                other => panic!("expected CompanyQuotaGet, got {other:?}"),
+            }
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), json!({ "t": "company_quota_get" }));
         }
 
-        // With request_id present.
-        let get_req = ClientMsg::CompanyQuotaGet { request_id: "cq-1".into() };
+        // Serializing None or Some("") omits request_id and round-trips to None.
+        for req in [None, Some(String::new())] {
+            let msg = ClientMsg::CompanyQuotaGet { request_id: req };
+            assert_eq!(serde_json::to_value(&msg).unwrap(), json!({ "t": "company_quota_get" }));
+            match decode::<ClientMsg>(&encode(&msg).unwrap()).unwrap() {
+                ClientMsg::CompanyQuotaGet { request_id } => assert_eq!(request_id, None),
+                other => panic!("expected CompanyQuotaGet, got {other:?}"),
+            }
+        }
+
+        // Non-empty request_id round-trips in both directions.
+        let get_req = ClientMsg::CompanyQuotaGet { request_id: Some("cq-1".into()) };
         let v = serde_json::to_value(&get_req).unwrap();
         assert_eq!(v, json!({ "t": "company_quota_get", "request_id": "cq-1" }));
         match decode::<ClientMsg>(&encode(&get_req).unwrap()).unwrap() {
-            ClientMsg::CompanyQuotaGet { request_id } => assert_eq!(request_id, "cq-1"),
+            ClientMsg::CompanyQuotaGet { request_id } => assert_eq!(request_id.as_deref(), Some("cq-1")),
+            other => panic!("expected CompanyQuotaGet, got {other:?}"),
+        }
+        match serde_json::from_value::<ClientMsg>(v).unwrap() {
+            ClientMsg::CompanyQuotaGet { request_id } => assert_eq!(request_id.as_deref(), Some("cq-1")),
             other => panic!("expected CompanyQuotaGet, got {other:?}"),
         }
 
         for allowed in [true, false] {
-            let set_plain = ClientMsg::CompanyQuotaSet { allowed, request_id: String::new() };
-            let v = serde_json::to_value(&set_plain).unwrap();
-            assert_eq!(v, json!({ "t": "company_quota_set", "allowed": allowed }));
-            match decode::<ClientMsg>(&encode(&set_plain).unwrap()).unwrap() {
-                ClientMsg::CompanyQuotaSet { allowed: got, request_id } => {
-                    assert_eq!(got, allowed);
-                    assert!(request_id.is_empty());
+            for wire in [
+                json!({ "t": "company_quota_set", "allowed": allowed }),
+                json!({ "t": "company_quota_set", "allowed": allowed, "request_id": "" }),
+                json!({ "t": "company_quota_set", "allowed": allowed, "request_id": null }),
+            ] {
+                let decoded: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
+                match &decoded {
+                    ClientMsg::CompanyQuotaSet { allowed: got, request_id } => {
+                        assert_eq!(*got, allowed);
+                        assert_eq!(request_id, &None, "{wire}");
+                    }
+                    other => panic!("expected CompanyQuotaSet, got {other:?}"),
                 }
-                other => panic!("expected CompanyQuotaSet, got {other:?}"),
+                assert_eq!(
+                    serde_json::to_value(&decoded).unwrap(),
+                    json!({ "t": "company_quota_set", "allowed": allowed }),
+                );
             }
 
-            let set_req = ClientMsg::CompanyQuotaSet { allowed, request_id: "cq-2".into() };
+            for req in [None, Some(String::new())] {
+                let msg = ClientMsg::CompanyQuotaSet { allowed, request_id: req };
+                assert_eq!(
+                    serde_json::to_value(&msg).unwrap(),
+                    json!({ "t": "company_quota_set", "allowed": allowed }),
+                );
+                match decode::<ClientMsg>(&encode(&msg).unwrap()).unwrap() {
+                    ClientMsg::CompanyQuotaSet { allowed: got, request_id } => {
+                        assert_eq!(got, allowed);
+                        assert_eq!(request_id, None);
+                    }
+                    other => panic!("expected CompanyQuotaSet, got {other:?}"),
+                }
+            }
+
+            let set_req = ClientMsg::CompanyQuotaSet { allowed, request_id: Some("cq-2".into()) };
             let v = serde_json::to_value(&set_req).unwrap();
             assert_eq!(v, json!({ "t": "company_quota_set", "allowed": allowed, "request_id": "cq-2" }));
             match decode::<ClientMsg>(&encode(&set_req).unwrap()).unwrap() {
                 ClientMsg::CompanyQuotaSet { allowed: got, request_id } => {
                     assert_eq!(got, allowed);
-                    assert_eq!(request_id, "cq-2");
+                    assert_eq!(request_id.as_deref(), Some("cq-2"));
+                }
+                other => panic!("expected CompanyQuotaSet, got {other:?}"),
+            }
+            match serde_json::from_value::<ClientMsg>(v).unwrap() {
+                ClientMsg::CompanyQuotaSet { allowed: got, request_id } => {
+                    assert_eq!(got, allowed);
+                    assert_eq!(request_id.as_deref(), Some("cq-2"));
                 }
                 other => panic!("expected CompanyQuotaSet, got {other:?}"),
             }
         }
 
-        // `allowed` is required for CompanyQuotaSet.
+        // `allowed` is required for CompanyQuotaSet; non-string request_id is rejected.
         assert!(serde_json::from_value::<ClientMsg>(json!({ "t": "company_quota_set" })).is_err());
         assert!(serde_json::from_value::<ClientMsg>(json!({ "t": "company_quota_set", "request_id": "cq-3" })).is_err());
+        assert!(serde_json::from_value::<ClientMsg>(json!({ "t": "company_quota_get", "request_id": 123 })).is_err());
+        assert!(serde_json::from_value::<ClientMsg>(json!({ "t": "company_quota_set", "allowed": true, "request_id": 123 })).is_err());
     }
 
     #[test]
     fn company_quota_error_event_round_trips() {
+        // Non-empty request_id round-trips in both directions.
         let payload = CompanyQuotaError {
-            request_id: "cq-9".into(),
+            request_id: Some("cq-9".into()),
             message: "company quota unavailable".into(),
         };
         let v = serde_json::to_value(&payload).unwrap();
@@ -1778,24 +1849,55 @@ mod tests {
         let decoded: CompanyQuotaError = serde_json::from_value(v).unwrap();
         assert_eq!(decoded, payload);
 
-        // Missing request_id defaults to empty string.
-        let legacy: CompanyQuotaError = serde_json::from_value(json!({ "message": "failed" })).unwrap();
-        assert_eq!(legacy, CompanyQuotaError { request_id: String::new(), message: "failed".into() });
+        // Missing key, empty string, and null all deserialize to None and omit request_id on serialize.
+        for wire in [
+            json!({ "message": "failed" }),
+            json!({ "request_id": "", "message": "failed" }),
+            json!({ "request_id": null, "message": "failed" }),
+        ] {
+            let decoded: CompanyQuotaError = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(decoded, CompanyQuotaError { request_id: None, message: "failed".into() }, "{wire}");
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), json!({ "message": "failed" }));
+        }
 
-        // Round-trip inside ServerMsg::ChatEvent with kind `company_quota_error`.
-        let ev = ServerMsg::ChatEvent {
-            session: String::new(),
-            kind: COMPANY_QUOTA_ERROR_EVENT.into(),
-            text: serde_json::to_string(&payload).unwrap(),
-        };
-        match decode::<ServerMsg>(&encode(&ev).unwrap()).unwrap() {
-            ServerMsg::ChatEvent { session, kind, text } => {
-                assert!(session.is_empty());
-                assert_eq!(kind, "company_quota_error");
-                let parsed: CompanyQuotaError = serde_json::from_str(&text).unwrap();
-                assert_eq!(parsed, payload);
+        // Serializing None or Some("") omits request_id and round-trips to None.
+        for req in [None, Some(String::new())] {
+            let err = CompanyQuotaError { request_id: req, message: "failed".into() };
+            let v = serde_json::to_value(&err).unwrap();
+            assert_eq!(v, json!({ "message": "failed" }));
+            let decoded: CompanyQuotaError = serde_json::from_value(v).unwrap();
+            assert_eq!(decoded, CompanyQuotaError { request_id: None, message: "failed".into() });
+        }
+
+        // Non-string request_id is rejected.
+        assert!(serde_json::from_value::<CompanyQuotaError>(json!({ "request_id": 42, "message": "failed" })).is_err());
+
+        // Round-trip inside ServerMsg::ChatEvent with kind `company_quota_error` (with and without request_id, including server null).
+        for (raw_text, expected) in [
+            (serde_json::to_string(&payload).unwrap(), payload.clone()),
+            (
+                json!({ "request_id": null, "message": "no employee" }).to_string(),
+                CompanyQuotaError { request_id: None, message: "no employee".into() },
+            ),
+            (
+                serde_json::to_string(&CompanyQuotaError { request_id: None, message: "no employee".into() }).unwrap(),
+                CompanyQuotaError { request_id: None, message: "no employee".into() },
+            ),
+        ] {
+            let ev = ServerMsg::ChatEvent {
+                session: String::new(),
+                kind: COMPANY_QUOTA_ERROR_EVENT.into(),
+                text: raw_text,
+            };
+            match decode::<ServerMsg>(&encode(&ev).unwrap()).unwrap() {
+                ServerMsg::ChatEvent { session, kind, text } => {
+                    assert!(session.is_empty());
+                    assert_eq!(kind, "company_quota_error");
+                    let parsed: CompanyQuotaError = serde_json::from_str(&text).unwrap();
+                    assert_eq!(parsed, expected);
+                }
+                other => panic!("expected ChatEvent, got {other:?}"),
             }
-            other => panic!("expected ChatEvent, got {other:?}"),
         }
     }
 }

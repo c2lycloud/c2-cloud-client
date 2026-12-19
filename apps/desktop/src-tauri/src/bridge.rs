@@ -559,4 +559,36 @@ mod tests {
         assert!(program_of(&key).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn company_quota_control_accepts_optional_request_id() {
+        use c2ly_protocol::ClientMsg;
+        for (raw, expected) in [
+            (json!({ "t": "company_quota_get" }), None),
+            (json!({ "t": "company_quota_get", "request_id": "" }), None),
+            (json!({ "t": "company_quota_get", "request_id": null }), None),
+            (json!({ "t": "company_quota_get", "request_id": "cq-1" }), Some("cq-1")),
+        ] {
+            assert_eq!(verdict(Scope::Normal, "control", &json!({ "msg": raw })), Verdict::Allow);
+            match serde_json::from_value::<ClientMsg>(raw).unwrap() {
+                ClientMsg::CompanyQuotaGet { request_id } => assert_eq!(request_id.as_deref(), expected),
+                other => panic!("expected CompanyQuotaGet, got {other:?}"),
+            }
+        }
+        for (raw, expected) in [
+            (json!({ "t": "company_quota_set", "allowed": false }), None),
+            (json!({ "t": "company_quota_set", "allowed": false, "request_id": "" }), None),
+            (json!({ "t": "company_quota_set", "allowed": false, "request_id": null }), None),
+            (json!({ "t": "company_quota_set", "allowed": false, "request_id": "cq-2" }), Some("cq-2")),
+        ] {
+            assert!(matches!(verdict(Scope::Normal, "control", &json!({ "msg": raw })), Verdict::Ask(_)));
+            match serde_json::from_value::<ClientMsg>(raw).unwrap() {
+                ClientMsg::CompanyQuotaSet { allowed, request_id } => {
+                    assert!(!allowed);
+                    assert_eq!(request_id.as_deref(), expected);
+                }
+                other => panic!("expected CompanyQuotaSet, got {other:?}"),
+            }
+        }
+    }
 }

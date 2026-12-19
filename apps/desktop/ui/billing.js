@@ -190,6 +190,9 @@ function cqNextReqId() {
   cqReqSeq += 1;
   return "cq-" + Date.now().toString(36) + "-" + cqReqSeq;
 }
+function cqReplyReqId(v) {
+  return (v && typeof v.request_id === "string" && v.request_id) ? v.request_id : null;
+}
 function cqHasNum(v) {
   return typeof v === "number" && Number.isFinite(v);
 }
@@ -249,12 +252,18 @@ function cqSetAllowed(allowed) {
     cqRedraw();
   });
 }
+// Match replies strictly by our active non-empty request_id (missing, null, and "" all
+// normalize to null, matching c2ly-protocol's Option<String>). Never treat an unnumbered
+// reply as the result of a pending request—in particular, never mistake an unnumbered
+// reply (e.g. from an older server or an unnumbered bridge request) for the result of the
+// latest company_quota_set write. Against an older server that does not echo request_id,
+// the initial read ignores unnumbered replies and times out to cqUnsupported ("本服务器未开放").
 function onCompanyQuota(text) {
   let v = null;
   try { v = JSON.parse(text); } catch {}
   if (!v || typeof v !== "object") return;
-  const rid = typeof v.request_id === "string" ? v.request_id : "";
-  if (!cqPending || !cqReqId || rid !== cqReqId) return;
+  const rid = cqReplyReqId(v);
+  if (!cqPending || !cqReqId || !rid || rid !== cqReqId) return;
   cqClearTimer();
   cqReqId = "";
   cqPending = false; cqBusy = false; cqUnsupported = false; cqEverAnswered = true;
@@ -266,8 +275,8 @@ function onCompanyQuotaError(text) {
   let v = null;
   try { v = JSON.parse(text); } catch {}
   if (!v || typeof v !== "object") return;
-  const rid = typeof v.request_id === "string" ? v.request_id : "";
-  if (!cqPending || !cqReqId || rid !== cqReqId) return;
+  const rid = cqReplyReqId(v);
+  if (!cqPending || !cqReqId || !rid || rid !== cqReqId) return;
   cqClearTimer();
   cqReqId = "";
   cqPending = false; cqBusy = false; cqEverAnswered = true;
