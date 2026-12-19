@@ -5,14 +5,19 @@
 // Loaded after app.js and uses its helpers. Globals here start with sub/tk/billing.
 let subState = null, subBusy = false, subNote = "", subNoteErr = false;
 let tkList = null, tkThread = null, tkBusy = false, tkErr = "", tkNew = false;
-let cqState = null, cqPending = false, cqBusy = false, cqErr = "", cqUnsupported = false, cqOldServer = false, cqTimer = null;
-let cqReqId = "", cqReqSeq = 0, cqEverAnswered = false;
+let cqState = null, cqPending = false, cqBusy = false, cqOp = "", cqTargetAllowed = null;
+let cqErr = "", cqUnsupported = false, cqUnavailable = false, cqOldServer = false, cqNoReply = false;
+let cqNegotiated = false, cqAuthUncertain = false, cqNeedsConfirmRead = false, cqRendering = false;
+let cqTimer = null, cqReqId = "", cqReqSeq = 0, cqEverAnswered = false;
 const tkDraft = { subject: "", text: "", reply: "" };
 
 function billingOnline() {
   invoke("control", { msg: { t: "sub_get" } }).catch(() => {});
   invoke("control", { msg: { t: "ticket_list" } }).catch(() => {});
-  if (settingsOpen && currentTab === "company_quota") cqRefresh();
+  cqOnOnline();
+}
+function billingOffline() {
+  cqOnOffline();
 }
 // Another account: nothing of the one before stays on screen.
 function billingForget() {
@@ -201,85 +206,218 @@ function cqHasNum(v) {
 }
 function cqForget() {
   cqClearTimer();
-  cqState = null; cqPending = false; cqBusy = false; cqErr = ""; cqUnsupported = false; cqOldServer = false;
+  cqState = null; cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
+  cqErr = ""; cqUnsupported = false; cqUnavailable = false; cqOldServer = false; cqNoReply = false;
+  cqNegotiated = false; cqAuthUncertain = false; cqNeedsConfirmRead = false;
   cqReqId = ""; cqEverAnswered = false;
 }
 function cqFailOldServer() {
   cqClearTimer();
   cqReqId = "";
-  cqPending = false; cqBusy = false;
-  cqState = null; cqUnsupported = false; cqOldServer = true;
+  cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
+  cqState = null; cqUnsupported = false; cqUnavailable = false; cqNoReply = false; cqOldServer = true;
+  cqNegotiated = false; cqAuthUncertain = false; cqNeedsConfirmRead = false;
   cqErr = "";
   cqRedraw();
 }
 function cqRedraw() {
-  if (settingsOpen && currentTab === "company_quota") renderSettings();
+  if (!cqRendering && settingsOpen && currentTab === "company_quota") renderSettings();
 }
-function cqRefresh() {
-  if (!online || cqBusy) return;
+function cqResolvedAllowed(v) {
+  if (!v || typeof v !== "object") return null;
+  if (v.closed === true) return v.allowed === true ? null : false;
+  if (typeof v.allowed === "boolean") return v.allowed;
+  return null;
+}
+function cqIsUnavailableState() {
+  return !!(cqUnavailable || (cqState && (cqState.closed === true || cqState.company_quota_unavailable === true)));
+}
+function cqMarkWriteUnknownAndReread(errMsg, dropNegotiated) {
+  cqClearTimer();
+  cqReqId = "";
+  cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
+  if (dropNegotiated) cqNegotiated = false;
+  cqAuthUncertain = true;
+  cqErr = errMsg;
+  if (online) {
+    cqNeedsConfirmRead = false;
+    cqRefresh({ keepErr: true });
+  } else {
+    cqNeedsConfirmRead = true;
+    cqRedraw();
+  }
+}
+function cqOnOffline() {
+  const wasWrite = cqPending && cqOp === "set";
+  const wasRead = cqPending && cqOp === "get";
+  const hadNegotiated = cqNegotiated;
+  cqNegotiated = false;
+  if (wasWrite) {
+    cqClearTimer();
+    cqReqId = "";
+    cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
+    cqAuthUncertain = true;
+    cqNeedsConfirmRead = true;
+    cqErr = t("cq.writeUnknown");
+  } else if (wasRead) {
+    cqClearTimer();
+    cqReqId = "";
+    cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
+  }
+  if (wasWrite || wasRead || hadNegotiated) cqRedraw();
+}
+function cqOnOnline() {
+  const wasWrite = cqPending && cqOp === "set";
+  const wasRead = cqPending && cqOp === "get";
+  cqNegotiated = false;
+  if (wasWrite) {
+    cqClearTimer();
+    cqReqId = "";
+    cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
+    cqAuthUncertain = true;
+    cqNeedsConfirmRead = true;
+    cqErr = t("cq.writeUnknown");
+  } else if (wasRead) {
+    cqClearTimer();
+    cqReqId = "";
+    cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
+  }
+  if (cqNeedsConfirmRead || cqAuthUncertain) {
+    cqNeedsConfirmRead = false;
+    cqRefresh({ keepErr: true });
+    return;
+  }
+  if (settingsOpen && currentTab === "company_quota") {
+    cqRefresh();
+    return;
+  }
+  if (cqState) cqRedraw();
+}
+function cqRefresh(opts) {
+  const keepErr = !!(opts && opts.keepErr);
+  const silent = !!(opts && opts.silent);
+  if (!online || cqBusy || cqPending) return;
   cqClearTimer();
   const reqId = cqNextReqId();
   cqReqId = reqId;
-  cqPending = true; cqBusy = false; cqErr = ""; cqUnsupported = false; cqOldServer = false;
-  const initial = !cqEverAnswered && !cqState;
+  cqPending = true; cqBusy = false; cqOp = "get"; cqTargetAllowed = null;
+  if (!keepErr) cqErr = "";
+  cqUnsupported = false; cqOldServer = false; cqNoReply = false;
+  const initial = !cqEverAnswered && !cqState && !cqNegotiated;
+  if (!silent) cqRedraw();
   cqTimer = setTimeout(() => {
     if (cqReqId !== reqId) return;
     cqTimer = null;
     cqReqId = "";
-    cqPending = false; cqBusy = false;
-    if (!cqEverAnswered && !cqState) { cqUnsupported = true; cqErr = ""; } else { cqErr = t("cq.noAnswer"); }
+    cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
+    cqNoReply = true;
+    cqErr = t("cq.noAnswer");
     cqRedraw();
   }, initial ? 6000 : 10000);
   invoke("control", { msg: { t: "company_quota_get", request_id: reqId } }).catch((e) => {
     if (cqReqId !== reqId) return;
     cqClearTimer();
     cqReqId = "";
-    cqPending = false; cqBusy = false;
+    cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
     cqErr = serverText(String(e));
     cqRedraw();
   });
 }
 function cqSetAllowed(allowed) {
-  if (!online || cqBusy) return;
+  const want = !!allowed;
+  if (!online || cqBusy || cqPending || !cqNegotiated) return;
+  if (want && (cqAuthUncertain || cqIsUnavailableState())) return;
   cqClearTimer();
   const reqId = cqNextReqId();
   cqReqId = reqId;
-  cqPending = true; cqBusy = true; cqErr = ""; cqOldServer = false;
+  cqPending = true; cqBusy = true; cqOp = "set"; cqTargetAllowed = want;
+  cqErr = ""; cqOldServer = false; cqNoReply = false;
   cqRedraw();
   cqTimer = setTimeout(() => {
     if (cqReqId !== reqId) return;
     cqTimer = null;
-    cqReqId = "";
-    cqPending = false; cqBusy = false;
-    if (!cqEverAnswered && !cqState) { cqUnsupported = true; cqErr = ""; } else { cqErr = t("cq.noAnswer"); }
-    cqRedraw();
+    cqMarkWriteUnknownAndReread(t("cq.writeUnknown"), false);
   }, 10000);
-  invoke("control", { msg: { t: "company_quota_set", allowed: !!allowed, request_id: reqId } }).catch((e) => {
+  invoke("control", { msg: { t: "company_quota_set", allowed: want, request_id: reqId } }).catch((e) => {
     if (cqReqId !== reqId) return;
     cqClearTimer();
     cqReqId = "";
-    cqPending = false; cqBusy = false;
+    cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
     cqErr = serverText(String(e));
     cqRedraw();
   });
 }
+function cqHandleLowProto(rid) {
+  if (!rid) {
+    // Only an unnegotiated GET may classify a no-ID low-proto reply as an old server.
+    if (cqOp === "get" && !cqNegotiated) {
+      cqFailOldServer();
+    }
+    return;
+  }
+  // rid === cqReqId here (foreign IDs were already filtered out).
+  if (cqOp === "set") {
+    cqMarkWriteUnknownAndReread(t("cq.writeUnknown"), true);
+    return;
+  }
+  cqFailOldServer();
+}
 // Require proto >= 2 (R-103) and correlate replies strictly by our active non-empty request_id
 // (missing, null, and "" all normalize to null, matching c2ly-protocol's Option<String>).
-// While a request is waiting, any company_quota / company_quota_error reply without proto or
-// with proto < 2 immediately ends waiting with cqOldServer instead of timing out.
+// Foreign IDs are ignored first regardless of proto; no-ID packets never terminate writes or
+// already-negotiated requests; same-ID proto < 2 during SET marks result unknown and re-reads.
 function onCompanyQuota(text) {
   let v = null;
   try { v = JSON.parse(text); } catch {}
   if (!v || typeof v !== "object" || Array.isArray(v)) return;
   if (!cqPending || !cqReqId) return;
-  if (cqProto(v) < 2) { cqFailOldServer(); return; }
   const rid = cqReplyReqId(v);
-  if (!rid || rid !== cqReqId) return;
+  if (rid && rid !== cqReqId) return;
+  if (cqProto(v) < 2) {
+    cqHandleLowProto(rid);
+    return;
+  }
+  if (!rid) return;
+
+  const op = cqOp;
+  const target = cqTargetAllowed;
+  const resolved = cqResolvedAllowed(v);
+  if (op === "set") {
+    const conflict = (target === true && (resolved !== true || v.closed === true || v.company_quota_unavailable === true))
+      || (target === false && resolved !== false);
+    if (conflict) {
+      cqNegotiated = true; cqEverAnswered = true; cqOldServer = false; cqNoReply = false;
+      cqMarkWriteUnknownAndReread(t("cq.stateConflict"), false);
+      return;
+    }
+  }
+
   cqClearTimer();
   cqReqId = "";
-  cqPending = false; cqBusy = false; cqUnsupported = false; cqOldServer = false; cqEverAnswered = true;
+  cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
+  cqNegotiated = true; cqEverAnswered = true;
+  cqOldServer = false; cqNoReply = false;
   cqErr = "";
+
+  if (v.enabled === false) {
+    cqState = null;
+    cqUnsupported = true;
+    cqUnavailable = false;
+    cqAuthUncertain = false;
+    cqNeedsConfirmRead = false;
+    cqRedraw();
+    return;
+  }
+
+  cqUnsupported = false;
+  cqUnavailable = v.closed === true || v.company_quota_unavailable === true;
   cqState = v;
+  if (resolved !== null) {
+    cqAuthUncertain = false;
+    cqNeedsConfirmRead = false;
+  } else {
+    cqAuthUncertain = true;
+  }
   cqRedraw();
 }
 function onCompanyQuotaError(text) {
@@ -287,15 +425,31 @@ function onCompanyQuotaError(text) {
   try { v = JSON.parse(text); } catch {}
   if (!v || typeof v !== "object" || Array.isArray(v)) return;
   if (!cqPending || !cqReqId) return;
-  if (cqProto(v) < 2) { cqFailOldServer(); return; }
   const rid = cqReplyReqId(v);
-  if (!rid || rid !== cqReqId) return;
+  if (rid && rid !== cqReqId) return;
+  if (cqProto(v) < 2) {
+    cqHandleLowProto(rid);
+    return;
+  }
+  if (!rid) return;
+
   cqClearTimer();
   cqReqId = "";
-  cqPending = false; cqBusy = false; cqOldServer = false; cqEverAnswered = true;
+  cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
+  cqNegotiated = true; cqEverAnswered = true;
+  cqOldServer = false; cqNoReply = false;
+
   const msg = typeof v.message === "string" ? v.message : "";
-  if (/not enabled|not supported|disabled/i.test(msg)) {
-    cqState = null; cqUnsupported = true; cqErr = "";
+  if (v.company_quota_unavailable === true || v.unavailable === true || /unavailable|temporarily|disabled/i.test(msg)) {
+    cqUnavailable = true;
+    cqUnsupported = false;
+    cqErr = "";
+  } else if (/not enabled|not supported|unsupported/i.test(msg)) {
+    cqState = null;
+    cqUnsupported = true;
+    cqUnavailable = false;
+    cqAuthUncertain = false;
+    cqErr = "";
   } else {
     cqErr = serverText(msg || t("cq.noAnswer"));
   }
@@ -325,156 +479,215 @@ function cqCell(tag, text, cls) {
   return c;
 }
 
-function cqSwitchRow(allowed) {
+function cqSwitchRow(resolvedAllowed, disableEnable) {
   const ctl = el("div", "cqctl", "");
+  const uncertain = cqAuthUncertain || resolvedAllowed === null;
+  if (uncertain) {
+    const badge = el("span", "hint status-warn", "");
+    badge.textContent = cqBusy ? t("set.saving") : t("cq.authPending");
+    const offBtn = el("button", "ghost small", "");
+    offBtn.type = "button";
+    offBtn.dataset.cqAction = "turn-off";
+    offBtn.textContent = t("cq.turnOff");
+    offBtn.disabled = !online || cqBusy || cqPending || !cqNegotiated;
+    offBtn.addEventListener("click", () => cqSetAllowed(false));
+    ctl.append(badge, offBtn);
+    return row(t("cq.allow"), t("cq.allowPendingD"), ctl);
+  }
+  const allowed = resolvedAllowed === true;
   const badge = el("span", "hint" + (allowed ? " status-ok" : ""), "");
   badge.textContent = cqBusy ? t("set.saving") : t(allowed ? "cq.allowedOn" : "cq.allowedOff");
   const sw = check(allowed, (v) => cqSetAllowed(v));
-  sw.disabled = cqBusy || !online;
+  sw.disabled = !online || cqBusy || cqPending || !cqNegotiated || (!allowed && !!disableEnable);
   ctl.append(badge, sw);
   return row(t("cq.allow"), t(allowed ? "cq.allowOnD" : "cq.allowOffD"), ctl);
 }
 
 function companyQuotaTab(p) {
-  if (!cqState && online && !cqUnsupported && !cqOldServer && !cqPending && !cqErr) cqRefresh();
-  const head = el("div", "cqhead", "");
-  head.appendChild(heading("cq.title"));
-  const ref = el("button", "ghost small", "");
-  ref.type = "button"; ref.textContent = t("cq.refresh");
-  ref.disabled = !online || cqPending || cqBusy;
-  ref.addEventListener("click", () => { cqRefresh(); renderSettings(); });
-  head.appendChild(ref);
-  p.appendChild(head);
+  cqRendering = true;
+  try {
+    if (online && !cqPending && !cqBusy && !cqOldServer && !cqUnsupported && !cqNoReply && !cqErr) {
+      if ((!cqState && !cqUnavailable) || (!cqNegotiated && (cqState || cqAuthUncertain || cqUnavailable))) {
+        cqRefresh({ silent: true });
+      }
+    }
+    const head = el("div", "cqhead", "");
+    head.appendChild(heading("cq.title"));
+    const ref = el("button", "ghost small", "");
+    ref.type = "button"; ref.textContent = t("cq.refresh");
+    ref.disabled = !online || cqPending || cqBusy;
+    ref.addEventListener("click", () => { cqRefresh(); });
+    head.appendChild(ref);
+    p.appendChild(head);
 
-  if (cqErr) {
-    const n = el("div", "note err", ""); n.textContent = cqErr; p.appendChild(n);
-  }
-  if (!cqState) {
-    if (!online) { p.appendChild(el("p", "hint", escHtml(t("cq.offline")))); return; }
-    if (cqOldServer) { p.appendChild(el("p", "hint", escHtml(t("cq.oldServer")))); return; }
-    if (cqUnsupported) { p.appendChild(el("p", "hint", escHtml(t("cq.notEnabled")))); return; }
-    if (cqPending) p.appendChild(el("p", "hint", escHtml(t("cq.loading"))));
-    return;
-  }
+    if (cqErr) {
+      const n = el("div", "note err", ""); n.textContent = cqErr; p.appendChild(n);
+    }
+    if (!cqState) {
+      if (!online) {
+        if (cqAuthUncertain) p.appendChild(cqSwitchRow(null, true));
+        p.appendChild(el("p", "hint", escHtml(t("cq.offline"))));
+        return;
+      }
+      if (cqOldServer) { p.appendChild(el("p", "hint", escHtml(t("cq.oldServer")))); return; }
+      if (cqUnsupported) { p.appendChild(el("p", "hint", escHtml(t("cq.notEnabled")))); return; }
+      if (cqUnavailable) {
+        p.appendChild(cqSwitchRow(null, true));
+        p.appendChild(el("p", "hint", escHtml(t("cq.unavailable"))));
+        return;
+      }
+      if (cqAuthUncertain) {
+        p.appendChild(cqSwitchRow(null, true));
+      }
+      if (cqPending) { p.appendChild(el("p", "hint", escHtml(t("cq.loading")))); return; }
+      if (cqNoReply && !cqErr) { p.appendChild(el("p", "hint", escHtml(t("cq.noAnswer")))); return; }
+      return;
+    }
 
-  const s = cqState;
-  if (s.enabled === false) {
-    p.appendChild(el("p", "hint", escHtml(t("cq.notEnabled"))));
-    return;
-  }
-  const isClosed = s.closed === true;
-  if (isClosed || s.company_quota_unavailable === true) {
-    p.appendChild(cqSwitchRow(isClosed ? false : s.allowed !== false));
-    p.appendChild(el("p", "hint", escHtml(t("cq.unavailable"))));
-    return;
-  }
-  const balMicro = cqHasNum(s.balance_micro) ? s.balance_micro : 0;
-  const availMicro = cqHasNum(s.available_micro) ? s.available_micro : 0;
-  const hasHeld = cqHasNum(s.held_micro);
-  const hasRunning = cqHasNum(s.running_held_micro);
-  const hasUnknown = cqHasNum(s.unknown_micro);
-  const heldMicro = hasHeld ? s.held_micro : 0;
-  const runningMicro = hasRunning
-    ? s.running_held_micro
-    : (hasUnknown && hasHeld ? Math.max(0, s.held_micro - s.unknown_micro) : null);
-  const unknownMicro = hasUnknown ? s.unknown_micro : null;
-  const totalHeldMicro = (hasRunning && hasUnknown)
-    ? (s.running_held_micro + s.unknown_micro)
-    : (hasHeld ? s.held_micro : ((hasRunning ? s.running_held_micro : 0) + (hasUnknown ? s.unknown_micro : 0)));
-  const holds = Array.isArray(s.holds) ? s.holds : [];
-  const lines = Array.isArray(s.lines) ? s.lines : [];
-  const balText = cqHasNum(s.balance_micro) ? cqEuro(s.balance_micro) : (typeof s.balance === "string" && s.balance ? s.balance : cqEuro(0));
-  const availText = cqHasNum(s.available_micro) ? cqEuro(s.available_micro) : (typeof s.available === "string" && s.available ? s.available : cqEuro(0));
-  const emptyAccount = balMicro === 0 && availMicro === 0 && totalHeldMicro === 0 && !holds.length && !lines.length;
+    const s = cqState;
+    if (s.enabled === false || cqUnsupported) {
+      p.appendChild(el("p", "hint", escHtml(t("cq.notEnabled"))));
+      return;
+    }
+    const resolved = cqResolvedAllowed(s);
+    const isClosed = s.closed === true;
+    const isUnavailable = isClosed || s.company_quota_unavailable === true || cqUnavailable;
+    if (isUnavailable) {
+      p.appendChild(cqSwitchRow(resolved, true));
+      p.appendChild(el("p", "hint", escHtml(t("cq.unavailable"))));
+      return;
+    }
 
-  if (emptyAccount) {
-    p.appendChild(el("p", "hint", escHtml(t("cq.emptyNotice"))));
-  } else if (balMicro <= 0 && totalHeldMicro === 0) {
-    p.appendChild(el("p", "hint", escHtml(t("cq.zeroBalance"))));
-  }
+    const hasBal = cqHasNum(s.balance_micro);
+    const hasAvail = cqHasNum(s.available_micro);
+    const hasHeld = cqHasNum(s.held_micro);
+    const hasRunning = cqHasNum(s.running_held_micro);
+    const hasUnknown = cqHasNum(s.unknown_micro);
+    const hasOwn = (k) => Object.prototype.hasOwnProperty.call(s, k);
+    const hasSplitKeys = hasRunning || hasUnknown
+      || hasOwn("running_held_micro") || hasOwn("unknown_micro")
+      || hasOwn("running_held") || hasOwn("unknown");
 
-  p.appendChild(cqSwitchRow(s.allowed !== false));
+    let runningMicro = null;
+    let unknownMicro = null;
+    let heldComplete = false;
+    let totalHeldMicro = null;
+    if (hasSplitKeys) {
+      runningMicro = hasRunning
+        ? s.running_held_micro
+        : (hasHeld && hasUnknown && !hasOwn("running_held_micro")
+          ? Math.max(0, s.held_micro - s.unknown_micro)
+          : null);
+      unknownMicro = hasUnknown ? s.unknown_micro : null;
+      const heldKeyOk = !hasOwn("held_micro") || hasHeld;
+      heldComplete = runningMicro !== null && unknownMicro !== null && heldKeyOk;
+      totalHeldMicro = heldComplete ? (hasHeld ? s.held_micro : (runningMicro + unknownMicro)) : null;
+    } else {
+      heldComplete = hasHeld;
+      totalHeldMicro = hasHeld ? s.held_micro : null;
+    }
 
-  const val = (txt, cls) => { const b = el("b", "cqval" + (cls ? " " + cls : ""), ""); b.textContent = txt; return b; };
-  p.appendChild(row(t("cq.balance"), t("cq.balanceD"), val(balText)));
-  p.appendChild(row(t("cq.available"), t("cq.availableD"), val(availText, availMicro > 0 ? "status-ok" : "")));
-  if (runningMicro !== null || unknownMicro !== null) {
-    if (runningMicro !== null) {
+    const hasHolds = Array.isArray(s.holds);
+    const hasLines = Array.isArray(s.lines);
+    const holds = hasHolds ? s.holds : [];
+    const lines = hasLines ? s.lines : [];
+    const snapshotComplete = hasBal && hasAvail && heldComplete && hasHolds && hasLines;
+
+    if (!snapshotComplete) {
+      p.appendChild(el("p", "hint", escHtml(t("cq.incompleteData"))));
+    } else {
+      const emptyAccount = s.balance_micro === 0 && s.available_micro === 0 && totalHeldMicro === 0 && !holds.length && !lines.length;
+      if (emptyAccount) {
+        p.appendChild(el("p", "hint", escHtml(t("cq.emptyNotice"))));
+      } else if (s.balance_micro <= 0 && totalHeldMicro === 0) {
+        p.appendChild(el("p", "hint", escHtml(t("cq.zeroBalance"))));
+      }
+    }
+
+    p.appendChild(cqSwitchRow(resolved, false));
+
+    const val = (txt, cls) => { const b = el("b", "cqval" + (cls ? " " + cls : ""), ""); b.textContent = txt; return b; };
+    p.appendChild(row(t("cq.balance"), t("cq.balanceD"), val(hasBal ? cqEuro(s.balance_micro) : "—")));
+    p.appendChild(row(t("cq.available"), t("cq.availableD"), val(hasAvail ? cqEuro(s.available_micro) : "—", hasAvail && s.available_micro > 0 ? "status-ok" : "")));
+    if (hasSplitKeys) {
       p.appendChild(row(
         t("cq.runningHeld"),
         holds.length ? t("cq.runningHeldCount", { n: holds.length }) : t("cq.runningHeldD"),
-        val(cqEuro(runningMicro)),
+        val(runningMicro !== null ? cqEuro(runningMicro) : "—"),
       ));
-    }
-    if (unknownMicro !== null) {
       p.appendChild(row(
         t("cq.unknown"),
         t("cq.unknownD"),
-        val(cqEuro(unknownMicro), unknownMicro > 0 ? "status-warn" : ""),
+        val(unknownMicro !== null ? cqEuro(unknownMicro) : "—", unknownMicro !== null && unknownMicro > 0 ? "status-warn" : ""),
       ));
+    } else {
+      p.appendChild(row(t("cq.held"), t("cq.heldD"), val(hasHeld ? cqEuro(s.held_micro) : "—")));
     }
-  } else {
-    const heldText = hasHeld ? cqEuro(heldMicro) : (typeof s.held === "string" && s.held ? s.held : cqEuro(0));
-    p.appendChild(row(t("cq.held"), t("cq.heldD"), val(heldText)));
-  }
 
-  if (holds.length) {
-    p.appendChild(heading("cq.holds"));
+    if (holds.length) {
+      p.appendChild(heading("cq.holds"));
+      const wrap = el("div", "cqwrap", "");
+      const tbl = el("table", "usage cqtable", "");
+      const hr = el("tr", "", "");
+      hr.append(
+        cqCell("th", t("cq.colTime")),
+        cqCell("th", t("cq.holdRef")),
+        cqCell("th", t("cq.holdAmount"), "num"),
+        cqCell("th", t("cq.holdSpent"), "num"),
+      );
+      tbl.appendChild(hr);
+      for (const h of holds) {
+        const tr = el("tr", "", "");
+        tr.append(
+          cqCell("td", cqTime(h.created_at), "cqtime"),
+          cqCell("td", String(h.reference || "—"), "cqmodel"),
+          cqCell("td", cqHasNum(h.amount) ? cqEuro(h.amount) : "—", "num"),
+          cqCell("td", cqHasNum(h.spent) ? cqEuro(h.spent) : "—", "num"),
+        );
+        tbl.appendChild(tr);
+      }
+      wrap.appendChild(tbl);
+      p.appendChild(wrap);
+    }
+
+    p.appendChild(heading("cq.lines"));
+    if (!hasLines) {
+      p.appendChild(el("p", "hint", escHtml("—")));
+      return;
+    }
+    if (!lines.length) {
+      p.appendChild(el("p", "hint", escHtml(t("cq.noLines"))));
+      return;
+    }
     const wrap = el("div", "cqwrap", "");
     const tbl = el("table", "usage cqtable", "");
     const hr = el("tr", "", "");
     hr.append(
       cqCell("th", t("cq.colTime")),
-      cqCell("th", t("cq.holdRef")),
-      cqCell("th", t("cq.holdAmount"), "num"),
-      cqCell("th", t("cq.holdSpent"), "num"),
+      cqCell("th", t("cq.colKind")),
+      cqCell("th", t("cq.colAmount"), "num"),
+      cqCell("th", t("cq.colModel")),
+      cqCell("th", t("cq.colNote")),
     );
     tbl.appendChild(hr);
-    for (const h of holds) {
+    for (const l of lines) {
       const tr = el("tr", "", "");
+      const hasDelta = cqHasNum(l.delta);
+      const noteText = l.note ? String(l.note) : (l.reference ? String(l.reference) : "—");
+      const noteTd = cqCell("td", noteText, "cqnote");
+      if (l.note && l.reference) noteTd.title = String(l.reference);
       tr.append(
-        cqCell("td", cqTime(h.created_at), "cqtime"),
-        cqCell("td", String(h.reference || "—"), "cqmodel"),
-        cqCell("td", cqEuro(h.amount), "num"),
-        cqCell("td", cqEuro(h.spent), "num"),
+        cqCell("td", cqTime(l.at), "cqtime"),
+        cqCell("td", cqKind(l.kind)),
+        cqCell("td", hasDelta ? cqEuro(l.delta, true) : "—", "num" + (hasDelta && l.delta > 0 ? " status-ok" : "")),
+        cqCell("td", String(l.model || "—"), "cqmodel"),
+        noteTd,
       );
       tbl.appendChild(tr);
     }
     wrap.appendChild(tbl);
     p.appendChild(wrap);
+  } finally {
+    cqRendering = false;
   }
-
-  p.appendChild(heading("cq.lines"));
-  if (!lines.length) {
-    p.appendChild(el("p", "hint", escHtml(t("cq.noLines"))));
-    return;
-  }
-  const wrap = el("div", "cqwrap", "");
-  const tbl = el("table", "usage cqtable", "");
-  const hr = el("tr", "", "");
-  hr.append(
-    cqCell("th", t("cq.colTime")),
-    cqCell("th", t("cq.colKind")),
-    cqCell("th", t("cq.colAmount"), "num"),
-    cqCell("th", t("cq.colModel")),
-    cqCell("th", t("cq.colNote")),
-  );
-  tbl.appendChild(hr);
-  for (const l of lines) {
-    const tr = el("tr", "", "");
-    const delta = Number(l.delta) || 0;
-    const noteText = l.note ? String(l.note) : (l.reference ? String(l.reference) : "—");
-    const noteTd = cqCell("td", noteText, "cqnote");
-    if (l.note && l.reference) noteTd.title = String(l.reference);
-    tr.append(
-      cqCell("td", cqTime(l.at), "cqtime"),
-      cqCell("td", cqKind(l.kind)),
-      cqCell("td", cqEuro(delta, true), "num" + (delta > 0 ? " status-ok" : "")),
-      cqCell("td", String(l.model || "—"), "cqmodel"),
-      noteTd,
-    );
-    tbl.appendChild(tr);
-  }
-  wrap.appendChild(tbl);
-  p.appendChild(wrap);
 }

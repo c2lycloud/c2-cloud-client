@@ -93,6 +93,18 @@
 | `transfer_start` | — | `transfer_code {code, text}`：把账号搬到新电脑用的加入码，新电脑登录后这台被停用 |
 | `mobile_pair` | — | `mobile_pair`：手机配对码 |
 
+#### 公司额度（proto 2）发布与回滚顺序
+
+1. **发布顺序**：
+   - 先保持公司额度功能关闭。
+   - 升级全部服务端到支持 `proto: 2` 的版本，并验证三类回执：正常快照（含 `proto: 2`、拆分占用与完整明细）、禁用态关开关回执（`closed: true, allowed: false, company_quota_unavailable: true`，不含余额字段）以及错误回执（`company_quota_error`，含 `proto: 2` 及非空 `request_id` 回显）。
+   - 升级桌面窗口端及所有桥接调用方（确保支持 `proto: 2`、`closed` 和 `company_quota_unavailable`，并通过共用发送层隔离线上 `request_id`）。
+   - 淘汰或隔离不识别 `closed` 的旧客户端（旧客户端收到 `closed` 回执会误入普通快照路径并显示零余额），确认旧端已清理后再开放公司额度功能。
+2. **回滚顺序**：
+   - 先在服务端停用公司额度功能，阻止发起新的公司付费调用。
+   - 使客户端已缓存状态和已协商标记失效（断开重连或刷新）。
+   - 客户端在重连后重新发起 `company_quota_get` 协商（重新协商完成前不允许写操作），再按当前服务端能力展示状态或升级提示。
+
 ### 客服
 
 | t | 字段 | 回复 kind |

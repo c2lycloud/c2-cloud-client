@@ -248,6 +248,8 @@ function setStatus(state) {
     maybeBackup();
     if (current) loadHistory(current);
     if (settingsOpen) renderSettingsSoft();
+  } else {
+    if (typeof billingOffline === "function") billingOffline();
   }
   if (wasOnline && !online && (state === "offline" || state === "error")) notify("connection", t("ntf.connBody"));
   if (settingsOpen && currentTab === "connection") renderSettingsSoft();
