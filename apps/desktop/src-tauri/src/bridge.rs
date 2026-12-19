@@ -24,10 +24,10 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -53,6 +53,160 @@ const STATE_EVENTS: [&str; 5] = ["c2ly-status", "c2ly-member", "c2ly-endpoint", 
 const ASK_SECS: u64 = 120;
 /// Paired programs kept at most.
 const PROGRAMS_MAX: usize = 32;
+/// Internal wire `request_id` prefix for company quota requests so concurrent window
+/// and bridge callers cannot collide on the shared server connection.
+const CQ_WIRE_PREFIX: &str = "c2q-wire-";
+/// Maximum number of wire-to-caller mappings retained for reply routing (including
+/// duplicate-reply isolation) before evicting the oldest entries.
+const CQ_ENTRIES_MAX: usize = 512;
+/// Retention window for wire-to-caller mappings.
+const CQ_ENTRIES_TTL: Duration = Duration::from_secs(300);
+
+/// Origin of a `control` request sharing the single server connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CqSource {
+    Window,
+    Bridge(u64),
+}
+
+#[derive(Clone, Debug)]
+struct CqEntry {
+    source: CqSource,
+    orig_request_id: Option<String>,
+    created_at: Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CqRoute {
+    Broadcast,
+    Direct { source: CqSource, payload: String },
+    Drop,
+}
+
+#[derive(Default)]
+struct CqBroker {
+    seq: u64,
+    entries: HashMap<String, CqEntry>,
+    order: VecDeque<String>,
+}
+
+impl CqBroker {
+    fn prune(&mut self) {
+        while let Some(front) = self.order.front() {
+            let stale = match self.entries.get(front) {
+                Some(entry) => self.entries.len() > CQ_ENTRIES_MAX || entry.created_at.elapsed() > CQ_ENTRIES_TTL,
+                None => true,
+            };
+            if !stale {
+                break;
+            }
+            if let Some(id) = self.order.pop_front() {
+                self.entries.remove(&id);
+            }
+        }
+    }
+
+    /// Assign a unique wire `request_id` for `CompanyQuotaGet` / `CompanyQuotaSet` and
+    /// remember the caller's source + original `request_id` (if any).
+    fn rewrite_outbound(&mut self, source: CqSource, msg: &mut c2ly_protocol::ClientMsg) -> Option<String> {
+        let slot = match msg {
+            c2ly_protocol::ClientMsg::CompanyQuotaGet { request_id } => request_id,
+            c2ly_protocol::ClientMsg::CompanyQuotaSet { request_id, .. } => request_id,
+            _ => return None,
+        };
+        self.prune();
+        self.seq = self.seq.wrapping_add(1);
+        let wire_id = format!("{CQ_WIRE_PREFIX}{}", self.seq);
+        let orig = slot.take().filter(|s| !s.is_empty());
+        *slot = Some(wire_id.clone());
+        self.entries.insert(
+            wire_id.clone(),
+            CqEntry { source, orig_request_id: orig, created_at: Instant::now() },
+        );
+        self.order.push_back(wire_id.clone());
+        self.prune();
+        Some(wire_id)
+    }
+
+    fn rollback(&mut self, wire_id: &str) {
+        self.entries.remove(wire_id);
+    }
+
+    /// Route an incoming `c2ly-chat` JSON payload: if it is a `company_quota` or
+    /// `company_quota_error` event with a wire `request_id` we issued, restore the
+    /// caller's original `request_id` (or omit it if none was given) and direct the
+    /// event exclusively to that source.
+    fn route_chat_event(&mut self, payload: &str) -> CqRoute {
+        let Ok(mut v) = serde_json::from_str::<Value>(payload) else {
+            return CqRoute::Broadcast;
+        };
+        if v["t"].as_str() != Some("event") {
+            return CqRoute::Broadcast;
+        }
+        if !v["session"].as_str().unwrap_or("").is_empty() {
+            return CqRoute::Broadcast;
+        }
+        if !matches!(
+            v["kind"].as_str(),
+            Some(c2ly_protocol::COMPANY_QUOTA_EVENT | c2ly_protocol::COMPANY_QUOTA_ERROR_EVENT)
+        ) {
+            return CqRoute::Broadcast;
+        }
+        let Some(text) = v["text"].as_str() else {
+            return CqRoute::Broadcast;
+        };
+        let Ok(Value::Object(mut inner)) = serde_json::from_str::<Value>(text) else {
+            return CqRoute::Broadcast;
+        };
+        let wire_rid = inner
+            .get("request_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let Some(wire_rid) = wire_rid else {
+            // No request_id (e.g. legacy server reply): broadcast so unnegotiated GET detects it.
+            return CqRoute::Broadcast;
+        };
+        if let Some(entry) = self.entries.get(&wire_rid).cloned() {
+            match entry.orig_request_id {
+                Some(orig) => {
+                    inner.insert("request_id".into(), Value::String(orig));
+                }
+                None => {
+                    inner.remove("request_id");
+                }
+            }
+            v["text"] = Value::String(Value::Object(inner).to_string());
+            return CqRoute::Direct { source: entry.source, payload: v.to_string() };
+        }
+        if wire_rid.starts_with(CQ_WIRE_PREFIX) {
+            return CqRoute::Drop;
+        }
+        CqRoute::Broadcast
+    }
+}
+
+static CQ_BROKER: Mutex<Option<CqBroker>> = Mutex::new(None);
+
+/// Shared send layer for `control` requests from both the window and bridge clients.
+pub fn send_control(source: CqSource, msg: Value) -> Result<(), String> {
+    let mut msg: c2ly_protocol::ClientMsg =
+        serde_json::from_value(msg).map_err(|e| format!("bad request: {e}"))?;
+    let wire_id = CQ_BROKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(CqBroker::default)
+        .rewrite_outbound(source, &mut msg);
+    if let Err(e) = c2ly_core::chat::send(msg) {
+        if let Some(id) = wire_id {
+            if let Some(b) = CQ_BROKER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                b.rollback(&id);
+            }
+        }
+        return Err(e.to_string());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -131,6 +285,10 @@ pub fn verdict(scope: Scope, cmd: &str, args: &Value) -> Verdict {
         Scope::Full => Verdict::Allow,
         Scope::Normal => match msg {
             Some(t) if NORMAL_MSGS.contains(&t) => Verdict::Allow,
+            Some("company_quota_set") => match args["msg"].get("allowed").and_then(Value::as_bool) {
+                Some(_) => Verdict::Ask(describe("company_quota_set", &args["msg"])),
+                None => Verdict::Deny,
+            },
             Some(t) if ASK_MSGS.contains(&t) => Verdict::Ask(describe(t, &args["msg"])),
             Some(_) => Verdict::Deny,
             None if NORMAL_CMDS.contains(&cmd) => Verdict::Allow,
@@ -141,6 +299,13 @@ pub fn verdict(scope: Scope, cmd: &str, args: &Value) -> Verdict {
 
 /// The request as the owner is asked about it: its type, and what it names.
 fn describe(t: &str, msg: &Value) -> String {
+    if t == "company_quota_set" {
+        return match msg.get("allowed").and_then(Value::as_bool) {
+            Some(true) => "开启公司额度（可能产生公司付费） (company_quota_set allowed=true)".to_string(),
+            Some(false) => "关闭公司额度 (company_quota_set allowed=false)".to_string(),
+            None => "company_quota_set".to_string(),
+        };
+    }
     let detail = ["session", "path", "id", "command", "ticket", "plan"]
         .iter()
         .find_map(|k| match &msg[*k] {
@@ -165,6 +330,32 @@ pub fn emit<P: serde::Serialize + Clone>(app: &AppHandle, name: &str, payload: P
     }
     let msg = json!({ "t": "event", "name": name, "payload": v }).to_string();
     CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.tx.send(msg.clone()).is_ok());
+}
+
+/// Emit a `c2ly-chat` event, routing correlated `company_quota` / `company_quota_error`
+/// replies back to their originating source with their original `request_id`.
+pub fn emit_chat(app: &AppHandle, payload: String) {
+    let route = CQ_BROKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(CqBroker::default)
+        .route_chat_event(&payload);
+    match route {
+        CqRoute::Broadcast => emit(app, "c2ly-chat", payload),
+        CqRoute::Drop => {}
+        CqRoute::Direct { source: CqSource::Window, payload } => {
+            let _ = app.emit("c2ly-chat", payload);
+        }
+        CqRoute::Direct { source: CqSource::Bridge(conn), payload } => {
+            let msg = json!({ "t": "event", "name": "c2ly-chat", "payload": payload }).to_string();
+            let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = clients.iter().position(|c| c.conn == conn) {
+                if clients[pos].tx.send(msg).is_err() {
+                    clients.remove(pos);
+                }
+            }
+        }
+    }
 }
 
 /// Send the latest state events to the window again: a reloaded page starts from its
@@ -449,7 +640,13 @@ async fn serve(app: AppHandle, conn: u64, stream: tokio::net::TcpStream) {
             Verdict::Ask(what) => {
                 // Asked in a task of its own, so the program's other calls go on meanwhile.
                 let (app2, cmd2) = (app.clone(), cmd.clone());
-                let q = json!({ "kind": "call", "name": name, "what": what });
+                let mut q = json!({ "kind": "call", "name": name, "what": what });
+                if cmd == "control" && args["msg"]["t"].as_str() == Some("company_quota_set") {
+                    if let Some(allowed) = args["msg"].get("allowed").and_then(Value::as_bool) {
+                        q["i18n"] = json!(if allowed { "bridge.cqAllowOn" } else { "bridge.cqAllowOff" });
+                        q["danger"] = json!(allowed);
+                    }
+                }
                 tauri::async_runtime::spawn(async move {
                     if ask_owner(&app2, q).await {
                         run(&app2, conn, id, &cmd2, args);
@@ -474,16 +671,26 @@ async fn closed(conn: u64) {
     }
 }
 
-/// Hand a call that passed to the window.
+/// Hand a call that passed to the window (or directly to the shared `control` send layer).
 fn run(app: &AppHandle, conn: u64, id: u64, cmd: &str, args: Value) {
-    let call = json!({ "client": conn, "id": id, "cmd": cmd, "args": args });
-    match app.get_webview_window("main") {
-        Some(w) => {
-            let lit = serde_json::to_string(&call.to_string()).unwrap_or_default();
-            let _ = w.eval(format!("window.__bridgeInvoke && window.__bridgeInvoke(JSON.parse({lit}))"));
+    let Some(w) = app.get_webview_window("main") else {
+        reply(conn, id, false, json!("the C2 window is not open"));
+        return;
+    };
+    if cmd == "control" {
+        let Some(msg) = args.get("msg").cloned() else {
+            reply(conn, id, false, json!("bad request: missing msg"));
+            return;
+        };
+        match send_control(CqSource::Bridge(conn), msg) {
+            Ok(()) => reply(conn, id, true, Value::Null),
+            Err(e) => reply(conn, id, false, json!(e)),
         }
-        None => reply(conn, id, false, json!("the C2 window is not open")),
+        return;
     }
+    let call = json!({ "client": conn, "id": id, "cmd": cmd, "args": args });
+    let lit = serde_json::to_string(&call.to_string()).unwrap_or_default();
+    let _ = w.eval(format!("window.__bridgeInvoke && window.__bridgeInvoke(JSON.parse({lit}))"));
 }
 
 #[cfg(test)]
@@ -506,9 +713,18 @@ mod tests {
         );
         assert_eq!(verdict(Scope::Normal, "control", &ctl("chat_delete")), Verdict::Ask("chat_delete s1".into()));
         assert!(matches!(verdict(Scope::Normal, "control", &ctl("settings_set")), Verdict::Ask(_)));
-        assert!(matches!(verdict(Scope::Normal, "control", &ctl("company_quota_set")), Verdict::Ask(_)));
+        // Missing or non-boolean `allowed` on company_quota_set is denied for normal programs.
+        assert_eq!(verdict(Scope::Normal, "control", &ctl("company_quota_set")), Verdict::Deny);
+        assert_eq!(
+            verdict(Scope::Normal, "control", &json!({ "msg": { "t": "company_quota_set", "allowed": "true" } })),
+            Verdict::Deny
+        );
         assert!(matches!(
             verdict(Scope::Normal, "control", &json!({ "msg": { "t": "company_quota_set", "allowed": false, "request_id": "cq-2" } })),
+            Verdict::Ask(_)
+        ));
+        assert!(matches!(
+            verdict(Scope::Normal, "control", &json!({ "msg": { "t": "company_quota_set", "allowed": true, "request_id": "cq-3" } })),
             Verdict::Ask(_)
         ));
         for t in ["chat_delete_all", "transfer_start", "login_code_new", "account_logout", "conv_stored", "mobile_pair", "companion_pair_start", "companion_list", "companion_revoke", "import_chunk", "made_up"] {
@@ -634,5 +850,161 @@ mod tests {
         })).unwrap();
         assert_eq!(err_legacy.proto, None);
         assert_eq!(err_legacy.request_id, None);
+    }
+
+    #[test]
+    fn company_quota_set_confirmation_distinguishes_enable_vs_disable() {
+        use c2ly_protocol::ClientMsg;
+
+        let enable_raw = json!({ "t": "company_quota_set", "allowed": true, "request_id": "cq-on" });
+        let disable_raw = json!({ "t": "company_quota_set", "allowed": false, "request_id": "cq-off" });
+
+        let Verdict::Ask(enable_text) = verdict(Scope::Normal, "control", &json!({ "msg": enable_raw })) else {
+            panic!("expected Verdict::Ask for allowed=true");
+        };
+        let Verdict::Ask(disable_text) = verdict(Scope::Normal, "control", &json!({ "msg": disable_raw })) else {
+            panic!("expected Verdict::Ask for allowed=false");
+        };
+
+        assert_ne!(enable_text, disable_text);
+        assert!(enable_text.contains("开启公司额度（可能产生公司付费）"), "got: {enable_text}");
+        assert!(enable_text.contains("allowed=true"), "got: {enable_text}");
+        assert!(!enable_text.contains("关闭公司额度"), "got: {enable_text}");
+
+        assert!(disable_text.contains("关闭公司额度"), "got: {disable_text}");
+        assert!(disable_text.contains("allowed=false"), "got: {disable_text}");
+        assert!(!disable_text.contains("开启公司额度"), "got: {disable_text}");
+        assert!(!disable_text.contains("可能产生公司付费"), "got: {disable_text}");
+
+        // Verify the submitted ClientMsg booleans match the confirmation direction.
+        match serde_json::from_value::<ClientMsg>(enable_raw).unwrap() {
+            ClientMsg::CompanyQuotaSet { allowed, .. } => assert!(allowed),
+            other => panic!("expected CompanyQuotaSet, got {other:?}"),
+        }
+        match serde_json::from_value::<ClientMsg>(disable_raw).unwrap() {
+            ClientMsg::CompanyQuotaSet { allowed, .. } => assert!(!allowed),
+            other => panic!("expected CompanyQuotaSet, got {other:?}"),
+        }
+
+        // Missing or non-boolean allowed must be denied rather than showing an ambiguous prompt.
+        for bad in [
+            json!({ "t": "company_quota_set" }),
+            json!({ "t": "company_quota_set", "allowed": null }),
+            json!({ "t": "company_quota_set", "allowed": "false" }),
+            json!({ "t": "company_quota_set", "allowed": 1 }),
+        ] {
+            assert_eq!(verdict(Scope::Normal, "control", &json!({ "msg": bad })), Verdict::Deny, "{bad}");
+        }
+    }
+
+    #[test]
+    fn cq_broker_isolates_colliding_request_ids_across_window_and_bridge() {
+        use c2ly_protocol::{ClientMsg, COMPANY_QUOTA_ERROR_EVENT, COMPANY_QUOTA_EVENT};
+
+        let mut broker = CqBroker::default();
+
+        // Window sends SET allowed=false with caller ID "same-id".
+        let mut win_msg = ClientMsg::CompanyQuotaSet { allowed: false, request_id: Some("same-id".into()) };
+        let win_wire = broker.rewrite_outbound(CqSource::Window, &mut win_msg).expect("window wire id");
+        // Bridge client 7 sends GET with the EXACT SAME caller ID "same-id".
+        let mut br_msg = ClientMsg::CompanyQuotaGet { request_id: Some("same-id".into()) };
+        let br_wire = broker.rewrite_outbound(CqSource::Bridge(7), &mut br_msg).expect("bridge wire id");
+        // Bridge client 8 sends GET with NO caller ID.
+        let mut br_noid_msg = ClientMsg::CompanyQuotaGet { request_id: None };
+        let br_noid_wire = broker.rewrite_outbound(CqSource::Bridge(8), &mut br_noid_msg).expect("bridge no-id wire id");
+
+        assert_ne!(win_wire, br_wire);
+        assert_ne!(win_wire, br_noid_wire);
+        assert_ne!(br_wire, br_noid_wire);
+        match &win_msg {
+            ClientMsg::CompanyQuotaSet { allowed, request_id } => {
+                assert!(!allowed);
+                assert_eq!(request_id.as_deref(), Some(win_wire.as_str()));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &br_msg {
+            ClientMsg::CompanyQuotaGet { request_id } => assert_eq!(request_id.as_deref(), Some(br_wire.as_str())),
+            other => panic!("unexpected {other:?}"),
+        }
+        match &br_noid_msg {
+            ClientMsg::CompanyQuotaGet { request_id } => assert_eq!(request_id.as_deref(), Some(br_noid_wire.as_str())),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Bridge client 7's GET reply (allowed=true) arrives FIRST: routed ONLY to Bridge(7) with "same-id".
+        let br_reply = json!({
+            "t": "event", "session": "", "kind": COMPANY_QUOTA_EVENT,
+            "text": json!({ "proto": 2, "request_id": br_wire, "allowed": true }).to_string(),
+        }).to_string();
+        match broker.route_chat_event(&br_reply) {
+            CqRoute::Direct { source, payload } => {
+                assert_eq!(source, CqSource::Bridge(7));
+                let ev: Value = serde_json::from_str(&payload).unwrap();
+                let inner: Value = serde_json::from_str(ev["text"].as_str().unwrap()).unwrap();
+                assert_eq!(inner["request_id"].as_str(), Some("same-id"));
+                assert_eq!(inner["allowed"].as_bool(), Some(true));
+            }
+            other => panic!("expected Direct to Bridge(7), got {other:?}"),
+        }
+
+        // Window's SET reply (allowed=false) arrives NEXT: routed ONLY to Window with "same-id".
+        let win_reply = json!({
+            "t": "event", "session": "", "kind": COMPANY_QUOTA_EVENT,
+            "text": json!({ "proto": 2, "request_id": win_wire, "allowed": false }).to_string(),
+        }).to_string();
+        match broker.route_chat_event(&win_reply) {
+            CqRoute::Direct { source, payload } => {
+                assert_eq!(source, CqSource::Window);
+                let ev: Value = serde_json::from_str(&payload).unwrap();
+                let inner: Value = serde_json::from_str(ev["text"].as_str().unwrap()).unwrap();
+                assert_eq!(inner["request_id"].as_str(), Some("same-id"));
+                assert_eq!(inner["allowed"].as_bool(), Some(false));
+            }
+            other => panic!("expected Direct to Window, got {other:?}"),
+        }
+
+        // Duplicate reply for Bridge(7) still goes ONLY to Bridge(7), never leaks to Window.
+        assert!(matches!(
+            broker.route_chat_event(&br_reply),
+            CqRoute::Direct { source: CqSource::Bridge(7), .. }
+        ));
+
+        // Bridge client 8 (which omitted request_id) receives its reply with request_id stripped.
+        let br_noid_err = json!({
+            "t": "event", "session": "", "kind": COMPANY_QUOTA_ERROR_EVENT,
+            "text": json!({ "proto": 2, "request_id": br_noid_wire, "message": "unavailable" }).to_string(),
+        }).to_string();
+        match broker.route_chat_event(&br_noid_err) {
+            CqRoute::Direct { source, payload } => {
+                assert_eq!(source, CqSource::Bridge(8));
+                let ev: Value = serde_json::from_str(&payload).unwrap();
+                let inner: Value = serde_json::from_str(ev["text"].as_str().unwrap()).unwrap();
+                assert!(inner.get("request_id").is_none());
+                assert_eq!(inner["message"].as_str(), Some("unavailable"));
+            }
+            other => panic!("expected Direct to Bridge(8), got {other:?}"),
+        }
+
+        // Rolled-back wire ID is dropped rather than broadcast to other callers.
+        let mut failed_msg = ClientMsg::CompanyQuotaGet { request_id: Some("x".into()) };
+        let failed_wire = broker.rewrite_outbound(CqSource::Bridge(9), &mut failed_msg).unwrap();
+        broker.rollback(&failed_wire);
+        let stale_reply = json!({
+            "t": "event", "session": "", "kind": COMPANY_QUOTA_EVENT,
+            "text": json!({ "proto": 2, "request_id": failed_wire, "allowed": true }).to_string(),
+        }).to_string();
+        assert_eq!(broker.route_chat_event(&stale_reply), CqRoute::Drop);
+
+        // Legacy reply with no request_id broadcasts so initial old-server detection works.
+        let legacy = json!({
+            "t": "event", "session": "", "kind": COMPANY_QUOTA_EVENT,
+            "text": json!({ "allowed": true, "balance_micro": 0 }).to_string(),
+        }).to_string();
+        assert_eq!(broker.route_chat_event(&legacy), CqRoute::Broadcast);
+
+        // Non-company-quota chat events continue to broadcast normally.
+        let other_ev = json!({ "t": "event", "session": "s1", "kind": "text", "text": "hi" }).to_string();
+        assert_eq!(broker.route_chat_event(&other_ev), CqRoute::Broadcast);
     }
 }

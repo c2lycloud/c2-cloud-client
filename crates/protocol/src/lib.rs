@@ -2072,4 +2072,83 @@ mod tests {
             other => panic!("expected ChatEvent, got {other:?}"),
         }
     }
+
+    #[test]
+    fn company_quota_reply_distinguishes_missing_null_string_only_and_invalid_fields() {
+        // Missing amounts and details stay None (never silently defaulted to 0 or empty arrays).
+        let minimal: CompanyQuotaReply = serde_json::from_value(json!({
+            "proto": 2,
+            "request_id": "cq-min",
+            "allowed": true
+        })).unwrap();
+        assert_eq!(minimal.proto, Some(2));
+        assert_eq!(minimal.allowed, Some(true));
+        assert_eq!(minimal.balance_micro, None);
+        assert_eq!(minimal.available_micro, None);
+        assert_eq!(minimal.held_micro, None);
+        assert_eq!(minimal.running_held_micro, None);
+        assert_eq!(minimal.unknown_micro, None);
+        assert_eq!(minimal.holds, None);
+        assert_eq!(minimal.lines, None);
+
+        // Explicit nulls and formatted-string-only payloads leave *_micro fields as None.
+        let string_only: CompanyQuotaReply = serde_json::from_value(json!({
+            "proto": 2,
+            "request_id": "cq-str",
+            "allowed": true,
+            "balance_micro": null,
+            "available_micro": null,
+            "balance": "12.00 €",
+            "available": "12.00 €",
+            "held": "0.00 €",
+            "holds": [],
+            "lines": []
+        })).unwrap();
+        assert_eq!(string_only.balance_micro, None);
+        assert_eq!(string_only.available_micro, None);
+        assert_eq!(string_only.held_micro, None);
+        assert_eq!(string_only.balance.as_deref(), Some("12.00 €"));
+
+        // Unavailable without `allowed` leaves `allowed` as None (must not default to true).
+        let unavail_no_allowed: CompanyQuotaReply = serde_json::from_value(json!({
+            "proto": 2,
+            "request_id": "cq-unavail",
+            "company_quota_unavailable": true
+        })).unwrap();
+        assert_eq!(unavail_no_allowed.allowed, None);
+        assert_eq!(unavail_no_allowed.closed, None);
+        assert_eq!(unavail_no_allowed.company_quota_unavailable, Some(true));
+
+        // Real all-zero complete snapshot has explicit Some(0) and Some(vec![]).
+        let all_zero: CompanyQuotaReply = serde_json::from_value(json!({
+            "proto": 2,
+            "request_id": "cq-zero",
+            "allowed": true,
+            "balance_micro": 0,
+            "available_micro": 0,
+            "held_micro": 0,
+            "running_held_micro": 0,
+            "unknown_micro": 0,
+            "holds": [],
+            "lines": []
+        })).unwrap();
+        assert_eq!(all_zero.balance_micro, Some(0));
+        assert_eq!(all_zero.available_micro, Some(0));
+        assert_eq!(all_zero.held_micro, Some(0));
+        assert_eq!(all_zero.running_held_micro, Some(0));
+        assert_eq!(all_zero.unknown_micro, Some(0));
+        assert_eq!(all_zero.holds.as_deref(), Some(&[][..]));
+        assert_eq!(all_zero.lines.as_deref(), Some(&[][..]));
+
+        // Non-numeric *_micro and non-boolean allowed are rejected by typed deserialization.
+        assert!(serde_json::from_value::<CompanyQuotaReply>(json!({
+            "proto": 2,
+            "allowed": true,
+            "balance_micro": "0"
+        })).is_err());
+        assert!(serde_json::from_value::<CompanyQuotaReply>(json!({
+            "proto": 2,
+            "allowed": "true"
+        })).is_err());
+    }
 }

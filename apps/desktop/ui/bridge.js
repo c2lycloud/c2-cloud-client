@@ -33,13 +33,18 @@ if (!window.__C2_REMOTE) {
       body.append(el("p", "hint", escHtml(t("bridge.pairNote"))));
     } else {
       body.append(el("p", "", escHtml(t("bridge.callBody", { name: q.name }))));
+      if (q.i18n) {
+        const note = el("p", q.danger ? "status-warn" : "", "");
+        note.textContent = t(q.i18n);
+        body.append(note);
+      }
       const code = el("code"); code.textContent = q.what; body.append(code);
     }
     const left = el("p", "hint"); body.append(left);
     let n = q.secs || 120;
     const title = t(q.kind === "pair" ? "bridge.pairTitle" : "bridge.callTitle");
     notify("approval", title);
-    const asked = dialog(title, body, [[t("ask.deny"), "ghost", false], [t("ask.allow"), q.scope === "full" ? "danger" : "primary", true]]);
+    const asked = dialog(title, body, [[t("ask.deny"), "ghost", false], [t("ask.allow"), (q.scope === "full" || q.danger) ? "danger" : "primary", true]]);
     const mine = document.querySelector(".dlgback");
     const tick = setInterval(() => { n -= 1; left.textContent = t("ask.left", { s: n }); }, 1000);
     const yes = await Promise.race([asked, new Promise((res) => setTimeout(() => res(false), (q.secs || 120) * 1000))]);

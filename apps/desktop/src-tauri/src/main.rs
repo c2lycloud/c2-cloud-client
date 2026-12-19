@@ -106,7 +106,7 @@ fn start(
         } else if let Some(rest) = line.strip_prefix("usage:") {
             bridge::emit(&app2, "c2ly-usage", rest.to_string());
         } else if let Some(rest) = line.strip_prefix("chat:") {
-            bridge::emit(&app2, "c2ly-chat", rest.to_string());
+            bridge::emit_chat(&app2, rest.to_string());
         } else if let Some(rest) = line.strip_prefix("member:") {
             bridge::emit(&app2, "c2ly-member", rest.to_string());
         } else if let Some(rest) = line.strip_prefix("endpoint:") {
@@ -197,8 +197,7 @@ fn set_network(allowed: bool) {
 /// instructions, sign-in), as the protocol's JSON.
 #[tauri::command]
 fn control(msg: serde_json::Value) -> Result<(), String> {
-    let msg: ClientMsg = serde_json::from_value(msg).map_err(|e| format!("bad request: {e}"))?;
-    c2ly_core::chat::send(msg).map_err(|e| e.to_string())
+    bridge::send_control(bridge::CqSource::Window, msg)
 }
 
 /// C2 Cloud: a port of the cloud computer opened on this computer's loopback
