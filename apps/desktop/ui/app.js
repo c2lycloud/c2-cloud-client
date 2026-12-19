@@ -354,6 +354,7 @@ function movedTo(c, detail) {
   const v = m && parseInvite(m[1]);
   if (!v || v.u === c.url) return false;
   c.url = v.u; c.pin = v.p || ""; c.alt = v.a || ""; c.invite = v.c; delete c.pending; savePrefs();
+  if (typeof billingForget === "function") billingForget();
   line(t("inv.moved"));
   disconnect().then(connect);
   return true;
@@ -371,6 +372,7 @@ listen("c2ly-status", (e) => {
     c.newFails = (c.newFails || 0) + 1;
     if (c.newFails >= 3) {
       c.url = c.prevUrl; c.pin = c.prevPin || c.pin; delete c.prevUrl; delete c.prevPin; delete c.newFails; savePrefs();
+      if (typeof billingForget === "function") billingForget();
       disconnect().then(connect);
       return;
     }
@@ -3524,15 +3526,16 @@ function connection(p) {
     const r = el("div", "connrow" + (c.id === prefs.active ? " cur" : ""), "<span class='n'></span>");
     r.querySelector(".n").textContent = c.name + (c.id === prefs.active ? "（" + t("conn.current") + "）" : "");
     const use = el("button", "ghost small"); use.type = "button"; use.textContent = t("conn.use"); use.disabled = c.id === prefs.active;
-    use.addEventListener("click", async () => { const was = running; if (was) await disconnect(); prefs.active = c.id; savePrefs(); if (was) connect(); renderSettings(); });
+    use.addEventListener("click", async () => { const was = running; if (was) await disconnect(); prefs.active = c.id; savePrefs(); if (typeof billingForget === "function") billingForget(); if (was) connect(); renderSettings(); });
     const ren = el("button", "ghost small"); ren.type = "button"; ren.textContent = t("conn.rename");
     ren.addEventListener("click", async () => { const n = await askText(t("conn.renameAsk"), c.name); if (n && n.trim()) { c.name = n.trim(); savePrefs(); renderSettings(); drawAccount(); } });
     const del = el("button", "danger small"); del.type = "button"; del.textContent = t("conn.delete");
     del.addEventListener("click", async () => {
       if (prefs.connections.length < 2) { tell(t("conn.needOne")); return; }
       if (!(await askConfirm(t("conn.deleteAsk", { n: c.name }), t("conv.deleteBtn"), true))) return;
+      const wasActive = prefs.active === c.id;
       prefs.connections = prefs.connections.filter((x) => x !== c);
-      if (prefs.active === c.id) prefs.active = prefs.connections[0].id;
+      if (wasActive) { prefs.active = prefs.connections[0].id; if (typeof billingForget === "function") billingForget(); }
       savePrefs(); renderSettings();
     });
     r.append(use, ren, del);
@@ -3551,7 +3554,7 @@ function connection(p) {
   const field = (box, label, ph, prop) => {
     const l = el("label"); l.textContent = t(label);
     const i = el("input"); i.type = "text"; i.value = c[prop] || ""; if (ph) i.placeholder = t(ph); i.spellcheck = false;
-    i.addEventListener("change", () => { c[prop] = i.value.trim(); savePrefs(); syncFolders(); drawFolder(); });
+    i.addEventListener("change", () => { const prev = c[prop]; c[prop] = i.value.trim(); savePrefs(); if (prop === "url" && c[prop] !== prev && typeof billingForget === "function") billingForget(); syncFolders(); drawFolder(); });
     box.append(l, i);
   };
   field(g, "conn.name", null, "name");

@@ -831,6 +831,459 @@ test("Bridge __bridgeAsk renders distinct localized label and danger style for e
   assert.equal(dialogs[1].buttons[1][1], "primary");
 });
 
+// 10. R-106 Fix 1: Same-ID downgrade during SET preserves cqSeenProto2; no-ID old error/snapshot during confirm GET cannot terminate waiting.
+test("Same-ID downgrade during SET followed by no-ID old error keeps confirm GET alive until proto-2 snapshot arrives", () => {
+  const h = createHarness("zh");
+  h.ctx.renderSettings();
+  const get1 = h.cqMsgs()[0];
+  h.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(get1.request_id, { allowed: false })));
+  assert.ok(h.getText().includes("已关闭"));
+
+  // Start SET allowed=true, receive same-ID proto-1 downgrade -> pauses writes, keeps seen-proto-2, starts confirm GET.
+  h.getSwitch().click();
+  const set1 = h.cqMsgs()[1];
+  assert.equal(set1.t, "company_quota_set");
+  assert.equal(set1.allowed, true);
+  h.ctx.onCompanyQuota(JSON.stringify({ proto: 1, request_id: set1.request_id, allowed: true }));
+  assert.equal(h.cqMsgs().length, 3);
+  const confirm1 = h.cqMsgs()[2];
+  assert.equal(confirm1.t, "company_quota_get");
+  assert.notEqual(confirm1.request_id, set1.request_id);
+  assert.ok(h.getText().includes("待确认"));
+  assert.ok(!h.getText().includes("版本较旧"));
+
+  // Stray no-ID old error and no-ID old snapshot during confirm GET MUST be ignored (NOT trigger oldServer or drop confirm1).
+  h.ctx.onCompanyQuotaError(JSON.stringify({ message: "old no-id error" }));
+  h.ctx.onCompanyQuota(JSON.stringify({ allowed: false, balance_micro: 0 }));
+  assert.ok(h.getText().includes("待确认"), "must remain pending confirmation");
+  assert.ok(!h.getText().includes("版本较旧"), "no-ID old error must not classify connection as old server");
+  assert.equal(h.getTurnOffBtn().disabled, true, "writes remain blocked until proto-2 confirm GET succeeds");
+
+  // Matching proto-2 snapshot for confirm1 still arrives and restores confirmed state & write capability!
+  h.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(confirm1.request_id, { allowed: true })));
+  assert.ok(h.getText().includes("已允许"));
+  assert.ok(!h.getText().includes("待确认"));
+  assert.ok(!h.getText().includes("版本较旧"));
+  assert.equal(h.getSwitch().checked, true);
+  assert.equal(h.getSwitch().disabled, false);
+
+  // If confirm GET after same-ID downgrade times out, writes remain blocked, and manual Refresh STILL ignores no-ID old errors.
+  h.getSwitch().click();
+  const set2 = h.cqMsgs()[3];
+  h.ctx.onCompanyQuotaError(JSON.stringify({ proto: 1, request_id: set2.request_id, message: "downgraded" }));
+  const confirm2 = h.cqMsgs()[4];
+  assert.equal(confirm2.t, "company_quota_get");
+  h.advance(10_000);
+  assert.ok(h.getText().includes("待确认"));
+  assert.equal(h.getTurnOffBtn().disabled, true, "cannot write after downgrade until proto-2 re-confirmed");
+  h.ctx.cqSetAllowed(false);
+  assert.equal(h.cqMsgs().length, 5, "programmatic write blocked while cqCanWrite is false");
+
+  h.getRefreshBtn().click();
+  const get3 = h.cqMsgs()[5];
+  h.ctx.onCompanyQuotaError(JSON.stringify({ message: "another no-id error" }));
+  assert.ok(!h.getText().includes("版本较旧"), "connection already saw proto 2; no-ID error must not fail as old server");
+  h.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(get3.request_id, { allowed: false })));
+  assert.ok(h.getText().includes("已关闭"));
+  assert.equal(h.getSwitch().disabled, false);
+});
+
+// 11. Bidirectional out-of-order success and error packets (stale/foreign error vs active success, and stale/foreign success vs active error).
+test("Bidirectional out-of-order success and error replies are strictly filtered by active request_id", () => {
+  // Direction A: stale error for timed-out request + foreign error arrive while active confirm GET is awaiting success.
+  const h1 = createHarness("zh");
+  h1.ctx.renderSettings();
+  const g1 = h1.cqMsgs()[0];
+  h1.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(g1.request_id, { allowed: false })));
+
+  h1.getSwitch().click();
+  const s1 = h1.cqMsgs()[1];
+  h1.advance(10_000); // s1 times out -> confirm GET g2 sent
+  const g2 = h1.cqMsgs()[2];
+  assert.equal(g2.t, "company_quota_get");
+
+  // Out-of-order error for s1 and foreign error arrive before g2's success -> both ignored.
+  h1.ctx.onCompanyQuotaError(JSON.stringify({ proto: 2, request_id: s1.request_id, message: "company quota is temporarily unavailable" }));
+  h1.ctx.onCompanyQuotaError(JSON.stringify({ proto: 2, request_id: "foreign-err", message: "not enabled" }));
+  assert.ok(h1.getText().includes("待确认"));
+  assert.ok(!h1.getText().includes("暂不可用"));
+  assert.ok(!h1.getText().includes("未开放"));
+
+  // Real g2 success arrives -> completes cleanly.
+  h1.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(g2.request_id, { allowed: true })));
+  assert.ok(h1.getText().includes("已允许"));
+  assert.ok(!h1.getText().includes("待确认"));
+
+  // Late error for already-completed g2 is ignored.
+  h1.ctx.onCompanyQuotaError(JSON.stringify({ proto: 2, request_id: g2.request_id, message: "company quota is temporarily unavailable" }));
+  assert.ok(h1.getText().includes("已允许"));
+  assert.ok(!h1.getText().includes("暂不可用"));
+
+  // Direction B: stale success for timed-out request + foreign success arrive while active confirm GET will receive an error.
+  const h2 = createHarness("zh");
+  h2.ctx.renderSettings();
+  const g3 = h2.cqMsgs()[0];
+  h2.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(g3.request_id, { allowed: false })));
+
+  h2.getSwitch().click();
+  const s2 = h2.cqMsgs()[1];
+  h2.advance(10_000); // s2 times out -> confirm GET g4 sent
+  const g4 = h2.cqMsgs()[2];
+
+  // Out-of-order success for s2 and foreign success arrive before g4's error -> both ignored.
+  h2.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(s2.request_id, { allowed: true })));
+  h2.ctx.onCompanyQuota(JSON.stringify(fullSnapshot("foreign-ok", { allowed: true })));
+  assert.ok(h2.getText().includes("待确认"));
+  assert.ok(!h2.getText().includes("已允许"));
+
+  // Real g4 error arrives (unavailable) -> stays pending confirmation + unavailable, never adopts s2's stale allowed=true.
+  h2.ctx.onCompanyQuotaError(JSON.stringify({ proto: 2, request_id: g4.request_id, message: "company quota is temporarily unavailable" }));
+  assert.ok(h2.getText().includes("待确认"));
+  assert.ok(h2.getText().includes("暂不可用"));
+  assert.ok(!h2.getText().includes("已允许"));
+
+  // Late success for already-finished g4 is ignored.
+  h2.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(g4.request_id, { allowed: true })));
+  assert.ok(h2.getText().includes("待确认"));
+  assert.ok(!h2.getText().includes("已允许"));
+});
+
+// 12. R-106 Fix 2a: Non-write disconnect + another terminal changes value before reconnect.
+test("Non-write disconnect immediately marks auth pending & balances historical; reconnect picks up other terminal change", () => {
+  const h = createHarness("zh");
+  h.ctx.renderSettings();
+  const get1 = h.cqMsgs()[0];
+  h.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(get1.request_id, { allowed: false, balance_micro: 5_000_000, available_micro: 4_500_000 })));
+  assert.ok(h.getText().includes("已关闭"));
+  assert.ok(!h.getText().includes("历史数据"));
+
+  // Disconnect while NOT writing: authorization MUST immediately become pending, old balance marked historical.
+  h.ctx.online = false;
+  h.ctx.billingOffline();
+  assert.ok(h.getText().includes("待确认"), "must immediately mark pending confirmation on disconnect");
+  assert.ok(h.getText().includes("历史数据"), "retained old balance must be marked as historical data");
+  assert.ok(!h.getText().includes("已关闭"), "must not keep showing confirmed OFF across disconnect");
+  assert.ok(!h.getText().includes("已允许"));
+  assert.equal(h.getSwitch(), null);
+  assert.equal(h.getTurnOffBtn().disabled, true);
+
+  // Another terminal turns company quota ON while disconnected; now this client reconnects.
+  h.ctx.online = true;
+  h.ctx.billingOnline();
+  assert.equal(h.cqMsgs().length, 2);
+  const get2 = h.cqMsgs()[1];
+  assert.equal(get2.t, "company_quota_get");
+  assert.ok(h.getText().includes("待确认"), "remains pending while reconnect GET is in flight");
+  assert.ok(h.getText().includes("历史数据"));
+  assert.ok(!h.getText().includes("已关闭"));
+
+  // New snapshot reflects other terminal's change (allowed=true, updated balance).
+  h.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(get2.request_id, {
+    allowed: true,
+    balance_micro: 4_000_000,
+    available_micro: 3_500_000,
+    held_micro: 500_000,
+    running_held_micro: 300_000,
+    unknown_micro: 200_000,
+  })));
+  assert.ok(h.getText().includes("已允许"));
+  assert.ok(!h.getText().includes("待确认"));
+  assert.ok(!h.getText().includes("历史数据"));
+  assert.equal(h.getSwitch().checked, true);
+  assert.equal(h.getSwitch().disabled, false);
+  assert.ok(h.getValues().includes("4.00 €"));
+});
+
+// 13. R-106 Fix 2b: Reconnect GET timeout and unavailable MUST NOT reuse old ON or OFF state; explicit closed or Turn Off resolves it.
+test("Non-write reconnect GET timeout and unavailable never reuse old ON/OFF; Turn Off and explicit closed resolve state", () => {
+  // 13a. Read OFF -> disconnect -> reconnect -> GET times out (11s) -> must NOT show "已关闭" or "不再开始新的公司额度调用".
+  const h1 = createHarness("zh");
+  h1.ctx.renderSettings();
+  h1.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(h1.cqMsgs()[0].request_id, { allowed: false })));
+  assert.ok(h1.getText().includes("已关闭"));
+
+  h1.ctx.online = false;
+  h1.ctx.billingOffline();
+  h1.ctx.online = true;
+  h1.ctx.billingOnline();
+  assert.equal(h1.cqMsgs().length, 2);
+  h1.advance(11_000);
+  assert.ok(h1.getText().includes("待确认"));
+  assert.ok(h1.getText().includes("服务器没有回复"));
+  assert.ok(h1.getText().includes("历史数据"));
+  assert.ok(!h1.getText().includes("已关闭"), "must not reuse old OFF after reconnect GET timeout");
+  assert.ok(!h1.getText().includes("已允许"));
+  assert.ok(!h1.getText().includes("子任务等待自己的订阅重置"));
+  assert.equal(h1.getSwitch(), null);
+  assert.equal(h1.getTurnOffBtn().disabled, true, "cannot write before new connection negotiates proto 2");
+  assert.equal(h1.getRefreshBtn().disabled, false);
+
+  // 13b. Read ON -> seamless reconnect -> GET times out -> must NOT reuse old ON.
+  const h2 = createHarness("zh");
+  h2.ctx.renderSettings();
+  h2.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(h2.cqMsgs()[0].request_id, { allowed: true })));
+  h2.ctx.billingOnline();
+  assert.equal(h2.cqMsgs().length, 2);
+  h2.advance(11_000);
+  assert.ok(h2.getText().includes("待确认"));
+  assert.ok(h2.getText().includes("历史数据"));
+  assert.ok(!h2.getText().includes("已允许"), "must not reuse old ON after reconnect GET timeout");
+  assert.equal(h2.getSwitch(), null);
+
+  // 13c. Read OFF -> disconnect -> reconnect -> GET returns unavailable -> stays pending (NOT old OFF), Turn On blocked, Turn Off allowed -> explicit closed confirms OFF.
+  const h3 = createHarness("zh");
+  h3.ctx.renderSettings();
+  h3.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(h3.cqMsgs()[0].request_id, { allowed: false })));
+  h3.ctx.online = false;
+  h3.ctx.billingOffline();
+  h3.ctx.online = true;
+  h3.ctx.billingOnline();
+  const getReconn = h3.cqMsgs()[1];
+  h3.ctx.onCompanyQuotaError(JSON.stringify({
+    proto: 2,
+    request_id: getReconn.request_id,
+    message: "company quota is temporarily unavailable",
+  }));
+  assert.ok(h3.getText().includes("待确认"), "unavailable after reconnect must stay pending, not reuse old OFF");
+  assert.ok(h3.getText().includes("暂不可用"));
+  assert.ok(!h3.getText().includes("已关闭"));
+  assert.ok(!h3.getText().includes("已允许"));
+  assert.equal(h3.getSwitch(), null);
+  h3.ctx.cqSetAllowed(true);
+  assert.equal(h3.cqMsgs().length, 2, "Turn On blocked while pending/unavailable");
+
+  // User clicks Turn Off (重新关闭) -> sends SET allowed=false -> explicit closed reply confirms OFF.
+  const offBtn = h3.getTurnOffBtn();
+  assert.ok(offBtn);
+  assert.equal(offBtn.disabled, false, "Turn Off enabled after proto-2 reply on new connection");
+  offBtn.click();
+  const setOff = h3.cqMsgs()[2];
+  assert.equal(setOff.t, "company_quota_set");
+  assert.equal(setOff.allowed, false);
+  h3.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: setOff.request_id,
+    allowed: false,
+    closed: true,
+    company_quota_unavailable: true,
+  }));
+  assert.ok(h3.getText().includes("已关闭"), "explicit closed reply restores confirmed OFF");
+  assert.ok(!h3.getText().includes("待确认"));
+  assert.equal(h3.getSwitch().checked, false);
+  assert.equal(h3.getSwitch().disabled, true);
+
+  // 13d. Previously closed:true -> disconnect -> reconnect -> GET returns unavailable -> must NOT reuse old closed OFF.
+  h3.ctx.online = false;
+  h3.ctx.billingOffline();
+  assert.ok(h3.getText().includes("待确认"));
+  assert.ok(!h3.getText().includes("已关闭"));
+  h3.ctx.online = true;
+  h3.ctx.billingOnline();
+  const getReconn2 = h3.cqMsgs()[3];
+  h3.ctx.onCompanyQuotaError(JSON.stringify({
+    proto: 2,
+    request_id: getReconn2.request_id,
+    message: "company quota is currently disabled",
+  }));
+  assert.ok(h3.getText().includes("待确认"));
+  assert.ok(!h3.getText().includes("已关闭"));
+  assert.equal(h3.getSwitch(), null);
+});
+
+// 14. Confirm reread times out again after SET enable timeout, then user re-closes (回读再超时、重新关闭).
+test("SET enable timeout followed by confirm reread timeout stays pending and allows re-closing to confirmed OFF", () => {
+  const h = createHarness("zh");
+  h.ctx.renderSettings();
+  h.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(h.cqMsgs()[0].request_id, { allowed: false })));
+
+  // Enable times out -> one auto-reread GET -> reread also times out.
+  h.getSwitch().click();
+  assert.equal(h.cqMsgs()[1].allowed, true);
+  h.advance(10_000);
+  assert.equal(h.cqMsgs().length, 3);
+  assert.equal(h.cqMsgs()[2].t, "company_quota_get");
+  h.advance(10_000);
+  assert.equal(h.cqMsgs().length, 3, "no second automatic reread");
+  assert.ok(h.getText().includes("待确认"));
+  assert.ok(h.getText().includes("服务器没有回复"));
+  assert.ok(!h.getText().includes("已允许"));
+  assert.ok(!h.getText().includes("已关闭"));
+  assert.equal(h.getSwitch(), null);
+
+  // Turn On is blocked; user re-closes via Turn Off button -> confirmed OFF.
+  h.ctx.cqSetAllowed(true);
+  assert.equal(h.cqMsgs().length, 3);
+  const offBtn = h.getTurnOffBtn();
+  assert.equal(offBtn.disabled, false);
+  offBtn.click();
+  const setClose = h.cqMsgs()[3];
+  assert.equal(setClose.t, "company_quota_set");
+  assert.equal(setClose.allowed, false);
+  h.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(setClose.request_id, { allowed: false })));
+  assert.ok(h.getText().includes("已关闭"));
+  assert.ok(!h.getText().includes("待确认"));
+  assert.equal(h.getSwitch().checked, false);
+});
+
+// 15. R-106 Fix 3a: Contradictory micro-euro amounts prompt refresh and suppress empty-account notice.
+test("Contradictory amounts prompt refresh and suppress empty-account notice", () => {
+  // 15a. Codex exact counterexample: balance=0, available=0, held=0, running=300000, unknown=200000, empty holds/lines.
+  const h1 = createHarness("zh");
+  h1.ctx.renderSettings();
+  h1.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: h1.cqMsgs()[0].request_id,
+    allowed: true,
+    balance_micro: 0,
+    available_micro: 0,
+    held_micro: 0,
+    running_held_micro: 300_000,
+    unknown_micro: 200_000,
+    holds: [],
+    lines: [],
+  }));
+  assert.ok(h1.getText().includes("不一致"), "must flag inconsistent amounts");
+  assert.ok(h1.getText().includes("刷新"), "must prompt refresh");
+  assert.ok(!h1.getText().includes("余额为零"), "must NOT show empty-account notice on contradictory amounts");
+
+  // 15b. available_micro !== balance_micro - held_micro.
+  const h2 = createHarness("zh");
+  h2.ctx.renderSettings();
+  h2.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: h2.cqMsgs()[0].request_id,
+    allowed: true,
+    balance_micro: 5_000_000,
+    available_micro: 5_000_000,
+    held_micro: 500_000,
+    running_held_micro: 300_000,
+    unknown_micro: 200_000,
+    holds: [],
+    lines: [],
+  }));
+  assert.ok(h2.getText().includes("不一致"));
+  assert.ok(h2.getText().includes("刷新"));
+  assert.ok(!h2.getText().includes("余额为零"));
+
+  // 15c. Zero balance & available with non-zero consistent held (available !== balance - held).
+  const h3 = createHarness("zh");
+  h3.ctx.renderSettings();
+  h3.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: h3.cqMsgs()[0].request_id,
+    allowed: true,
+    balance_micro: 0,
+    available_micro: 0,
+    held_micro: 500_000,
+    running_held_micro: 300_000,
+    unknown_micro: 200_000,
+    holds: [],
+    lines: [],
+  }));
+  assert.ok(h3.getText().includes("不一致"));
+  assert.ok(!h3.getText().includes("余额为零"));
+
+  // 15d. Negative split hold cancelling out to 0.
+  const h4 = createHarness("zh");
+  h4.ctx.renderSettings();
+  h4.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: h4.cqMsgs()[0].request_id,
+    allowed: true,
+    balance_micro: 0,
+    available_micro: 0,
+    held_micro: 0,
+    running_held_micro: -200_000,
+    unknown_micro: 200_000,
+    holds: [],
+    lines: [],
+  }));
+  assert.ok(h4.getText().includes("不一致"));
+  assert.ok(!h4.getText().includes("余额为零"));
+});
+
+// 16. R-106 Fix 3b: Fractional and unsafe-integer micro-euro amounts are rejected (never truncated), prompt refresh, and suppress empty-account notice.
+test("Fractional and unsafe-integer micro-euro amounts show em-dash, prompt refresh, and suppress empty-account notice", () => {
+  // 16a. Fractional top-level micro amounts.
+  const h1 = createHarness("zh");
+  h1.ctx.renderSettings();
+  h1.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: h1.cqMsgs()[0].request_id,
+    allowed: true,
+    balance_micro: 0.5,
+    available_micro: 0.5,
+    held_micro: 0,
+    running_held_micro: 0,
+    unknown_micro: 0,
+    holds: [],
+    lines: [],
+  }));
+  assert.deepEqual(h1.getValues(), ["—", "—", "0.00 €", "0.00 €"]);
+  assert.ok(h1.getText().includes("刷新"));
+  assert.ok(!h1.getText().includes("余额为零"));
+
+  // 16b. Fractional split holds.
+  const h2 = createHarness("zh");
+  h2.ctx.renderSettings();
+  h2.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: h2.cqMsgs()[0].request_id,
+    allowed: true,
+    balance_micro: 1_000_000,
+    available_micro: 999_800,
+    held_micro: 200,
+    running_held_micro: 120.5,
+    unknown_micro: 79.5,
+    holds: [],
+    lines: [],
+  }));
+  assert.deepEqual(h2.getValues(), ["1.00 €", "0.9998 €", "—", "—"]);
+  assert.ok(h2.getText().includes("刷新"));
+  assert.ok(!h2.getText().includes("余额为零"));
+
+  // 16c. Unsafe integers beyond Number.MAX_SAFE_INTEGER.
+  const unsafe = Number.MAX_SAFE_INTEGER + 1;
+  const h3 = createHarness("zh");
+  h3.ctx.renderSettings();
+  h3.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: h3.cqMsgs()[0].request_id,
+    allowed: true,
+    balance_micro: unsafe,
+    available_micro: unsafe,
+    held_micro: 0,
+    running_held_micro: 0,
+    unknown_micro: 0,
+    holds: [],
+    lines: [],
+  }));
+  assert.deepEqual(h3.getValues(), ["—", "—", "0.00 €", "0.00 €"]);
+  assert.ok(h3.getText().includes("刷新"));
+  assert.ok(!h3.getText().includes("余额为零"));
+
+  // 16d. Fractional hold/statement-line micro fields render em-dash and prompt refresh.
+  const h4 = createHarness("zh");
+  h4.ctx.renderSettings();
+  h4.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: h4.cqMsgs()[0].request_id,
+    allowed: true,
+    balance_micro: 1_000_000,
+    available_micro: 1_000_000,
+    held_micro: 0,
+    running_held_micro: 0,
+    unknown_micro: 0,
+    holds: [{ created_at: 1700000000, reference: "t1", amount: 123.5, spent: 0 }],
+    lines: [{ at: 1700000000, kind: "usage", delta: -0.5, model: "claude", note: "frac" }],
+  }));
+  assert.ok(h4.getText().includes("不一致"));
+  assert.ok(h4.getText().includes("刷新"));
+  assert.ok(!h4.getText().includes("0.000123 €"), "fractional hold amount must not be truncated");
+  assert.equal(h4.ctx.cqEuro(123.5), "—");
+  assert.equal(h4.ctx.cqEuro(unsafe), "—");
+});
+
 (async () => {
   let passed = 0;
   for (const { name, fn } of tests) {
