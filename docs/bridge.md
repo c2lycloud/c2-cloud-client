@@ -80,8 +80,8 @@ App 在执行每个调用之前检查权限。
 | | `normal`（普通） | `full`（完全控制） |
 |---|---|---|
 | 对话：发消息、停止、回答 Claude 的问题和计划、历史、搜索、改名、归档 | ✅ | ✅ |
-| 云端文件：上传、下载、列目录；读取状态、用量、设置、订阅；终端模式 | ✅ | ✅ |
-| 删除对话或文件、分享对话、导出数据、改 Claude 设置/指令/记忆、装删插件、在容器里运行命令、续费、卡密、工单 | ⚠️ 每次弹窗问用户 | ✅ |
+| 云端文件：上传、下载、列目录；读取状态、用量、设置、订阅、公司额度；终端模式 | ✅ | ✅ |
+| 删除对话或文件、分享对话、导出数据、改 Claude 设置/指令/记忆、装删插件、在容器里运行命令、续费、卡密、工单、开关公司额度 | ⚠️ 每次弹窗问用户 | ✅ |
 | 本机命令和本机文件、本机对话备份、删除全部对话、导入数据、App 的其他本机命令 | ❌ | ✅ |
 | 改连接地址和证书指纹、改安全开关（运行命令前先问、只写项目文件夹、网络、项目文件夹、MCP、hooks）、**替用户回答本机操作授权**（`consent_reply`）、搬账号、换 Claude 登录、手机配对、装更新、管理桥接本身 | ❌ | ❌ 只能在 App 窗口里操作 |
 
@@ -153,6 +153,7 @@ App 主窗口没开时回 `ok: false`，`"the C2 window is not open"`。
 - **直接执行**：`chat_list`、`chat_send`、`chat_stop`、`chat_answer`、`chat_rewind`、`chat_history`、`chat_export`、`chat_transcript`、`chat_search`、`chat_rename`、`chat_archive`、`chat_refine`、`file_put`、`file_cancel`、`file_list`、`file_get`、`cloud_undo`、`sub_get`、`account_get`、`settings_get`、`instructions_get`、`memory_get`、`plugins_get`、`cloud_get`、`limit_resets`、`company_quota_get`、`ticket_list`、`ticket_get`、`shop_get`、`term_*`、`report`、`account_ask`
 - **先问用户**：`chat_delete`、`chat_share`、`file_remove`、`export_mine`、`shell_run`、`settings_set`、`instructions_set`、`memory_set`、`plugin_install`、`plugin_remove`、`sub_renew`、`invoice_open`、`limit_reset_use`、`company_quota_set`、`ticket_new`、`ticket_reply`、`ticket_close`、`redeem_card`、`redeem_month`、`shop_order`
 - 其他一律拒绝（包括以后新增、还没归类的消息）。
+- `company_quota_get` / `company_quota_set` 支持可选字段 `request_id`（字符串）；服务器回复的 `company_quota` 和失败事件 `company_quota_error`（`{request_id, message}`）会原样带回。因为桥接和 App 窗口共用同一连接，建议带上自己的 `request_id` 并按它匹配回复，避免和 App 窗口自己的请求混淆。
 
 App 的其他命令（本机文件、备份、MCP 等）只对 `full` 程序开放，名字和参数见开源客户端
 `apps/desktop/src-tauri/src/main.rs` 末尾的命令列表。

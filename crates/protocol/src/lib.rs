@@ -180,12 +180,23 @@ pub enum ClientMsg {
     /// JSON status with `used`: {result, reason, left}).
     LimitResetUse { grant_id: String },
     /// V2-604 3b: the employee's own company quota, read only: balance, what running steps
-    /// hold, the latest statement lines and their setting (answered with a `ChatEvent` of
-    /// kind `company_quota`: JSON {allowed, balance, available, held, holds, lines, …}).
-    CompanyQuotaGet,
-    /// Their own setting "allow the company quota" (on by default); off, their steps wait
-    /// for their subscription to reset instead. Answered like `CompanyQuotaGet`.
-    CompanyQuotaSet { allowed: bool },
+    /// hold, pending-verification amounts, the latest statement lines and their setting
+    /// (answered with a `ChatEvent` of kind `company_quota`: JSON `{request_id?, allowed,
+    /// balance_micro, available_micro, held_micro, running_held_micro, unknown_micro,
+    /// balance, available, held, unknown, holds, lines, …}`, or kind `company_quota_error`:
+    /// JSON `{request_id, message}`).
+    CompanyQuotaGet {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        request_id: String,
+    },
+    /// Their own setting "allow the company quota" (on by default); off, no new company-quota
+    /// calls start (calls already sent still settle). Answered like `CompanyQuotaGet` (or
+    /// `company_quota_error`: JSON `{request_id, message}`).
+    CompanyQuotaSet {
+        allowed: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        request_id: String,
+    },
     /// A backup of the employee's own conversations for this computer: sent back as
     /// `ChatEvent`s of kind `lbackup_chunk`, JSON {name, seq, data (base64), last, size},
     /// or one of kind `lbackup_error`.
@@ -1685,6 +1696,19 @@ pub mod crypto {
     }
 }
 
+/// `ChatEvent` kind for a company-quota reply (`{request_id?, allowed, balance_micro, …}`).
+pub const COMPANY_QUOTA_EVENT: &str = "company_quota";
+/// `ChatEvent` kind for a company-quota error (`{request_id, message}`).
+pub const COMPANY_QUOTA_ERROR_EVENT: &str = "company_quota_error";
+
+/// Payload of a `ChatEvent` of kind [`COMPANY_QUOTA_ERROR_EVENT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanyQuotaError {
+    #[serde(default)]
+    pub request_id: String,
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1692,22 +1716,86 @@ mod tests {
 
     #[test]
     fn company_quota_msgs_serialize_and_deserialize() {
-        let get = ClientMsg::CompanyQuotaGet;
-        let v = serde_json::to_value(&get).unwrap();
+        // Legacy wire format without request_id stays compatible in both directions.
+        let get_plain = ClientMsg::CompanyQuotaGet { request_id: String::new() };
+        let v = serde_json::to_value(&get_plain).unwrap();
         assert_eq!(v, json!({ "t": "company_quota_get" }));
-        assert!(matches!(decode::<ClientMsg>(&encode(&get).unwrap()).unwrap(), ClientMsg::CompanyQuotaGet));
+        match decode::<ClientMsg>(&encode(&get_plain).unwrap()).unwrap() {
+            ClientMsg::CompanyQuotaGet { request_id } => assert!(request_id.is_empty()),
+            other => panic!("expected CompanyQuotaGet, got {other:?}"),
+        }
+        match serde_json::from_value::<ClientMsg>(json!({ "t": "company_quota_get" })).unwrap() {
+            ClientMsg::CompanyQuotaGet { request_id } => assert!(request_id.is_empty()),
+            other => panic!("expected CompanyQuotaGet, got {other:?}"),
+        }
+
+        // With request_id present.
+        let get_req = ClientMsg::CompanyQuotaGet { request_id: "cq-1".into() };
+        let v = serde_json::to_value(&get_req).unwrap();
+        assert_eq!(v, json!({ "t": "company_quota_get", "request_id": "cq-1" }));
+        match decode::<ClientMsg>(&encode(&get_req).unwrap()).unwrap() {
+            ClientMsg::CompanyQuotaGet { request_id } => assert_eq!(request_id, "cq-1"),
+            other => panic!("expected CompanyQuotaGet, got {other:?}"),
+        }
 
         for allowed in [true, false] {
-            let set = ClientMsg::CompanyQuotaSet { allowed };
-            let v = serde_json::to_value(&set).unwrap();
+            let set_plain = ClientMsg::CompanyQuotaSet { allowed, request_id: String::new() };
+            let v = serde_json::to_value(&set_plain).unwrap();
             assert_eq!(v, json!({ "t": "company_quota_set", "allowed": allowed }));
-            match decode::<ClientMsg>(&encode(&set).unwrap()).unwrap() {
-                ClientMsg::CompanyQuotaSet { allowed: got } => assert_eq!(got, allowed),
+            match decode::<ClientMsg>(&encode(&set_plain).unwrap()).unwrap() {
+                ClientMsg::CompanyQuotaSet { allowed: got, request_id } => {
+                    assert_eq!(got, allowed);
+                    assert!(request_id.is_empty());
+                }
+                other => panic!("expected CompanyQuotaSet, got {other:?}"),
+            }
+
+            let set_req = ClientMsg::CompanyQuotaSet { allowed, request_id: "cq-2".into() };
+            let v = serde_json::to_value(&set_req).unwrap();
+            assert_eq!(v, json!({ "t": "company_quota_set", "allowed": allowed, "request_id": "cq-2" }));
+            match decode::<ClientMsg>(&encode(&set_req).unwrap()).unwrap() {
+                ClientMsg::CompanyQuotaSet { allowed: got, request_id } => {
+                    assert_eq!(got, allowed);
+                    assert_eq!(request_id, "cq-2");
+                }
                 other => panic!("expected CompanyQuotaSet, got {other:?}"),
             }
         }
 
         // `allowed` is required for CompanyQuotaSet.
         assert!(serde_json::from_value::<ClientMsg>(json!({ "t": "company_quota_set" })).is_err());
+        assert!(serde_json::from_value::<ClientMsg>(json!({ "t": "company_quota_set", "request_id": "cq-3" })).is_err());
+    }
+
+    #[test]
+    fn company_quota_error_event_round_trips() {
+        let payload = CompanyQuotaError {
+            request_id: "cq-9".into(),
+            message: "company quota unavailable".into(),
+        };
+        let v = serde_json::to_value(&payload).unwrap();
+        assert_eq!(v, json!({ "request_id": "cq-9", "message": "company quota unavailable" }));
+        let decoded: CompanyQuotaError = serde_json::from_value(v).unwrap();
+        assert_eq!(decoded, payload);
+
+        // Missing request_id defaults to empty string.
+        let legacy: CompanyQuotaError = serde_json::from_value(json!({ "message": "failed" })).unwrap();
+        assert_eq!(legacy, CompanyQuotaError { request_id: String::new(), message: "failed".into() });
+
+        // Round-trip inside ServerMsg::ChatEvent with kind `company_quota_error`.
+        let ev = ServerMsg::ChatEvent {
+            session: String::new(),
+            kind: COMPANY_QUOTA_ERROR_EVENT.into(),
+            text: serde_json::to_string(&payload).unwrap(),
+        };
+        match decode::<ServerMsg>(&encode(&ev).unwrap()).unwrap() {
+            ServerMsg::ChatEvent { session, kind, text } => {
+                assert!(session.is_empty());
+                assert_eq!(kind, "company_quota_error");
+                let parsed: CompanyQuotaError = serde_json::from_str(&text).unwrap();
+                assert_eq!(parsed, payload);
+            }
+            other => panic!("expected ChatEvent, got {other:?}"),
+        }
     }
 }

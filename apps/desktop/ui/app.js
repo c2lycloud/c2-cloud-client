@@ -3275,7 +3275,7 @@ listen("c2ly-chat", (e) => {
   if (v.t === "event" && !v.session && /^(sub|inv|tk)_/.test(v.kind)) { if (typeof onBilling === "function") onBilling(v.kind, v.text); return; }
   // V2-604 3b: company quota balance, holds and statement lines (kept out of report logs).
   if (v.t === "event" && !v.session && v.kind === "company_quota") { if (typeof onCompanyQuota === "function") onCompanyQuota(v.text); return; }
-  if (v.t === "event" && !v.session && v.kind === "error" && typeof onCompanyQuotaError === "function" && onCompanyQuotaError(v.text)) return;
+  if (v.t === "event" && !v.session && v.kind === "company_quota_error") { if (typeof onCompanyQuotaError === "function") onCompanyQuotaError(v.text); return; }
   // Terminal companion pairing code is one-time secret: never copy into recent log.
   if (v.t === "event" && !v.session && v.kind === "companion_pair") { showCompanionPair(v.text); return; }
   if (v.t !== "history" && v.t !== "sessions") logRecent(v.t === "event" ? "event:" + v.kind : v.t, v.t === "event" ? (v.session || "").slice(0, 8) + " " + v.text : JSON.stringify(v));

@@ -500,9 +500,17 @@ mod tests {
         assert_eq!(verdict(Scope::Normal, "control", &ctl("chat_list")), Verdict::Allow);
         assert_eq!(verdict(Scope::Normal, "control", &ctl("file_get")), Verdict::Allow);
         assert_eq!(verdict(Scope::Normal, "control", &ctl("company_quota_get")), Verdict::Allow);
+        assert_eq!(
+            verdict(Scope::Normal, "control", &json!({ "msg": { "t": "company_quota_get", "request_id": "cq-1" } })),
+            Verdict::Allow
+        );
         assert_eq!(verdict(Scope::Normal, "control", &ctl("chat_delete")), Verdict::Ask("chat_delete s1".into()));
         assert!(matches!(verdict(Scope::Normal, "control", &ctl("settings_set")), Verdict::Ask(_)));
         assert!(matches!(verdict(Scope::Normal, "control", &ctl("company_quota_set")), Verdict::Ask(_)));
+        assert!(matches!(
+            verdict(Scope::Normal, "control", &json!({ "msg": { "t": "company_quota_set", "allowed": false, "request_id": "cq-2" } })),
+            Verdict::Ask(_)
+        ));
         for t in ["chat_delete_all", "transfer_start", "login_code_new", "account_logout", "conv_stored", "mobile_pair", "companion_pair_start", "companion_list", "companion_revoke", "import_chunk", "made_up"] {
             assert_eq!(verdict(Scope::Normal, "control", &ctl(t)), Verdict::Deny, "{t}");
         }

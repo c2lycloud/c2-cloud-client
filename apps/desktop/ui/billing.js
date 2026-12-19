@@ -6,6 +6,7 @@
 let subState = null, subBusy = false, subNote = "", subNoteErr = false;
 let tkList = null, tkThread = null, tkBusy = false, tkErr = "", tkNew = false;
 let cqState = null, cqPending = false, cqBusy = false, cqErr = "", cqUnsupported = false, cqTimer = null;
+let cqReqId = "", cqReqSeq = 0, cqEverAnswered = false;
 const tkDraft = { subject: "", text: "", reply: "" };
 
 function billingOnline() {
@@ -185,27 +186,40 @@ function tkThreadView(p) {
 function cqClearTimer() {
   if (cqTimer) { clearTimeout(cqTimer); cqTimer = null; }
 }
+function cqNextReqId() {
+  cqReqSeq += 1;
+  return "cq-" + Date.now().toString(36) + "-" + cqReqSeq;
+}
+function cqHasNum(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
 function cqForget() {
   cqClearTimer();
   cqState = null; cqPending = false; cqBusy = false; cqErr = ""; cqUnsupported = false;
+  cqReqId = ""; cqEverAnswered = false;
 }
 function cqRedraw() {
   if (settingsOpen && currentTab === "company_quota") renderSettings();
 }
 function cqRefresh() {
-  if (!online) return;
+  if (!online || cqBusy) return;
   cqClearTimer();
-  cqPending = true; cqErr = ""; cqUnsupported = false;
-  const initial = !cqState;
+  const reqId = cqNextReqId();
+  cqReqId = reqId;
+  cqPending = true; cqBusy = false; cqErr = ""; cqUnsupported = false;
+  const initial = !cqEverAnswered && !cqState;
   cqTimer = setTimeout(() => {
+    if (cqReqId !== reqId) return;
     cqTimer = null;
-    if (!cqPending) return;
+    cqReqId = "";
     cqPending = false; cqBusy = false;
-    if (initial && !cqState) cqUnsupported = true; else cqErr = t("cq.noAnswer");
+    if (!cqEverAnswered && !cqState) { cqUnsupported = true; cqErr = ""; } else { cqErr = t("cq.noAnswer"); }
     cqRedraw();
   }, initial ? 6000 : 10000);
-  invoke("control", { msg: { t: "company_quota_get" } }).catch((e) => {
+  invoke("control", { msg: { t: "company_quota_get", request_id: reqId } }).catch((e) => {
+    if (cqReqId !== reqId) return;
     cqClearTimer();
+    cqReqId = "";
     cqPending = false; cqBusy = false;
     cqErr = serverText(String(e));
     cqRedraw();
@@ -214,52 +228,66 @@ function cqRefresh() {
 function cqSetAllowed(allowed) {
   if (!online || cqBusy) return;
   cqClearTimer();
+  const reqId = cqNextReqId();
+  cqReqId = reqId;
   cqPending = true; cqBusy = true; cqErr = "";
   cqRedraw();
   cqTimer = setTimeout(() => {
+    if (cqReqId !== reqId) return;
     cqTimer = null;
-    if (!cqPending && !cqBusy) return;
-    cqPending = false; cqBusy = false; cqErr = t("cq.noAnswer");
+    cqReqId = "";
+    cqPending = false; cqBusy = false;
+    if (!cqEverAnswered && !cqState) { cqUnsupported = true; cqErr = ""; } else { cqErr = t("cq.noAnswer"); }
     cqRedraw();
   }, 10000);
-  invoke("control", { msg: { t: "company_quota_set", allowed: !!allowed } }).catch((e) => {
+  invoke("control", { msg: { t: "company_quota_set", allowed: !!allowed, request_id: reqId } }).catch((e) => {
+    if (cqReqId !== reqId) return;
     cqClearTimer();
+    cqReqId = "";
     cqPending = false; cqBusy = false;
     cqErr = serverText(String(e));
     cqRedraw();
   });
 }
 function onCompanyQuota(text) {
-  cqClearTimer();
-  cqPending = false; cqBusy = false; cqUnsupported = false;
   let v = null;
   try { v = JSON.parse(text); } catch {}
-  if (!v || typeof v !== "object") { cqErr = t("cq.noAnswer"); return cqRedraw(); }
+  if (!v || typeof v !== "object") return;
+  const rid = typeof v.request_id === "string" ? v.request_id : "";
+  if (!cqPending || !cqReqId || rid !== cqReqId) return;
+  cqClearTimer();
+  cqReqId = "";
+  cqPending = false; cqBusy = false; cqUnsupported = false; cqEverAnswered = true;
   cqErr = "";
   cqState = v;
   cqRedraw();
 }
 function onCompanyQuotaError(text) {
-  const active = cqPending || (settingsOpen && currentTab === "company_quota");
-  if (!active) return false;
+  let v = null;
+  try { v = JSON.parse(text); } catch {}
+  if (!v || typeof v !== "object") return;
+  const rid = typeof v.request_id === "string" ? v.request_id : "";
+  if (!cqPending || !cqReqId || rid !== cqReqId) return;
   cqClearTimer();
-  cqPending = false; cqBusy = false;
-  const msg = String(text || "");
-  if (/unknown variant|not enabled|not supported|disabled/i.test(msg)) {
-    cqUnsupported = true; cqErr = "";
+  cqReqId = "";
+  cqPending = false; cqBusy = false; cqEverAnswered = true;
+  const msg = typeof v.message === "string" ? v.message : "";
+  if (/not enabled|not supported|disabled/i.test(msg)) {
+    cqState = null; cqUnsupported = true; cqErr = "";
   } else {
-    cqErr = serverText(msg);
+    cqErr = serverText(msg || t("cq.noAnswer"));
   }
   cqRedraw();
-  return true;
 }
 function cqEuro(micro, signed) {
-  const n = Number(micro) || 0;
+  const raw = Number(micro);
+  const n = Number.isFinite(raw) ? Math.trunc(raw) : 0;
   const sign = n < 0 ? "-" : (signed && n > 0 ? "+" : "");
   const abs = Math.abs(n);
-  const cents = Math.floor(abs / 10000);
-  if (abs > 0 && cents === 0) return `${sign}${(abs / 1e6).toFixed(4)} €`;
-  return `${sign}${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")} €`;
+  const euros = Math.floor(abs / 1000000);
+  const frac = String(abs % 1000000).padStart(6, "0").replace(/0+$/, "");
+  const dec = frac.length < 2 ? frac.padEnd(2, "0") : frac;
+  return `${sign}${euros}.${dec} €`;
 }
 function cqTime(sec) {
   return sec ? new Date(sec * 1000).toLocaleString(locale(), { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
@@ -301,19 +329,28 @@ function companyQuotaTab(p) {
     p.appendChild(el("p", "hint", escHtml(t("cq.notEnabled"))));
     return;
   }
-  const balMicro = Number(s.balance_micro) || 0;
-  const availMicro = Number(s.available_micro) || 0;
-  const heldMicro = Number(s.held_micro) || 0;
+  const balMicro = cqHasNum(s.balance_micro) ? s.balance_micro : 0;
+  const availMicro = cqHasNum(s.available_micro) ? s.available_micro : 0;
+  const hasHeld = cqHasNum(s.held_micro);
+  const hasRunning = cqHasNum(s.running_held_micro);
+  const hasUnknown = cqHasNum(s.unknown_micro);
+  const heldMicro = hasHeld ? s.held_micro : 0;
+  const runningMicro = hasRunning
+    ? s.running_held_micro
+    : (hasUnknown && hasHeld ? Math.max(0, s.held_micro - s.unknown_micro) : null);
+  const unknownMicro = hasUnknown ? s.unknown_micro : null;
+  const totalHeldMicro = (hasRunning && hasUnknown)
+    ? (s.running_held_micro + s.unknown_micro)
+    : (hasHeld ? s.held_micro : ((hasRunning ? s.running_held_micro : 0) + (hasUnknown ? s.unknown_micro : 0)));
   const holds = Array.isArray(s.holds) ? s.holds : [];
   const lines = Array.isArray(s.lines) ? s.lines : [];
-  const balText = typeof s.balance === "string" && s.balance ? s.balance : cqEuro(balMicro);
-  const availText = typeof s.available === "string" && s.available ? s.available : cqEuro(availMicro);
-  const heldText = typeof s.held === "string" && s.held ? s.held : cqEuro(heldMicro);
-  const emptyAccount = balMicro === 0 && availMicro === 0 && heldMicro === 0 && !holds.length && !lines.length;
+  const balText = cqHasNum(s.balance_micro) ? cqEuro(s.balance_micro) : (typeof s.balance === "string" && s.balance ? s.balance : cqEuro(0));
+  const availText = cqHasNum(s.available_micro) ? cqEuro(s.available_micro) : (typeof s.available === "string" && s.available ? s.available : cqEuro(0));
+  const emptyAccount = balMicro === 0 && availMicro === 0 && totalHeldMicro === 0 && !holds.length && !lines.length;
 
   if (emptyAccount) {
     p.appendChild(el("p", "hint", escHtml(t("cq.emptyNotice"))));
-  } else if (balMicro <= 0 && heldMicro === 0) {
+  } else if (balMicro <= 0 && totalHeldMicro === 0) {
     p.appendChild(el("p", "hint", escHtml(t("cq.zeroBalance"))));
   }
 
@@ -329,7 +366,25 @@ function companyQuotaTab(p) {
   const val = (txt, cls) => { const b = el("b", "cqval" + (cls ? " " + cls : ""), ""); b.textContent = txt; return b; };
   p.appendChild(row(t("cq.balance"), t("cq.balanceD"), val(balText)));
   p.appendChild(row(t("cq.available"), t("cq.availableD"), val(availText, availMicro > 0 ? "status-ok" : "")));
-  p.appendChild(row(t("cq.held"), holds.length ? t("cq.heldCount", { n: holds.length }) : t("cq.heldD"), val(heldText)));
+  if (runningMicro !== null || unknownMicro !== null) {
+    if (runningMicro !== null) {
+      p.appendChild(row(
+        t("cq.runningHeld"),
+        holds.length ? t("cq.runningHeldCount", { n: holds.length }) : t("cq.runningHeldD"),
+        val(cqEuro(runningMicro)),
+      ));
+    }
+    if (unknownMicro !== null) {
+      p.appendChild(row(
+        t("cq.unknown"),
+        t("cq.unknownD"),
+        val(cqEuro(unknownMicro), unknownMicro > 0 ? "status-warn" : ""),
+      ));
+    }
+  } else {
+    const heldText = hasHeld ? cqEuro(heldMicro) : (typeof s.held === "string" && s.held ? s.held : cqEuro(0));
+    p.appendChild(row(t("cq.held"), t("cq.heldD"), val(heldText)));
+  }
 
   if (holds.length) {
     p.appendChild(heading("cq.holds"));
