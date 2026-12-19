@@ -5,16 +5,19 @@
 // Loaded after app.js and uses its helpers. Globals here start with sub/tk/billing.
 let subState = null, subBusy = false, subNote = "", subNoteErr = false;
 let tkList = null, tkThread = null, tkBusy = false, tkErr = "", tkNew = false;
+let cqState = null, cqPending = false, cqBusy = false, cqErr = "", cqUnsupported = false, cqTimer = null;
 const tkDraft = { subject: "", text: "", reply: "" };
 
 function billingOnline() {
   invoke("control", { msg: { t: "sub_get" } }).catch(() => {});
   invoke("control", { msg: { t: "ticket_list" } }).catch(() => {});
+  if (settingsOpen && currentTab === "company_quota") cqRefresh();
 }
 // Another account: nothing of the one before stays on screen.
 function billingForget() {
   subState = null; subBusy = false; subNote = ""; subNoteErr = false;
   tkList = null; tkThread = null; tkBusy = false; tkErr = ""; tkDraft.subject = tkDraft.text = tkDraft.reply = "";
+  cqForget();
   billingNav();
 }
 function tkUnread() { return ((tkList && tkList.tickets) || []).reduce((n, x) => n + (x.unread || 0), 0); }
@@ -174,4 +177,217 @@ function tkThreadView(p) {
   });
   const acts = el("div", "tkacts", ""); acts.append(close, send);
   p.append(text, acts);
+}
+
+// ---- company quota (V2-604 3b) -------------------------------------------------------
+// The customer's own company quota: read-only balance, available credit, active holds,
+// recent statement lines, and their own "allow company quota" switch.
+function cqClearTimer() {
+  if (cqTimer) { clearTimeout(cqTimer); cqTimer = null; }
+}
+function cqForget() {
+  cqClearTimer();
+  cqState = null; cqPending = false; cqBusy = false; cqErr = ""; cqUnsupported = false;
+}
+function cqRedraw() {
+  if (settingsOpen && currentTab === "company_quota") renderSettings();
+}
+function cqRefresh() {
+  if (!online) return;
+  cqClearTimer();
+  cqPending = true; cqErr = ""; cqUnsupported = false;
+  const initial = !cqState;
+  cqTimer = setTimeout(() => {
+    cqTimer = null;
+    if (!cqPending) return;
+    cqPending = false; cqBusy = false;
+    if (initial && !cqState) cqUnsupported = true; else cqErr = t("cq.noAnswer");
+    cqRedraw();
+  }, initial ? 6000 : 10000);
+  invoke("control", { msg: { t: "company_quota_get" } }).catch((e) => {
+    cqClearTimer();
+    cqPending = false; cqBusy = false;
+    cqErr = serverText(String(e));
+    cqRedraw();
+  });
+}
+function cqSetAllowed(allowed) {
+  if (!online || cqBusy) return;
+  cqClearTimer();
+  cqPending = true; cqBusy = true; cqErr = "";
+  cqRedraw();
+  cqTimer = setTimeout(() => {
+    cqTimer = null;
+    if (!cqPending && !cqBusy) return;
+    cqPending = false; cqBusy = false; cqErr = t("cq.noAnswer");
+    cqRedraw();
+  }, 10000);
+  invoke("control", { msg: { t: "company_quota_set", allowed: !!allowed } }).catch((e) => {
+    cqClearTimer();
+    cqPending = false; cqBusy = false;
+    cqErr = serverText(String(e));
+    cqRedraw();
+  });
+}
+function onCompanyQuota(text) {
+  cqClearTimer();
+  cqPending = false; cqBusy = false; cqUnsupported = false;
+  let v = null;
+  try { v = JSON.parse(text); } catch {}
+  if (!v || typeof v !== "object") { cqErr = t("cq.noAnswer"); return cqRedraw(); }
+  cqErr = "";
+  cqState = v;
+  cqRedraw();
+}
+function onCompanyQuotaError(text) {
+  const active = cqPending || (settingsOpen && currentTab === "company_quota");
+  if (!active) return false;
+  cqClearTimer();
+  cqPending = false; cqBusy = false;
+  const msg = String(text || "");
+  if (/unknown variant|not enabled|not supported|disabled/i.test(msg)) {
+    cqUnsupported = true; cqErr = "";
+  } else {
+    cqErr = serverText(msg);
+  }
+  cqRedraw();
+  return true;
+}
+function cqEuro(micro, signed) {
+  const n = Number(micro) || 0;
+  const sign = n < 0 ? "-" : (signed && n > 0 ? "+" : "");
+  const abs = Math.abs(n);
+  const cents = Math.floor(abs / 10000);
+  if (abs > 0 && cents === 0) return `${sign}${(abs / 1e6).toFixed(4)} €`;
+  return `${sign}${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")} €`;
+}
+function cqTime(sec) {
+  return sec ? new Date(sec * 1000).toLocaleString(locale(), { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
+}
+function cqKind(kind) {
+  const k = String(kind || "");
+  if (["usage", "grant", "purchase", "monthly", "refund", "correction"].includes(k)) return t("cq.kind." + k);
+  return k || "—";
+}
+function cqCell(tag, text, cls) {
+  const c = el(tag, cls || "", "");
+  c.textContent = text;
+  return c;
+}
+
+function companyQuotaTab(p) {
+  if (!cqState && online && !cqUnsupported && !cqPending && !cqErr) cqRefresh();
+  const head = el("div", "cqhead", "");
+  head.appendChild(heading("cq.title"));
+  const ref = el("button", "ghost small", "");
+  ref.type = "button"; ref.textContent = t("cq.refresh");
+  ref.disabled = !online || cqPending || cqBusy;
+  ref.addEventListener("click", () => { cqRefresh(); renderSettings(); });
+  head.appendChild(ref);
+  p.appendChild(head);
+
+  if (cqErr) {
+    const n = el("div", "note err", ""); n.textContent = cqErr; p.appendChild(n);
+  }
+  if (!cqState) {
+    if (!online) { p.appendChild(el("p", "hint", escHtml(t("cq.offline")))); return; }
+    if (cqUnsupported) { p.appendChild(el("p", "hint", escHtml(t("cq.notEnabled")))); return; }
+    if (cqPending) p.appendChild(el("p", "hint", escHtml(t("cq.loading"))));
+    return;
+  }
+
+  const s = cqState;
+  if (s.enabled === false) {
+    p.appendChild(el("p", "hint", escHtml(t("cq.notEnabled"))));
+    return;
+  }
+  const balMicro = Number(s.balance_micro) || 0;
+  const availMicro = Number(s.available_micro) || 0;
+  const heldMicro = Number(s.held_micro) || 0;
+  const holds = Array.isArray(s.holds) ? s.holds : [];
+  const lines = Array.isArray(s.lines) ? s.lines : [];
+  const balText = typeof s.balance === "string" && s.balance ? s.balance : cqEuro(balMicro);
+  const availText = typeof s.available === "string" && s.available ? s.available : cqEuro(availMicro);
+  const heldText = typeof s.held === "string" && s.held ? s.held : cqEuro(heldMicro);
+  const emptyAccount = balMicro === 0 && availMicro === 0 && heldMicro === 0 && !holds.length && !lines.length;
+
+  if (emptyAccount) {
+    p.appendChild(el("p", "hint", escHtml(t("cq.emptyNotice"))));
+  } else if (balMicro <= 0 && heldMicro === 0) {
+    p.appendChild(el("p", "hint", escHtml(t("cq.zeroBalance"))));
+  }
+
+  const allowed = s.allowed !== false;
+  const ctl = el("div", "cqctl", "");
+  const badge = el("span", "hint" + (allowed ? " status-ok" : ""), "");
+  badge.textContent = cqBusy ? t("set.saving") : t(allowed ? "cq.allowedOn" : "cq.allowedOff");
+  const sw = check(allowed, (v) => cqSetAllowed(v));
+  sw.disabled = cqBusy || !online;
+  ctl.append(badge, sw);
+  p.appendChild(row(t("cq.allow"), t(allowed ? "cq.allowOnD" : "cq.allowOffD"), ctl));
+
+  const val = (txt, cls) => { const b = el("b", "cqval" + (cls ? " " + cls : ""), ""); b.textContent = txt; return b; };
+  p.appendChild(row(t("cq.balance"), t("cq.balanceD"), val(balText)));
+  p.appendChild(row(t("cq.available"), t("cq.availableD"), val(availText, availMicro > 0 ? "status-ok" : "")));
+  p.appendChild(row(t("cq.held"), holds.length ? t("cq.heldCount", { n: holds.length }) : t("cq.heldD"), val(heldText)));
+
+  if (holds.length) {
+    p.appendChild(heading("cq.holds"));
+    const wrap = el("div", "cqwrap", "");
+    const tbl = el("table", "usage cqtable", "");
+    const hr = el("tr", "", "");
+    hr.append(
+      cqCell("th", t("cq.colTime")),
+      cqCell("th", t("cq.holdRef")),
+      cqCell("th", t("cq.holdAmount"), "num"),
+      cqCell("th", t("cq.holdSpent"), "num"),
+    );
+    tbl.appendChild(hr);
+    for (const h of holds) {
+      const tr = el("tr", "", "");
+      tr.append(
+        cqCell("td", cqTime(h.created_at), "cqtime"),
+        cqCell("td", String(h.reference || "—"), "cqmodel"),
+        cqCell("td", cqEuro(h.amount), "num"),
+        cqCell("td", cqEuro(h.spent), "num"),
+      );
+      tbl.appendChild(tr);
+    }
+    wrap.appendChild(tbl);
+    p.appendChild(wrap);
+  }
+
+  p.appendChild(heading("cq.lines"));
+  if (!lines.length) {
+    p.appendChild(el("p", "hint", escHtml(t("cq.noLines"))));
+    return;
+  }
+  const wrap = el("div", "cqwrap", "");
+  const tbl = el("table", "usage cqtable", "");
+  const hr = el("tr", "", "");
+  hr.append(
+    cqCell("th", t("cq.colTime")),
+    cqCell("th", t("cq.colKind")),
+    cqCell("th", t("cq.colAmount"), "num"),
+    cqCell("th", t("cq.colModel")),
+    cqCell("th", t("cq.colNote")),
+  );
+  tbl.appendChild(hr);
+  for (const l of lines) {
+    const tr = el("tr", "", "");
+    const delta = Number(l.delta) || 0;
+    const noteText = l.note ? String(l.note) : (l.reference ? String(l.reference) : "—");
+    const noteTd = cqCell("td", noteText, "cqnote");
+    if (l.note && l.reference) noteTd.title = String(l.reference);
+    tr.append(
+      cqCell("td", cqTime(l.at), "cqtime"),
+      cqCell("td", cqKind(l.kind)),
+      cqCell("td", cqEuro(delta, true), "num" + (delta > 0 ? " status-ok" : "")),
+      cqCell("td", String(l.model || "—"), "cqmodel"),
+      noteTd,
+    );
+    tbl.appendChild(tr);
+  }
+  wrap.appendChild(tbl);
+  p.appendChild(wrap);
 }

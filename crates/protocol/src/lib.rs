@@ -179,6 +179,13 @@ pub enum ClientMsg {
     /// Use one of those resets (answered with a `ChatEvent` of kind `limit_resets`:
     /// JSON status with `used`: {result, reason, left}).
     LimitResetUse { grant_id: String },
+    /// V2-604 3b: the employee's own company quota, read only: balance, what running steps
+    /// hold, the latest statement lines and their setting (answered with a `ChatEvent` of
+    /// kind `company_quota`: JSON {allowed, balance, available, held, holds, lines, …}).
+    CompanyQuotaGet,
+    /// Their own setting "allow the company quota" (on by default); off, their steps wait
+    /// for their subscription to reset instead. Answered like `CompanyQuotaGet`.
+    CompanyQuotaSet { allowed: bool },
     /// A backup of the employee's own conversations for this computer: sent back as
     /// `ChatEvent`s of kind `lbackup_chunk`, JSON {name, seq, data (base64), last, size},
     /// or one of kind `lbackup_error`.
@@ -1675,5 +1682,32 @@ pub mod crypto {
             let k = DeviceKey::generate();
             assert_eq!(Some(k.device_id()), device_id_from_public_b64(&k.public_b64()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn company_quota_msgs_serialize_and_deserialize() {
+        let get = ClientMsg::CompanyQuotaGet;
+        let v = serde_json::to_value(&get).unwrap();
+        assert_eq!(v, json!({ "t": "company_quota_get" }));
+        assert!(matches!(decode::<ClientMsg>(&encode(&get).unwrap()).unwrap(), ClientMsg::CompanyQuotaGet));
+
+        for allowed in [true, false] {
+            let set = ClientMsg::CompanyQuotaSet { allowed };
+            let v = serde_json::to_value(&set).unwrap();
+            assert_eq!(v, json!({ "t": "company_quota_set", "allowed": allowed }));
+            match decode::<ClientMsg>(&encode(&set).unwrap()).unwrap() {
+                ClientMsg::CompanyQuotaSet { allowed: got } => assert_eq!(got, allowed),
+                other => panic!("expected CompanyQuotaSet, got {other:?}"),
+            }
+        }
+
+        // `allowed` is required for CompanyQuotaSet.
+        assert!(serde_json::from_value::<ClientMsg>(json!({ "t": "company_quota_set" })).is_err());
     }
 }

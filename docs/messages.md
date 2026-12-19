@@ -87,6 +87,8 @@
 | `redeem_month` | — | `card_result`：用一个积分换下一个月 |
 | `limit_resets` | `fresh` | `limit_resets`：Anthropic 赠送的限额重置次数 |
 | `limit_reset_use` | `grant_id` | `limit_resets`（带 `used`） |
+| `company_quota_get` | — | `company_quota`：`{allowed, balance_micro, available_micro, held_micro, balance, available, held, holds, lines}`（只读，查看本人的公司额度、正在占用和最近明细）；失败时回 `error` |
+| `company_quota_set` | `allowed` | `company_quota`（开关本人「允许用公司额度」设置；关闭后子任务等待订阅重置、不花余额）；失败时回 `error` |
 | `shop_get` / `shop_order` | `plan, note` | `shop` |
 | `transfer_start` | — | `transfer_code {code, text}`：把账号搬到新电脑用的加入码，新电脑登录后这台被停用 |
 | `mobile_pair` | — | `mobile_pair`：手机配对码 |

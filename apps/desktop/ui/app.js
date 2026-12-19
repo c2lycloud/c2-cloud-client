@@ -3273,6 +3273,9 @@ listen("c2ly-chat", (e) => {
   // The subscription, invoices and support tickets: they carry secret links, so they go
   // to their own code before anything is copied into the log a problem report carries.
   if (v.t === "event" && !v.session && /^(sub|inv|tk)_/.test(v.kind)) { if (typeof onBilling === "function") onBilling(v.kind, v.text); return; }
+  // V2-604 3b: company quota balance, holds and statement lines (kept out of report logs).
+  if (v.t === "event" && !v.session && v.kind === "company_quota") { if (typeof onCompanyQuota === "function") onCompanyQuota(v.text); return; }
+  if (v.t === "event" && !v.session && v.kind === "error" && typeof onCompanyQuotaError === "function" && onCompanyQuotaError(v.text)) return;
   // Terminal companion pairing code is one-time secret: never copy into recent log.
   if (v.t === "event" && !v.session && v.kind === "companion_pair") { showCompanionPair(v.text); return; }
   if (v.t !== "history" && v.t !== "sessions") logRecent(v.t === "event" ? "event:" + v.kind : v.t, v.t === "event" ? (v.session || "").slice(0, 8) + " " + v.text : JSON.stringify(v));
@@ -3415,7 +3418,7 @@ listen("c2ly-chat", (e) => {
 });
 
 // ---- settings ----------------------------------------------------------------
-const TABS = ["general", "connection", "permissions", "mcp", "notify", "display", "shortcuts", "snippets", "schedules", "claude", "plugins", "instructions", "account", "subscription", "support", "backup", "usage"];
+const TABS = ["general", "connection", "permissions", "mcp", "notify", "display", "shortcuts", "snippets", "schedules", "claude", "plugins", "instructions", "account", "subscription", "company_quota", "support", "backup", "usage"];
 let settingsOpen = false, currentTab = "general", settingsError = "", acctNotice = "";
 let ccValues = null, ccSaving = false, ccTyped = {};
 let instText = null, instNotice = "", instSaving = false, instDraft = null;
@@ -3427,7 +3430,7 @@ let companions = null; // terminal companion devices ([{device_id, label, create
 for (const tab of TABS) {
   const b = el("button", "", "");
   b.type = "button"; b.dataset.tab = tab; b.dataset.i18n = "set." + tab; b.textContent = t("set." + tab);
-  b.addEventListener("click", () => { currentTab = tab; settingsError = ""; renderSettings(); });
+  b.addEventListener("click", () => { currentTab = tab; settingsError = ""; if (tab === "company_quota" && online && typeof cqRefresh === "function") cqRefresh(); renderSettings(); });
   E("snav").appendChild(b);
 }
 function openSettings(tab) {
@@ -3467,7 +3470,7 @@ function renderSettings() {
   const pane = E("spane");
   pane.innerHTML = "";
   if (settingsError) pane.appendChild(el("div", "note err", escHtml(settingsError)));
-  ({ general, connection, permissions, mcp: mcpTab, notify: notifyTab, display, shortcuts, snippets: snippetsTab, schedules: schedulesTab, claude, plugins: pluginsTab, instructions, account: accountTab, subscription: (x) => subscriptionTab(x), support: (x) => supportTab(x), backup: backupTab, usage })[currentTab](pane);
+  ({ general, connection, permissions, mcp: mcpTab, notify: notifyTab, display, shortcuts, snippets: snippetsTab, schedules: schedulesTab, claude, plugins: pluginsTab, instructions, account: accountTab, subscription: (x) => subscriptionTab(x), company_quota: (x) => companyQuotaTab(x), support: (x) => supportTab(x), backup: backupTab, usage })[currentTab](pane);
   applyI18n(pane);
 }
 
