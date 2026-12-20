@@ -93,11 +93,13 @@ fn start(
     let mine = ctl.clone();
     let logger = move |line: String| {
         // A loop that a newer one replaced (disconnect, then connect again, or another
-        // account) says nothing about the connection now: its late "stopped", its
-        // employee's name or its address must not land on the account that took over.
-        if ["status:", "member:", "endpoint:"].iter().any(|p| line.starts_with(p)) {
+        // account), or that has already been stopped, must not deliver late online/chat/
+        // account events onto the next profile.
+        if ["status:", "member:", "endpoint:", "chat:", "usage:", "activity:", "policy:"].iter().any(|p| line.starts_with(p)) {
             let current = app2.state::<AppState>().ctl.lock().unwrap().clone();
-            if current.is_some_and(|c| !Arc::ptr_eq(&c, &mine)) {
+            let replaced = current.as_ref().is_some_and(|c| !Arc::ptr_eq(c, &mine));
+            let stopped_late = mine.is_stopped() && line != "status:stopped";
+            if replaced || stopped_late {
                 return;
             }
         }
@@ -1224,10 +1226,16 @@ fn probe_link(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn stop(state: State<'_, AppState>) {
-    if let Some(c) = state.ctl.lock().unwrap().take() {
+async fn stop(state: State<'_, AppState>) -> Result<(), String> {
+    c2ly_core::chat::disconnect();
+    let ctl = state.ctl.lock().unwrap().take();
+    if let Some(c) = ctl {
         c.stop();
+        tokio::time::timeout(std::time::Duration::from_secs(3), c.wait_exited())
+            .await
+            .map_err(|_| "previous connection did not exit".to_string())?;
     }
+    Ok(())
 }
 
 fn main() {

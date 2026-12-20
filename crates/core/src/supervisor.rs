@@ -20,6 +20,10 @@ pub struct Control {
     stop: AtomicBool,
     /// The network has just come back (or the computer woke): set by [`nudge`].
     nudged: AtomicBool,
+    /// Set once [`run_device_loop`] has exited and dropped its live connection.
+    exited: AtomicBool,
+    wake: tokio::sync::Notify,
+    done: tokio::sync::Notify,
 }
 
 /// Wakes whatever waits on the network: a live link is probed at once, a reconnect
@@ -35,18 +39,34 @@ impl Control {
     }
     pub fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
     }
     pub fn resume(&self) {
         self.paused.store(false, Ordering::SeqCst);
     }
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
     }
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
     pub fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+    fn mark_exited(&self) {
+        self.exited.store(true, Ordering::SeqCst);
+        self.done.notify_waiters();
+    }
+    /// Wait until [`run_device_loop`] for this handle has exited.
+    pub async fn wait_exited(&self) {
+        loop {
+            let notified = self.done.notified();
+            if self.exited.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
     }
     /// The network has just come back: check the link now, or reconnect without
     /// waiting out the backoff.
@@ -65,10 +85,14 @@ impl Control {
     }
 }
 
-/// Returns once the loop is paused or stopped (checked every 250ms, like [`nap`]).
+/// Returns once the loop is paused or stopped (woken immediately on pause/stop).
 async fn halted(ctl: &Control) {
-    while !(ctl.is_stopped() || ctl.is_paused()) {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    loop {
+        let notified = ctl.wake.notified();
+        if ctl.is_stopped() || ctl.is_paused() {
+            return;
+        }
+        notified.await;
     }
 }
 
@@ -106,6 +130,13 @@ pub async fn run_device_loop(
     consent: Arc<Consent>,
     log: &(dyn Fn(String) + Send + Sync),
 ) {
+    struct ExitGuard(Arc<Control>);
+    impl Drop for ExitGuard {
+        fn drop(&mut self) {
+            self.0.mark_exited();
+        }
+    }
+    let _exit_guard = ExitGuard(ctl.clone());
     let mut backoff = 1u64;
     // The owner just asked to connect: this login may take over from another computer.
     crate::TAKEOVER.store(true, std::sync::atomic::Ordering::SeqCst);

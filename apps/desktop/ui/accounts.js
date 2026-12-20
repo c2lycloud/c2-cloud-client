@@ -10,6 +10,17 @@ function drawAccount() {
 async function switchAccount(id) {
   closeMenu();
   if (id === prefs.active && running) return;
+  if (typeof switchConnectionProfile === "function") {
+    await switchConnectionProfile({
+      apply: () => {
+        if (!prefs.connections.some((x) => x.id === id)) return false;
+        prefs.active = id;
+      },
+      reconnect: true,
+      resetConversation: true,
+    });
+    return;
+  }
   if (running) await disconnect();
   prefs.active = id; savePrefs(); syncFolders();
   // The new account has its own conversations: show none until its list arrives.

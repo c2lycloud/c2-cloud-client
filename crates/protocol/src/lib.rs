@@ -1203,15 +1203,16 @@ pub mod transport {
         // And the other way: a writer that gave up (it could not send) ends the reader, so
         // the link is over at once at both ends.
         let gone = Arc::new(Notify::new());
-        // When the last probe went out, and when anything last came in (ms since `base`):
-        // an answer that came before the reader heard of the probe still counts.
+        // When the last probe went out (ns since `base`) and whether any inbound frame
+        // arrived after the probe started: an answer that came before the reader heard of
+        // the probe still counts, without millisecond-truncation races at startup or bursts.
         let base = tokio::time::Instant::now();
         let probe_sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let last_in = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let probe_answered = Arc::new(AtomicBool::new(false));
 
         // Writer: queues -> socket, plus a ping every interval (and one per probe).
         // Interactive frames first; a bulk frame only when none is waiting.
-        let (wzip, wprobe, wprobing, wdead, wgone, wsent) = (zip.clone(), probe.clone(), probing.clone(), dead.clone(), gone.clone(), probe_sent.clone());
+        let (wzip, wprobe, wprobing, wdead, wgone, wsent, wanswered) = (zip.clone(), probe.clone(), probing.clone(), dead.clone(), gone.clone(), probe_sent.clone(), probe_answered.clone());
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(hb.interval);
             tick.tick().await; // the first tick is immediate; start pinging one interval in
@@ -1233,7 +1234,8 @@ pub mod transport {
                     },
                 };
                 if probing_now {
-                    wsent.store(base.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    wanswered.store(false, Ordering::SeqCst);
+                    wsent.store(base.elapsed().as_nanos() as u64, Ordering::SeqCst);
                 }
                 let send = sink.send(msg);
                 tokio::pin!(send);
@@ -1289,17 +1291,17 @@ pub mod transport {
                     _ = gone.notified() => break, // the writer could not send: the link is over
                     _ = probing.notified() => {
                         // Already answered (something came after the probe went out): alive.
-                        let sent = rprobe_sent.load(Ordering::SeqCst);
-                        if last_in.load(Ordering::SeqCst) < sent {
+                        if !probe_answered.load(Ordering::SeqCst) {
+                            let sent = rprobe_sent.load(Ordering::SeqCst);
                             deadline = deadline.min(tokio::time::Instant::now() + PROBE);
-                            probing_since = Some(base + Duration::from_millis(sent));
+                            probing_since = Some(base + Duration::from_nanos(sent));
                         }
                         continue;
                     }
                 };
                 deadline = tokio::time::Instant::now() + hb.timeout;
                 probing_since = None;
-                last_in.store(base.elapsed().as_millis() as u64, Ordering::SeqCst);
+                probe_answered.store(true, Ordering::SeqCst);
                 match msg {
                     Message::Binary(buf) if !buf.is_empty() => {
                         // Before login: small, plain, control-plane frames only.
@@ -1397,7 +1399,7 @@ pub mod transport {
             assert_eq!(cdev.recv().await.unwrap(), big);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn a_probe_drops_a_dead_link_long_before_the_timeout() {
             let slow = Heartbeat { interval: Duration::from_secs(60), timeout: Duration::from_secs(120) };
             let (a, b) = tokio::io::duplex(64 * 1024);

@@ -10,6 +10,7 @@ const vm = require("node:vm");
 
 const UI_DIR = path.resolve(__dirname, "..", "ui");
 const I18N_SRC = fs.readFileSync(path.join(UI_DIR, "i18n.js"), "utf8");
+const APP_SRC = fs.readFileSync(path.join(UI_DIR, "app.js"), "utf8");
 const BILLING_SRC = fs.readFileSync(path.join(UI_DIR, "billing.js"), "utf8");
 const BRIDGE_JS_SRC = fs.readFileSync(path.join(UI_DIR, "bridge.js"), "utf8");
 
@@ -1282,6 +1283,933 @@ test("Fractional and unsafe-integer micro-euro amounts show em-dash, prompt refr
   assert.ok(!h4.getText().includes("0.000123 €"), "fractional hold amount must not be truncated");
   assert.equal(h4.ctx.cqEuro(123.5), "—");
   assert.equal(h4.ctx.cqEuro(unsafe), "—");
+});
+
+// Full app.js + billing.js + i18n.js VM harness to exercise real connection switching,
+// active connection deletion, online URL editing, late status/quota replies, and reconnect failures.
+function createAppHarness(opts = {}) {
+  const lang = opts.lang || "zh";
+  const connections = JSON.parse(JSON.stringify(opts.connections || [
+    { id: "c1", name: "Account A", url: "wss://a.example", pin: "pin-a", root: "", profile: "pa", joined: true },
+    { id: "c2", name: "Account B", url: "wss://b.example", pin: "pin-b", root: "", profile: "pb", joined: true },
+  ]));
+  const activeId = opts.active || connections[0].id;
+  let nowMs = 1_700_000_000_000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const invokes = [];
+  const listeners = new Map();
+  const elementsById = new Map();
+
+  class AppEl {
+    constructor(tag = "div", className = "") {
+      this.tagName = String(tag).toUpperCase();
+      this.className = className;
+      this.id = "";
+      this.children = [];
+      this.parentElement = null;
+      this.dataset = {};
+      this.listeners = {};
+      this.disabled = false;
+      this.checked = false;
+      this.hidden = false;
+      this.type = "";
+      this.title = "";
+      this.value = "";
+      this.placeholder = "";
+      this.spellcheck = false;
+      this.scrollTop = 0;
+      this.scrollHeight = 0;
+      this.files = [];
+      this.options = [];
+      this.selectedOptions = [];
+      this.selectedIndex = 0;
+      this._text = "";
+      this._html = "";
+      this.style = {
+        _props: new Map(),
+        setProperty(k, v) { this._props.set(k, String(v)); },
+        removeProperty(k) { this._props.delete(k); },
+      };
+      this.classList = {
+        _el: this,
+        add(...cls) {
+          const set = new Set((this._el.className || "").split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          this._el.className = Array.from(set).join(" ");
+        },
+        remove(...cls) {
+          const set = new Set((this._el.className || "").split(/\s+/).filter(Boolean));
+          for (const c of cls) set.delete(c);
+          this._el.className = Array.from(set).join(" ");
+        },
+        toggle(c, force) {
+          const set = new Set((this._el.className || "").split(/\s+/).filter(Boolean));
+          const on = force === undefined ? !set.has(c) : !!force;
+          if (on) set.add(c); else set.delete(c);
+          this._el.className = Array.from(set).join(" ");
+          return on;
+        },
+        contains(c) {
+          return (this._el.className || "").split(/\s+/).includes(c);
+        },
+      };
+    }
+    set textContent(v) { this._text = String(v ?? ""); this._html = ""; this.children = []; }
+    get textContent() {
+      if (this.children.length) return this.children.map((c) => c.textContent).join(" ");
+      return this._text || this._html.replace(/<[^>]+>/g, "");
+    }
+    set innerHTML(v) {
+      this._html = String(v ?? "");
+      this._text = "";
+      this.children = [];
+      const re = /<([a-z0-9]+)\b([^>]*)>/gi;
+      let m;
+      while ((m = re.exec(this._html)) !== null) {
+        const attrs = m[2] || "";
+        const cm = /class=['"]([^'"]+)['"]/i.exec(attrs);
+        const child = new AppEl(m[1], cm ? cm[1] : "");
+        this.appendChild(child);
+      }
+    }
+    get innerHTML() { return this._html; }
+    get lastChild() { return this.children[this.children.length - 1] || null; }
+    get firstChild() { return this.children[0] || null; }
+    appendChild(child) {
+      if (child) {
+        if (typeof child === "string") {
+          const t = new AppEl("#text"); t.textContent = child; child = t;
+        }
+        child.parentElement = this;
+        this.children.push(child);
+      }
+      return child;
+    }
+    append(...items) { for (const i of items) if (i) this.appendChild(i); }
+    replaceChildren(...items) { this.children = []; this._html = ""; this._text = ""; this.append(...items); }
+    insertAdjacentElement(_pos, node) { if (this.parentElement) this.parentElement.appendChild(node); return node; }
+    insertBefore(node) { return this.appendChild(node); }
+    after(...items) { if (this.parentElement) this.parentElement.append(...items); }
+    before(...items) { if (this.parentElement) this.parentElement.append(...items); }
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+    removeEventListener(ev, fn) {
+      if (!this.listeners[ev]) return;
+      this.listeners[ev] = this.listeners[ev].filter((f) => f !== fn);
+    }
+    setAttribute(k, v) { this[k] = v; }
+    getAttribute(k) { return this[k] ?? null; }
+    removeAttribute(k) { delete this[k]; }
+    focus() {}
+    blur() {}
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+    }
+    contains(node) {
+      if (node === this) return true;
+      return this.children.some((c) => c.contains(node));
+    }
+    closest() { return null; }
+    querySelectorAll(sel) {
+      const out = [];
+      const parts = typeof sel === "string" ? sel.split(",").map((s) => s.trim()).filter(Boolean) : [sel];
+      const matchOne = (n, s) => {
+        if (typeof s === "function") return s(n);
+        if (s.startsWith(".")) return n.classList.contains(s.slice(1));
+        if (s.startsWith("button[data-tab='")) {
+          const tab = s.slice("button[data-tab='".length, -2);
+          return n.tagName === "BUTTON" && n.dataset.tab === tab;
+        }
+        if (s.includes(".")) {
+          const [tag, cls] = s.split(".");
+          return (!tag || n.tagName.toLowerCase() === tag.toLowerCase()) && n.classList.contains(cls);
+        }
+        return n.tagName.toLowerCase() === s.toLowerCase();
+      };
+      const match = (n) => parts.some((s) => matchOne(n, s));
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (match(c)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    click() {
+      if (this.disabled) return false;
+      if (this.tagName === "INPUT" && this.type === "checkbox") {
+        this.checked = !this.checked;
+        return this.fire("change");
+      }
+      return this.fire("click");
+    }
+    fire(ev) {
+      const fns = this.listeners[ev] || [];
+      const results = [];
+      for (const fn of fns) results.push(fn({ target: this, preventDefault() {}, stopPropagation() {} }));
+      return results;
+    }
+  }
+
+  const getEl = (id) => {
+    if (!elementsById.has(id)) {
+      const node = new AppEl("div");
+      node.id = id;
+      if (id === "arcsec") node.appendChild(new AppEl("span", "caret"));
+      if (id === "r-side") node.appendChild(new AppEl("path"));
+      elementsById.set(id, node);
+    }
+    return elementsById.get(id);
+  };
+
+  let backendRunning = false;
+  let invokeHandler = opts.invokeHandler || null;
+
+  const localStore = new Map();
+  localStore.set("c2ly-prefs", JSON.stringify({
+    lang,
+    look: "cloud",
+    theme: "system",
+    autoConnect: false,
+    connected: false,
+    connections,
+    active: activeId,
+    folders: [],
+    lastFolder: "",
+  }));
+
+  const fakeDate = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [nowMs])); }
+    static now() { return nowMs; }
+  };
+
+  const docBody = new AppEl("body");
+  const versionEl = new AppEl("div", "version");
+  const composerEl = new AppEl("div", "composer");
+  docBody.appendChild(versionEl);
+  docBody.appendChild(composerEl);
+  const docEl = new AppEl("html");
+
+  const ctx = {
+    console,
+    Date: fakeDate,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Math,
+    JSON,
+    RegExp,
+    Promise,
+    Set,
+    Map,
+    Error,
+    TypeError,
+    Uint8Array,
+    TextDecoder,
+    TextEncoder,
+    atob,
+    btoa,
+    performance: { now: () => nowMs },
+    navigator: { language: lang, platform: "MacIntel", clipboard: { writeText: async () => {} } },
+    localStorage: {
+      getItem: (k) => (localStore.has(k) ? localStore.get(k) : null),
+      setItem: (k, v) => localStore.set(k, String(v)),
+      removeItem: (k) => localStore.delete(k),
+      key: (i) => Array.from(localStore.keys())[i] || null,
+      get length() { return localStore.size; },
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    Notification: { permission: "denied" },
+    AudioContext: function () {},
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, due: nowMs + (Number(ms) || 0) });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval() { return 0; },
+    clearInterval() {},
+    requestAnimationFrame(fn) { return ctx.setTimeout(fn, 0); },
+    document: {
+      documentElement: docEl,
+      body: docBody,
+      activeElement: null,
+      hidden: false,
+      getElementById: getEl,
+      createElement: (tag) => new AppEl(tag),
+      createElementNS: (_ns, tag) => new AppEl(tag),
+      createTextNode: (txt) => { const n = new AppEl("#text"); n.textContent = txt; return n; },
+      querySelector: (sel) => (sel === ".version" ? versionEl : docBody.querySelector(sel)),
+      querySelectorAll: (sel) => docBody.querySelectorAll(sel),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    window: {},
+    __TAURI__: {
+      core: {
+        invoke(cmd, args) {
+          invokes.push({ cmd, args: args ? JSON.parse(JSON.stringify(args)) : {} });
+          if (invokeHandler) {
+            const handled = invokeHandler(cmd, args, {
+              getBackendRunning: () => backendRunning,
+              setBackendRunning: (v) => { backendRunning = !!v; },
+            });
+            if (handled !== undefined) return handled;
+          }
+          if (cmd === "is_running") return Promise.resolve(backendRunning);
+          if (cmd === "start") { backendRunning = true; return Promise.resolve(null); }
+          if (cmd === "stop") { backendRunning = false; return Promise.resolve(null); }
+          return Promise.resolve(null);
+        },
+      },
+      event: {
+        listen(name, fn) {
+          (listeners.get(name) || listeners.set(name, []).get(name)).push(fn);
+          return Promise.resolve(() => {});
+        },
+      },
+      app: { getVersion: () => Promise.resolve("0.0.0-test") },
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    privacyGate(_lang, cb) { cb(_lang); },
+    drawAccount() {},
+    askConfirm: async () => true,
+    askText: async () => null,
+    tell() {},
+  };
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+
+  vm.createContext(ctx);
+  vm.runInContext(I18N_SRC, ctx, { filename: "i18n.js" });
+  ctx.setLang(lang);
+  vm.runInContext(APP_SRC, ctx, { filename: "app.js" });
+  vm.runInContext(BILLING_SRC, ctx, { filename: "billing.js" });
+  // Ensure test-overridable helpers stay bound cleanly.
+  ctx.askConfirm = async () => true;
+  ctx.tell = () => {};
+
+  function emit(name, payload) {
+    for (const fn of listeners.get(name) || []) fn({ payload });
+  }
+  function advance(ms) {
+    const target = nowMs + ms;
+    while (true) {
+      let nextId = null;
+      let nextDue = Infinity;
+      for (const [id, t] of timers.entries()) {
+        if (t.due <= target && t.due < nextDue) { nextDue = t.due; nextId = id; }
+      }
+      if (nextId === null) break;
+      const t = timers.get(nextId);
+      timers.delete(nextId);
+      nowMs = t.due;
+      t.fn();
+    }
+    nowMs = target;
+  }
+  function cqMsgs() {
+    return invokes
+      .filter((x) => x.cmd === "control" && x.args && x.args.msg && /^company_quota_/.test(x.args.msg.t))
+      .map((x) => x.args.msg);
+  }
+  function setInvokeHandler(fn) { invokeHandler = fn; }
+  async function flushMicrotasks() {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  }
+
+  function get(expr) { return vm.runInContext(expr, ctx); }
+  function set(code) { return vm.runInContext(code, ctx); }
+
+  function confirmDialog() {
+    const dlg = docBody.querySelector(".dlgback");
+    assert.ok(dlg, "confirmation dialog should be open");
+    const btn = dlg.querySelector("button.danger") || dlg.querySelector("button.primary");
+    assert.ok(btn, "confirmation button should exist");
+    btn.click();
+  }
+
+  return {
+    ctx,
+    get,
+    set,
+    confirmDialog,
+    invokes,
+    emit,
+    advance,
+    cqMsgs,
+    setInvokeHandler,
+    flushMicrotasks,
+    getPane: () => getEl("spane"),
+    getBackendRunning: () => backendRunning,
+    setBackendRunning: (v) => { backendRunning = !!v; },
+  };
+}
+
+// 20. R-108 Fix 1a: Deleting active online connection freezes ops, disconnects & confirms exit, clears cache, switches profile, and reconnects new profile.
+test("Deleting active online connection freezes quota ops, confirms old exit, clears cache, and prevents writing to deleted account", async () => {
+  let stopDeferred = null;
+  let runningOnBackend = false;
+  const h = createAppHarness({
+    invokeHandler(cmd) {
+      if (cmd === "start") { runningOnBackend = true; return Promise.resolve(null); }
+      if (cmd === "is_running") return Promise.resolve(runningOnBackend);
+      if (cmd === "stop") {
+        return new Promise((resolve) => { stopDeferred = resolve; });
+      }
+      return undefined;
+    },
+  });
+
+  // Connect Account A and authenticate online.
+  await h.ctx.connect();
+  h.emit("c2ly-status", "online");
+  assert.equal(h.get("online"), true);
+  assert.equal(h.get("prefs.active"), "c1");
+
+  // Open company quota tab on A and negotiate proto 2 (allowed: false).
+  h.ctx.openSettings("company_quota");
+  assert.equal(h.cqMsgs().length, 1);
+  const reqA = h.cqMsgs()[0].request_id;
+  h.emit("c2ly-chat", JSON.stringify({
+    t: "event",
+    session: "",
+    kind: "company_quota",
+    text: JSON.stringify({
+      proto: 2,
+      request_id: reqA,
+      allowed: false,
+      balance_micro: 10_000_000,
+      available_micro: 10_000_000,
+      held_micro: 0,
+      running_held_micro: 0,
+      unknown_micro: 0,
+      holds: [],
+      lines: [],
+    }),
+  }));
+  assert.equal(h.get("cqCanWrite"), true);
+
+  // Switch to connection settings and trigger Delete on active Account A.
+  h.ctx.openSettings("connection");
+  const rows = h.getPane().querySelectorAll(".connrow");
+  assert.equal(rows.length, 2);
+  const delBtnA = rows[0].querySelectorAll("button").find((b) => b.className.includes("danger"));
+  assert.ok(delBtnA);
+
+  const delPromise = delBtnA.fire("click")[0];
+  h.confirmDialog();
+  await h.flushMicrotasks();
+
+  // While stop is still pending (old connection has NOT exited yet):
+  // 1) Operations are frozen, active profile has NOT switched yet.
+  assert.equal(h.get("connSwitching"), true);
+  assert.equal(h.get("online"), false);
+  assert.equal(h.get("prefs.active"), "c1", "active profile must not switch before old connection exits");
+  assert.ok(h.invokes.some((x) => x.cmd === "stop"), "stop must be invoked for active deletion");
+
+  // 2) Late online status from old connection A during teardown is ignored.
+  h.emit("c2ly-status", "online");
+  assert.equal(h.get("online"), false);
+
+  // 3) Company quota operations (GET and SET) are completely frozen during teardown.
+  const cqCountBefore = h.cqMsgs().length;
+  h.ctx.openSettings("company_quota");
+  h.ctx.cqRefresh();
+  h.ctx.cqSetAllowed(true);
+  assert.equal(h.cqMsgs().length, cqCountBefore, "no GET or SET may be sent while freezing/disconnecting");
+
+  // Resolve invoke("stop"), keep backend running momentarily to verify waitUntilStopped waits for exit.
+  stopDeferred();
+  await h.flushMicrotasks();
+  assert.equal(h.get("prefs.active"), "c1", "must wait until backend confirms old connection exited");
+
+  // Now old connection actually exits.
+  runningOnBackend = false;
+  h.emit("c2ly-status", "stopped");
+  await delPromise;
+
+  // Profile switched to B, A's cache cleared, and B's start invoked (not A's).
+  assert.equal(h.get("connSwitching"), false);
+  assert.equal(h.get("prefs.active"), "c2");
+  assert.equal(h.get("prefs.connections.length"), 1);
+  assert.equal(h.get("cqState"), null, "deleted account snapshot must be cleared");
+  const starts = h.invokes.filter((x) => x.cmd === "start");
+  assert.equal(starts.length, 2);
+  assert.equal(starts[1].args.url, "wss://b.example");
+  assert.equal(starts[1].args.profile, "pb");
+
+  // Before B authenticates online, entering company quota cannot send GET or SET.
+  assert.equal(h.get("online"), false);
+  h.ctx.openSettings("company_quota");
+  h.ctx.cqSetAllowed(true);
+  assert.equal(h.cqMsgs().length, cqCountBefore, "must not send GET/SET before B is authenticated online");
+
+  // Once B authenticates online, fresh GET goes out bound to B, and proto 2 enables writes on B.
+  h.emit("c2ly-status", "online");
+  assert.equal(h.get("online"), true);
+  assert.equal(h.cqMsgs().length, cqCountBefore + 1);
+  const reqB = h.cqMsgs()[h.cqMsgs().length - 1].request_id;
+  h.emit("c2ly-chat", JSON.stringify({
+    t: "event",
+    session: "",
+    kind: "company_quota",
+    text: JSON.stringify({
+      proto: 2,
+      request_id: reqB,
+      allowed: false,
+      balance_micro: 2_000_000,
+      available_micro: 2_000_000,
+      held_micro: 0,
+      running_held_micro: 0,
+      unknown_micro: 0,
+      holds: [],
+      lines: [],
+    }),
+  }));
+  assert.ok(h.getPane().textContent.includes("2.00 €"));
+  h.ctx.cqSetAllowed(true);
+  const last = h.cqMsgs()[h.cqMsgs().length - 1];
+  assert.equal(last.t, "company_quota_set");
+  assert.equal(last.allowed, true);
+});
+
+// 21. R-108 Fix 1b: Editing an online connection's URL uses the same unified freeze -> disconnect -> confirm exit -> update -> reconnect flow.
+test("Editing online connection URL disconnects old server first, clears cache, and reconnects to new URL", async () => {
+  let stopDeferred = null;
+  let runningOnBackend = false;
+  const h = createAppHarness({
+    invokeHandler(cmd) {
+      if (cmd === "start") { runningOnBackend = true; return Promise.resolve(null); }
+      if (cmd === "is_running") return Promise.resolve(runningOnBackend);
+      if (cmd === "stop") {
+        return new Promise((resolve) => { stopDeferred = resolve; });
+      }
+      return undefined;
+    },
+  });
+
+  await h.ctx.connect();
+  h.emit("c2ly-status", "online");
+  h.ctx.openSettings("company_quota");
+  const req1 = h.cqMsgs()[0].request_id;
+  h.emit("c2ly-chat", JSON.stringify({
+    t: "event",
+    session: "",
+    kind: "company_quota",
+    text: JSON.stringify({
+      proto: 2,
+      request_id: req1,
+      allowed: true,
+      balance_micro: 8_000_000,
+      available_micro: 8_000_000,
+      held_micro: 0,
+      running_held_micro: 0,
+      unknown_micro: 0,
+      holds: [],
+      lines: [],
+    }),
+  }));
+
+  // Expose advanced URL field and change it while online.
+  h.set("showServer = true;");
+  h.ctx.openSettings("connection");
+  const inputs = h.getPane().querySelectorAll("input");
+  const urlInput = inputs.find((i) => i.value === "wss://a.example");
+  assert.ok(urlInput, "URL input should be rendered when showServer is true");
+
+  urlInput.value = "wss://new-a.example";
+  const changePromise = urlInput.fire("change")[0];
+  await h.flushMicrotasks();
+
+  // Frozen while disconnecting old URL.
+  assert.equal(h.get("connSwitching"), true);
+  assert.equal(h.get("online"), false);
+  assert.equal(h.get("activeConn().url"), "wss://a.example", "URL must not flip before old connection exits");
+  const cqCount = h.cqMsgs().length;
+  h.ctx.cqSetAllowed(false);
+  assert.equal(h.cqMsgs().length, cqCount, "SET must be blocked while URL switch is disconnecting");
+
+  // Confirm old connection exited.
+  runningOnBackend = false;
+  stopDeferred();
+  h.emit("c2ly-status", "stopped");
+  await changePromise;
+
+  assert.equal(h.get("activeConn().url"), "wss://new-a.example");
+  assert.equal(h.get("cqState"), null, "old server quota cache must be cleared");
+  const starts = h.invokes.filter((x) => x.cmd === "start");
+  assert.equal(starts[starts.length - 1].args.url, "wss://new-a.example");
+
+  // Late reply from old URL cannot apply before new URL authenticates.
+  assert.equal(h.get("online"), false);
+  h.ctx.cqSetAllowed(false);
+  assert.equal(h.cqMsgs().length, cqCount);
+});
+
+// 22. R-108 Fix 1c: Late quota replies and late status events from old connection/generation are dropped; mismatched generation blocks SET.
+test("Late quota replies and late online status from old connection are dropped, and generation mismatch blocks SET", async () => {
+  const h = createAppHarness();
+  await h.ctx.connect();
+  h.emit("c2ly-status", "online");
+  h.ctx.openSettings("company_quota");
+  assert.equal(h.cqMsgs().length, 1);
+  const oldReqId = h.cqMsgs()[0].request_id;
+  const oldGen = h.get("authedConnGen");
+  assert.ok(oldGen > 0);
+
+  // Disconnect Account A and verify late reply for oldReqId is dropped.
+  await h.ctx.disconnect();
+  h.emit("c2ly-chat", JSON.stringify({
+    t: "event",
+    session: "",
+    kind: "company_quota",
+    text: JSON.stringify({
+      proto: 2,
+      request_id: oldReqId,
+      allowed: true,
+      balance_micro: 9_000_000,
+      available_micro: 9_000_000,
+      held_micro: 0,
+      running_held_micro: 0,
+      unknown_micro: 0,
+      holds: [],
+      lines: [],
+    }),
+  }));
+  assert.equal(h.get("cqState"), null);
+  assert.equal(h.get("cqCanWrite"), false);
+
+  // Stray late "online" status event after disconnect (not running) must be ignored.
+  h.emit("c2ly-status", "online");
+  assert.equal(h.get("online"), false);
+  assert.equal(h.get("authedConnGen"), 0);
+
+  // Reconnect and authenticate on a new generation, then simulate a stale request binding
+  // and a generation mismatch between negotiated generation and current authed generation.
+  await h.ctx.connect();
+  h.emit("c2ly-status", "online");
+  const newGen = h.get("authedConnGen");
+  assert.ok(newGen > oldGen);
+  const req2 = h.cqMsgs()[h.cqMsgs().length - 1].request_id;
+
+  // Bind in-flight request to the old generation: incoming reply must be dropped.
+  h.set(`cqReqConnGen = ${oldGen};`);
+  h.emit("c2ly-chat", JSON.stringify({
+    t: "event",
+    session: "",
+    kind: "company_quota",
+    text: JSON.stringify({
+      proto: 2,
+      request_id: req2,
+      allowed: true,
+      balance_micro: 4_000_000,
+      available_micro: 4_000_000,
+      held_micro: 0,
+      running_held_micro: 0,
+      unknown_micro: 0,
+      holds: [],
+      lines: [],
+    }),
+  }));
+  assert.equal(h.get("cqState"), null, "reply with mismatched connection generation must be dropped");
+
+  // Restore matching generation, complete GET, then mismatch cqNegotiatedGen vs authedConnGen: SET must be blocked.
+  h.set(`cqReqConnGen = ${newGen};`);
+  h.emit("c2ly-chat", JSON.stringify({
+    t: "event",
+    session: "",
+    kind: "company_quota",
+    text: JSON.stringify({
+      proto: 2,
+      request_id: req2,
+      allowed: false,
+      balance_micro: 4_000_000,
+      available_micro: 4_000_000,
+      held_micro: 0,
+      running_held_micro: 0,
+      unknown_micro: 0,
+      holds: [],
+      lines: [],
+    }),
+  }));
+  assert.equal(h.get("cqCanWrite"), true);
+  h.set("authedConnGen += 1;");
+  const countBeforeSet = h.cqMsgs().length;
+  h.ctx.cqSetAllowed(true);
+  h.ctx.cqSetAllowed(false);
+  assert.equal(h.cqMsgs().length, countBeforeSet, "SET must be forbidden when connection generation mismatches");
+});
+
+// 23. R-108 Fix 1d: Reconnect failure after active deletion keeps quota offline/unwritable; failed stop aborts profile switch.
+test("Reconnect failure after deleting active account stays offline and unwritable; failed stop aborts switch", async () => {
+  let failNextStart = false;
+  const h = createAppHarness({
+    invokeHandler(cmd) {
+      if (cmd === "start" && failNextStart) {
+        return Promise.reject(new Error("dial tcp: connection refused"));
+      }
+      return undefined;
+    },
+  });
+
+  await h.ctx.connect();
+  h.emit("c2ly-status", "online");
+  h.ctx.openSettings("connection");
+  const delBtnA = h.getPane().querySelectorAll(".connrow")[0].querySelectorAll("button").find((b) => b.className.includes("danger"));
+
+  failNextStart = true;
+  const delP1 = delBtnA.fire("click")[0];
+  h.confirmDialog();
+  await delP1;
+
+  assert.equal(h.get("prefs.active"), "c2");
+  assert.equal(h.get("running"), false);
+  assert.equal(h.get("online"), false);
+  assert.equal(h.get("authedConnKey"), "");
+  assert.equal(h.get("authedConnGen"), 0);
+
+  // Entering company quota after failed reconnect must not send GET or SET.
+  const countBefore = h.cqMsgs().length;
+  h.ctx.openSettings("company_quota");
+  h.ctx.cqRefresh();
+  h.ctx.cqSetAllowed(true);
+  h.ctx.cqSetAllowed(false);
+  assert.equal(h.cqMsgs().length, countBefore);
+  assert.ok(h.getPane().textContent.includes("连接服务器后查看公司额度"));
+
+  // Late online event from deleted A after B failed to start must be ignored.
+  h.emit("c2ly-status", "online");
+  assert.equal(h.get("online"), false);
+  assert.equal(h.cqMsgs().length, countBefore);
+
+  // Subcase: if stop fails (old connection fails to exit), active profile must NOT switch.
+  const h2 = createAppHarness({
+    invokeHandler(cmd) {
+      if (cmd === "stop") return Promise.reject(new Error("stop failed"));
+      return undefined;
+    },
+  });
+  await h2.ctx.connect();
+  h2.emit("c2ly-status", "online");
+  h2.ctx.openSettings("connection");
+  const delBtn2 = h2.getPane().querySelectorAll(".connrow")[0].querySelectorAll("button").find((b) => b.className.includes("danger"));
+  const delP2 = delBtn2.fire("click")[0];
+  h2.confirmDialog();
+  await delP2;
+  assert.equal(h2.get("prefs.active"), "c1", "active profile must not switch if old connection failed to stop");
+  assert.equal(h2.get("online"), false);
+  assert.equal(h2.get("authedConnGen"), 0);
+});
+
+// 24. R-108 Fix 2: Same-connection GET downgrade (both error and success) keeps cqSeenProto2, pauses writes, retains uncertain/retryable state, and never shows upgrade prompt.
+test("Same-connection GET downgrade (error and success) keeps cqSeenProto2, stops writes, and stays uncertain/retryable without upgrade banner", () => {
+  // 24a. Exact R-108 counterexample: proto 2 -> SET proto 1 error -> confirm GET proto 1 error -> manual refresh gets no-ID old error then valid proto 2.
+  const h1 = createHarness("zh");
+  h1.ctx.renderSettings();
+  const r1 = h1.cqMsgs()[0].request_id;
+  h1.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: r1,
+    allowed: false,
+    balance_micro: 10_000_000,
+    available_micro: 10_000_000,
+    held_micro: 0,
+    running_held_micro: 0,
+    unknown_micro: 0,
+    holds: [],
+    lines: [],
+  }));
+  assert.equal(vm.runInContext("cqSeenProto2", h1.ctx), true);
+  assert.ok(h1.getSwitch());
+
+  // Toggle ON -> SET receives same-ID proto 1 error -> confirm GET sent.
+  h1.getSwitch().click();
+  const setReq = h1.cqMsgs()[1].request_id;
+  h1.ctx.onCompanyQuotaError(JSON.stringify({ proto: 1, request_id: setReq, message: "old set error" }));
+  assert.equal(h1.cqMsgs().length, 3);
+  const confirmGetReq = h1.cqMsgs()[2].request_id;
+
+  // Confirm GET receives same-ID proto 1 error.
+  h1.ctx.onCompanyQuotaError(JSON.stringify({ proto: 1, request_id: confirmGetReq, message: "old get error" }));
+  assert.equal(vm.runInContext("cqSeenProto2", h1.ctx), true, "cqSeenProto2 must only reset on connection generation change");
+  assert.equal(vm.runInContext("cqCanWrite", h1.ctx), false, "writes must be paused");
+  assert.ok(!h1.getText().includes("服务器版本较旧"), "must not show old-server upgrade banner");
+  assert.ok(h1.getText().includes("待确认"), "must retain uncertain state");
+  assert.ok(h1.getText().includes("10.00 €"), "historical balance must not be wiped");
+  assert.ok(h1.getTurnOffBtn() && h1.getTurnOffBtn().disabled, "turn-off button must be disabled while writes are paused");
+  assert.ok(h1.getRefreshBtn() && !h1.getRefreshBtn().disabled, "refresh button must remain enabled for retry");
+
+  // Direct SET attempts are blocked.
+  h1.ctx.cqSetAllowed(true);
+  h1.ctx.cqSetAllowed(false);
+  assert.equal(h1.cqMsgs().length, 3);
+
+  // Manual refresh: receives no-ID legacy error first (must be ignored because cqSeenProto2 is still true!), then valid same-ID proto 2.
+  h1.getRefreshBtn().click();
+  assert.equal(h1.cqMsgs().length, 4);
+  const retryReq = h1.cqMsgs()[3].request_id;
+  h1.ctx.onCompanyQuotaError(JSON.stringify({ message: "legacy no-id error" }));
+  assert.ok(!h1.getText().includes("服务器版本较旧"), "no-ID old error must not abort manual refresh after proto 2 was seen");
+  assert.equal(vm.runInContext("cqPending", h1.ctx), true);
+
+  h1.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: retryReq,
+    allowed: false,
+    balance_micro: 10_000_000,
+    available_micro: 10_000_000,
+    held_micro: 0,
+    running_held_micro: 0,
+    unknown_micro: 0,
+    holds: [],
+    lines: [],
+  }));
+  assert.equal(vm.runInContext("cqCanWrite", h1.ctx), true);
+  assert.ok(h1.getSwitch() && !h1.getSwitch().disabled);
+  assert.ok(!h1.getText().includes("待确认"));
+
+  // 24b. Same-connection GET downgrade via proto 1 SUCCESS reply.
+  const h2 = createHarness("zh");
+  h2.ctx.renderSettings();
+  const s1 = h2.cqMsgs()[0].request_id;
+  h2.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: s1,
+    allowed: true,
+    balance_micro: 5_000_000,
+    available_micro: 5_000_000,
+    held_micro: 0,
+    running_held_micro: 0,
+    unknown_micro: 0,
+    holds: [],
+    lines: [],
+  }));
+  h2.getRefreshBtn().click();
+  const s2 = h2.cqMsgs()[1].request_id;
+  h2.ctx.onCompanyQuota(JSON.stringify({
+    proto: 1,
+    request_id: s2,
+    allowed: false,
+    balance_micro: 0,
+    available_micro: 0,
+    held_micro: 0,
+    running_held_micro: 0,
+    unknown_micro: 0,
+    holds: [],
+    lines: [],
+  }));
+  assert.equal(vm.runInContext("cqSeenProto2", h2.ctx), true);
+  assert.equal(vm.runInContext("cqCanWrite", h2.ctx), false);
+  assert.ok(!h2.getText().includes("服务器版本较旧"), "proto 1 GET success after proto 2 must not show upgrade prompt");
+  assert.ok(h2.getText().includes("待确认"));
+  assert.ok(h2.getText().includes("5.00 €"), "historical balance must not be overwritten by proto 1 payload");
+  assert.ok(h2.getRefreshBtn() && !h2.getRefreshBtn().disabled);
+  h2.ctx.cqSetAllowed(false);
+  assert.equal(h2.cqMsgs().length, 2, "SET must be blocked after proto 1 GET downgrade");
+
+  // Retry succeeds even if a no-ID low-proto success packet arrives before the valid proto 2 snapshot.
+  h2.getRefreshBtn().click();
+  const s3 = h2.cqMsgs()[2].request_id;
+  h2.ctx.onCompanyQuota(JSON.stringify({ allowed: false, balance_micro: 0 }));
+  assert.ok(!h2.getText().includes("服务器版本较旧"));
+  h2.ctx.onCompanyQuota(JSON.stringify({
+    proto: 2,
+    request_id: s3,
+    allowed: true,
+    balance_micro: 5_000_000,
+    available_micro: 5_000_000,
+    held_micro: 0,
+    running_held_micro: 0,
+    unknown_micro: 0,
+    holds: [],
+    lines: [],
+  }));
+  assert.equal(vm.runInContext("cqCanWrite", h2.ctx), true);
+  assert.ok(h2.getSwitch() && !h2.getSwitch().disabled);
+
+  // 24c. Connection generation change resets cqSeenProto2 so a genuinely old server on the new connection shows upgrade banner.
+  h2.ctx.online = false;
+  h2.ctx.billingOffline();
+  assert.equal(vm.runInContext("cqSeenProto2", h2.ctx), false);
+  h2.ctx.online = true;
+  h2.ctx.billingOnline();
+  const s4 = h2.cqMsgs()[h2.cqMsgs().length - 1].request_id;
+  h2.ctx.onCompanyQuota(JSON.stringify({ proto: 1, request_id: s4, allowed: false }));
+  assert.ok(h2.getText().includes("服务器版本较旧"));
+});
+
+// 25. R-108 Fix 3: Malformed holds (including null) and malformed lines render placeholders, prompt refresh, and never throw.
+test("Malformed holds (null/primitive/bad fields) and lines render placeholders, prompt refresh, and never throw", () => {
+  // 25a. Mixed null, primitive, array, bad-type objects, and valid rows.
+  const h1 = createHarness("zh");
+  h1.ctx.renderSettings();
+  assert.doesNotThrow(() => {
+    h1.ctx.onCompanyQuota(JSON.stringify({
+      proto: 2,
+      request_id: h1.cqMsgs()[0].request_id,
+      allowed: true,
+      balance_micro: 1_000_000,
+      available_micro: 500_000,
+      held_micro: 500_000,
+      running_held_micro: 500_000,
+      unknown_micro: 0,
+      holds: [
+        null,
+        undefined,
+        42,
+        ["arr"],
+        { created_at: "bad-time", reference: 123, amount: 500_000, spent: 0 },
+        { created_at: 1700000000, reference: "ok-hold", amount: 500_000, spent: 100_000 },
+      ],
+      lines: [
+        null,
+        "bad-row",
+        ["arr"],
+        { at: {}, kind: 99, delta: "oops", model: [], note: {} },
+        { at: 1700000000, kind: "usage", delta: -100_000, model: "claude", note: "ok-line" },
+      ],
+    }));
+  });
+  const text1 = h1.getText();
+  assert.ok(text1.includes("不一致"), "malformed rows must trigger inconsistent-data warning");
+  assert.ok(text1.includes("刷新"), "malformed rows must prompt refresh");
+  assert.ok(text1.includes("ok-hold"), "valid hold row still renders");
+  assert.ok(text1.includes("ok-line"), "valid line row still renders");
+  assert.ok(text1.includes("—"), "bad rows render placeholder");
+  assert.ok(!text1.includes("Invalid Date"), "bad timestamps must not render Invalid Date");
+  assert.ok(!text1.includes("[object Object]"), "bad object fields must not stringify to [object Object]");
+
+  // 25b. Exact R-108 counterexample: holds: [null] with zero balances must not throw and must not claim empty account.
+  const h2 = createHarness("zh");
+  h2.ctx.renderSettings();
+  assert.doesNotThrow(() => {
+    h2.ctx.onCompanyQuota(JSON.stringify({
+      proto: 2,
+      request_id: h2.cqMsgs()[0].request_id,
+      allowed: true,
+      balance_micro: 0,
+      available_micro: 0,
+      held_micro: 0,
+      running_held_micro: 0,
+      unknown_micro: 0,
+      holds: [null],
+      lines: [null],
+    }));
+  });
+  assert.ok(h2.getText().includes("不一致"));
+  assert.ok(h2.getText().includes("刷新"));
+  assert.ok(!h2.getText().includes("余额为零"));
 });
 
 (async () => {

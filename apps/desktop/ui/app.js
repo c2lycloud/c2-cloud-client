@@ -200,6 +200,17 @@ applyLook();
 
 // ---- connection ----------------------------------------------------------------
 let online = false, everOnline = false, paused = false, running = false;
+let connGen = 0, connSwitching = false, connTargetKey = "", authedConnKey = "", authedConnGen = 0;
+let stopWaiters = [];
+function connProfileKey(c) {
+  if (!c) return "";
+  return `${c.id || ""}|${c.profile || ""}|${(c.prevUrl || c.url || "").trim()}`;
+}
+function notifyStopped() {
+  const list = stopWaiters;
+  stopWaiters = [];
+  for (const fn of list) fn();
+}
 const logLines = [];
 // What a problem report carries besides the connection log: the latest events from the
 // server and any script error, newest last.
@@ -224,6 +235,12 @@ function line(text) {
   if (box) { box.textContent = logLines.join("\n"); box.scrollTop = box.scrollHeight; }
 }
 function setStatus(state) {
+  const nextOnline = state === "online";
+  const activeKey = connProfileKey(activeConn());
+  if (nextOnline && (connSwitching || !running || !connTargetKey || connTargetKey !== activeKey)) {
+    // Ignore late or stray "online" events from a stopped, switching, or mismatched connection.
+    return;
+  }
   const dot = E("dot"), label = E("statelabel");
   const map = { online: ["ok", "app.online"], connecting: ["warn", "app.connecting"], offline: ["warn", "app.reconnecting"],
                 error: ["err", "app.error"], paused: ["", "app.paused"], stopped: ["", "app.stopped"] };
@@ -232,10 +249,13 @@ function setStatus(state) {
   label.dataset.i18n = key; label.textContent = t(key);
   label.title = state === "error" ? connWhy : "";
   // Once connected, the empty start page becomes the greeting of a new conversation.
-  try { if (state === "online" && !current && msgs.querySelector(".empty") && !msgs.querySelector(".empty h2")) resetChat("chat.newEmpty"); } catch {}
+  try { if (nextOnline && !current && msgs.querySelector(".empty") && !msgs.querySelector(".empty h2")) resetChat("chat.newEmpty"); } catch {}
   const wasOnline = online;
-  online = state === "online";
+  online = nextOnline;
   if (online) {
+    connGen += 1;
+    authedConnKey = activeKey;
+    authedConnGen = connGen;
     everOnline = true;
     invoke("control", { msg: { t: "chat_list" } }).catch(() => {});
     invoke("control", { msg: { t: "shop_get" } }).catch(() => {}); // plans, for the sidebar's renew link
@@ -249,6 +269,9 @@ function setStatus(state) {
     if (current) loadHistory(current);
     if (settingsOpen) renderSettingsSoft();
   } else {
+    connGen += 1;
+    authedConnKey = "";
+    authedConnGen = 0;
     if (typeof billingOffline === "function") billingOffline();
   }
   if (wasOnline && !online && (state === "offline" || state === "error")) notify("connection", t("ntf.connBody"));
@@ -302,22 +325,78 @@ function parseInvite(text) {
     return v && typeof v.u === "string" && typeof v.c === "string" && /^wss?:\/\//.test(v.u) ? v : false;
   } catch { return false; }
 }
+async function waitUntilStopped(timeoutMs = 3000) {
+  const checkRunning = async () => {
+    try { return (await invoke("is_running")) === true; } catch { return false; }
+  };
+  if (!(await checkRunning())) return true;
+  return await new Promise((resolve) => {
+    let done = false;
+    let pollTimer = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(deadline);
+      if (pollTimer) clearTimeout(pollTimer);
+      stopWaiters = stopWaiters.filter((fn) => fn !== onStopped);
+      resolve(ok);
+    };
+    const onStopped = () => finish(true);
+    stopWaiters.push(onStopped);
+    const deadline = setTimeout(async () => {
+      finish(!(await checkRunning()));
+    }, timeoutMs);
+    const poll = async () => {
+      if (done) return;
+      if (!(await checkRunning())) { finish(true); return; }
+      pollTimer = setTimeout(poll, 50);
+    };
+    pollTimer = setTimeout(poll, 50);
+  });
+}
 async function connect() {
+  if (connSwitching) return false;
   const c = activeConn();
   lastUsage = null; drawQuota(); // the figures come again for this connection's account
-  if (!c.url || c.url === "wss://") { line(t("conn.needInvite")); if (settingsOpen) renderSettings(); return; }
+  connGen += 1;
+  const startGen = connGen;
+  online = false;
+  authedConnKey = "";
+  authedConnGen = 0;
+  if (!c || !c.url || c.url === "wss://") {
+    connTargetKey = "";
+    running = false;
+    line(t("conn.needInvite"));
+    if (settingsOpen) renderSettings();
+    return false;
+  }
+  const targetKey = connProfileKey(c);
+  connTargetKey = targetKey;
+  running = true;
   try {
     // Joining with a seat card: the name the new employee goes by goes with it.
     if (c.invite && typeof isCardKey === "function" && isCardKey(c.invite)) await invoke("set_member_name", { name: c.joinName || "" }).catch(() => {});
     await invoke("start", { url: c.url.trim(), invite: c.invite || "", root: (c.root || "").trim(), pin: (c.pin || "").trim(), wait: Number(prefs.wait) || 15, profile: c.profile || "", alt: c.alt || (c.url === HOME_SERVER.u ? HOME_SERVER.a : ""), proxy: (prefs.proxy || "").trim() });
+    if (connGen !== startGen || connSwitching) return false;
     running = true; paused = false; prefs.connected = true;
     if (c.invite) c.pending = c.invite;
     delete c.invite; delete c.inviteText; savePrefs();
+    if (settingsOpen) renderSettingsSoft();
+    return true;
   } catch (err) {
     line("start: " + err);
-    if (/already running/.test(String(err))) running = true; // so Disconnect is offered
+    if (connGen !== startGen || connSwitching) return false;
+    connTargetKey = "";
+    if (/already running/.test(String(err))) {
+      running = true; // so Disconnect is offered
+    } else {
+      running = false;
+      connWhy = whyText(err);
+      setStatus("error");
+    }
+    if (settingsOpen) renderSettingsSoft();
+    return false;
   }
-  if (settingsOpen) renderSettingsSoft();
 }
 // Why the link is down, in the owner's words (shown beside the state).
 let connWhy = "", justJoined = false;
@@ -328,9 +407,85 @@ function whyText(detail) {
   return serverText(d);
 }
 async function disconnect() {
+  connGen += 1;
+  online = false;
+  authedConnKey = "";
+  authedConnGen = 0;
+  connTargetKey = "";
   prefs.connected = false; savePrefs();
-  try { await invoke("stop"); } catch {}
-  running = false; setStatus("stopped");
+  if (typeof billingOffline === "function") billingOffline();
+  let stopOk = true;
+  try {
+    await invoke("stop");
+  } catch (err) {
+    stopOk = false;
+    line("stop: " + err);
+  }
+  const exited = stopOk ? await waitUntilStopped() : false;
+  if (!exited) {
+    line("stop: previous connection did not exit");
+    if (settingsOpen) renderSettingsSoft();
+    return false;
+  }
+  running = false;
+  setStatus("stopped");
+  return true;
+}
+async function switchConnectionProfile(opts) {
+  if (connSwitching) return false;
+  const apply = opts && typeof opts.apply === "function" ? opts.apply : null;
+  const resetConversation = !!(opts && opts.resetConversation);
+  const wasRunning = running || online;
+  const wantReconnect = opts && opts.reconnect !== undefined ? !!opts.reconnect : wasRunning;
+
+  // 1. Freeze all operations (including company quota controls) before tearing down the old link.
+  connSwitching = true;
+  connGen += 1;
+  online = false;
+  authedConnKey = "";
+  authedConnGen = 0;
+  connTargetKey = "";
+  if (typeof billingOffline === "function") billingOffline();
+  if (settingsOpen) renderSettings();
+
+  let switched = false;
+  try {
+    // 2. Disconnect and confirm the old connection has exited.
+    let needStop = wasRunning;
+    if (!needStop) {
+      try { needStop = (await invoke("is_running")) === true; } catch { needStop = false; }
+    }
+    if (needStop) {
+      const stopped = await disconnect();
+      if (!stopped) return false;
+    }
+    // 3. Switch/update profile, clear caches, and redraw.
+    if (apply) {
+      const ok = apply();
+      if (ok === false) return false;
+    }
+    savePrefs();
+    if (typeof syncFolders === "function") syncFolders();
+    lastUsage = null;
+    if (typeof drawQuota === "function") drawQuota();
+    if (resetConversation) {
+      sessions = []; current = null;
+      if (typeof newConversation === "function") newConversation();
+    }
+    if (typeof billingForget === "function") billingForget();
+    connGen += 1;
+    if (typeof drawAccount === "function") drawAccount();
+    if (typeof drawFolder === "function") drawFolder();
+    switched = true;
+  } finally {
+    connSwitching = false;
+  }
+  if (settingsOpen) renderSettings();
+  // 4. Reconnect the new profile on demand.
+  if (switched && wantReconnect) {
+    await connect();
+  }
+  return switched;
 }
 listen("c2ly-log", (e) => line(String(e.payload)));
 // Why the server refused an invite, in the owner's words (the server says which).
@@ -356,15 +511,23 @@ function movedTo(c, detail) {
   c.url = v.u; c.pin = v.p || ""; c.alt = v.a || ""; c.invite = v.c; delete c.pending; savePrefs();
   if (typeof billingForget === "function") billingForget();
   line(t("inv.moved"));
-  disconnect().then(connect);
+  disconnect().then((ok) => { if (ok) return connect(); });
   return true;
 }
 
 listen("c2ly-status", (e) => {
   const [state, detail] = String(e.payload).split("|");
   if (detail) line(detail);
-  if (state === "stopped") running = false;
+  if (state === "stopped") {
+    running = false;
+    notifyStopped();
+  }
+  if (connSwitching) return;
   const c = activeConn();
+  if (state === "online" && (!running || !connTargetKey || connTargetKey !== connProfileKey(c))) {
+    // Late or stray "online" event from a stopped or mismatched connection: discard.
+    return;
+  }
   // A new address the server gave: kept once it has worked; after three failures to
   // reach it (not refusals of the login), the address that worked before comes back.
   if (state === "online" && c.prevUrl) { delete c.prevUrl; delete c.prevPin; delete c.newFails; savePrefs(); }
@@ -373,7 +536,7 @@ listen("c2ly-status", (e) => {
     if (c.newFails >= 3) {
       c.url = c.prevUrl; c.pin = c.prevPin || c.pin; delete c.prevUrl; delete c.prevPin; delete c.newFails; savePrefs();
       if (typeof billingForget === "function") billingForget();
-      disconnect().then(connect);
+      disconnect().then((ok) => { if (ok) return connect(); });
       return;
     }
     savePrefs();
@@ -454,7 +617,7 @@ listen("c2ly-status", (e) => {
     const why = inviteWhy(detail) + " " + t("conn.backTo");
     line(why);
     if (settingsOpen) { settingsError = why; }
-    disconnect().then(connect);
+    disconnect().then((ok) => { if (ok) return connect(); });
   }
   setStatus(state);
 });
@@ -3525,18 +3688,41 @@ function connection(p) {
   for (const c of prefs.connections) {
     const r = el("div", "connrow" + (c.id === prefs.active ? " cur" : ""), "<span class='n'></span>");
     r.querySelector(".n").textContent = c.name + (c.id === prefs.active ? "（" + t("conn.current") + "）" : "");
-    const use = el("button", "ghost small"); use.type = "button"; use.textContent = t("conn.use"); use.disabled = c.id === prefs.active;
-    use.addEventListener("click", async () => { const was = running; if (was) await disconnect(); prefs.active = c.id; savePrefs(); if (typeof billingForget === "function") billingForget(); if (was) connect(); renderSettings(); });
-    const ren = el("button", "ghost small"); ren.type = "button"; ren.textContent = t("conn.rename");
+    const use = el("button", "ghost small"); use.type = "button"; use.textContent = t("conn.use"); use.disabled = connSwitching || c.id === prefs.active;
+    use.addEventListener("click", async () => {
+      if (connSwitching || c.id === prefs.active) return;
+      await switchConnectionProfile({
+        apply: () => {
+          if (!prefs.connections.some((x) => x.id === c.id)) return false;
+          prefs.active = c.id;
+        },
+        reconnect: running || online,
+        resetConversation: true,
+      });
+    });
+    const ren = el("button", "ghost small"); ren.type = "button"; ren.textContent = t("conn.rename"); ren.disabled = connSwitching;
     ren.addEventListener("click", async () => { const n = await askText(t("conn.renameAsk"), c.name); if (n && n.trim()) { c.name = n.trim(); savePrefs(); renderSettings(); drawAccount(); } });
-    const del = el("button", "danger small"); del.type = "button"; del.textContent = t("conn.delete");
+    const del = el("button", "danger small"); del.type = "button"; del.textContent = t("conn.delete"); del.disabled = connSwitching;
     del.addEventListener("click", async () => {
+      if (connSwitching) return;
       if (prefs.connections.length < 2) { tell(t("conn.needOne")); return; }
       if (!(await askConfirm(t("conn.deleteAsk", { n: c.name }), t("conv.deleteBtn"), true))) return;
+      if (connSwitching || prefs.connections.length < 2 || !prefs.connections.includes(c)) return;
       const wasActive = prefs.active === c.id;
-      prefs.connections = prefs.connections.filter((x) => x !== c);
-      if (wasActive) { prefs.active = prefs.connections[0].id; if (typeof billingForget === "function") billingForget(); }
-      savePrefs(); renderSettings();
+      if (!wasActive) {
+        prefs.connections = prefs.connections.filter((x) => x !== c);
+        savePrefs(); renderSettings();
+        return;
+      }
+      await switchConnectionProfile({
+        apply: () => {
+          if (prefs.connections.length < 2 || !prefs.connections.includes(c)) return false;
+          prefs.connections = prefs.connections.filter((x) => x !== c);
+          prefs.active = prefs.connections[0].id;
+        },
+        reconnect: running || online,
+        resetConversation: true,
+      });
     });
     r.append(use, ren, del);
     list.appendChild(r);
@@ -3544,7 +3730,7 @@ function connection(p) {
   p.appendChild(list);
   // Another account always comes in through the add dialog, as a connection of its
   // own: an account already on this computer is never overwritten by a pasted invite.
-  const add = el("button", "ghost small"); add.type = "button"; add.textContent = t("sw.add");
+  const add = el("button", "ghost small"); add.type = "button"; add.textContent = t("sw.add"); add.disabled = connSwitching;
   add.addEventListener("click", () => addAccount());
   p.appendChild(add);
 
@@ -3554,7 +3740,25 @@ function connection(p) {
   const field = (box, label, ph, prop) => {
     const l = el("label"); l.textContent = t(label);
     const i = el("input"); i.type = "text"; i.value = c[prop] || ""; if (ph) i.placeholder = t(ph); i.spellcheck = false;
-    i.addEventListener("change", () => { const prev = c[prop]; c[prop] = i.value.trim(); savePrefs(); if (prop === "url" && c[prop] !== prev && typeof billingForget === "function") billingForget(); syncFolders(); drawFolder(); });
+    i.disabled = connSwitching;
+    i.addEventListener("change", async () => {
+      const prev = c[prop];
+      const next = i.value.trim();
+      if (prop === "url" && next !== prev && c.id === prefs.active) {
+        await switchConnectionProfile({
+          apply: () => {
+            c.url = next;
+            delete c.prevUrl; delete c.prevPin; delete c.newFails;
+          },
+          reconnect: running || online,
+          resetConversation: true,
+        });
+        return;
+      }
+      c[prop] = next; savePrefs();
+      if (prop === "url" && c[prop] !== prev && typeof billingForget === "function") billingForget();
+      syncFolders(); drawFolder();
+    });
     box.append(l, i);
   };
   field(g, "conn.name", null, "name");
@@ -3611,7 +3815,7 @@ function connection(p) {
     p.appendChild(adv);
   }
   const actions = el("div", "row");
-  const go = el("button"); go.type = "button"; go.textContent = t(running ? "conn.disconnect" : "conn.connect");
+  const go = el("button"); go.type = "button"; go.textContent = t(running ? "conn.disconnect" : "conn.connect"); go.disabled = connSwitching;
   go.addEventListener("click", () => (running ? disconnect() : connect()));
   actions.appendChild(go);
   if (running) {
@@ -4366,7 +4570,7 @@ privacyGate(prefs.lang, (chosen) => {
   invoke("is_running").catch(() => false).then((on) => {
     // The page was reloaded under a running loop: its state (online, the employee's
     // name, usage) is asked again, or the corner would say "offline" while it works.
-    if (on) { running = true; invoke("replay_state").catch(() => {}); if (settingsOpen) renderSettings(); }
+    if (on) { running = true; connTargetKey = connProfileKey(activeConn()); connGen += 1; invoke("replay_state").catch(() => {}); if (settingsOpen) renderSettings(); }
     else if (prefs.autoConnect && prefs.connected) connect();
     // Never joined yet: the activation key from the purchase email, asked at once.
     else if (!joined(activeConn()) && typeof firstKey === "function") firstKey();

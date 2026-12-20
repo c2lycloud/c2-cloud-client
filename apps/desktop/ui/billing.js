@@ -9,6 +9,7 @@ let cqState = null, cqStale = false, cqPending = false, cqBusy = false, cqOp = "
 let cqErr = "", cqUnsupported = false, cqUnavailable = false, cqOldServer = false, cqNoReply = false;
 let cqSeenProto2 = false, cqCanWrite = false, cqAuthUncertain = false, cqNeedsConfirmRead = false, cqConfirmRead = false, cqRendering = false;
 let cqTimer = null, cqReqId = "", cqReqSeq = 0, cqEverAnswered = false;
+let cqLocalGen = 1, cqReqConnKey = "", cqReqConnGen = 0, cqNegotiatedKey = "", cqNegotiatedGen = 0;
 const tkDraft = { subject: "", text: "", reply: "" };
 
 function billingOnline() {
@@ -204,19 +205,100 @@ function cqProto(v) {
 function cqHasMicro(v) {
   return typeof v === "number" && Number.isSafeInteger(v);
 }
+function cqIsObj(v) {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+function cqHasTime(sec) {
+  return typeof sec === "number" && Number.isFinite(sec) && sec > 0;
+}
+function cqOptTime(v) {
+  return v === undefined || v === null || (typeof v === "number" && Number.isFinite(v));
+}
+function cqOptStr(v) {
+  return v === undefined || v === null || typeof v === "string";
+}
+function cqValidHold(h) {
+  return cqIsObj(h)
+    && cqOptTime(h.created_at)
+    && cqOptStr(h.reference)
+    && cqHasMicro(h.amount) && h.amount >= 0
+    && cqHasMicro(h.spent) && h.spent >= 0;
+}
+function cqValidLine(l) {
+  return cqIsObj(l)
+    && cqOptTime(l.at)
+    && cqOptStr(l.kind)
+    && cqHasMicro(l.delta)
+    && cqOptStr(l.model)
+    && cqOptStr(l.note)
+    && cqOptStr(l.reference);
+}
+function cqIsFrozen() {
+  return typeof connSwitching !== "undefined" && !!connSwitching;
+}
+function cqAuthContext() {
+  if (typeof authedConnGen === "number" || typeof authedConnKey === "string") {
+    const key = typeof authedConnKey === "string" ? authedConnKey : "";
+    const gen = typeof authedConnGen === "number" ? authedConnGen : 0;
+    const activeKey = (typeof connProfileKey === "function" && typeof activeConn === "function")
+      ? connProfileKey(activeConn()) : key;
+    if (!online || cqIsFrozen() || !key || gen <= 0 || (activeKey && key !== activeKey)) {
+      return { key: "", gen: 0 };
+    }
+    return { key, gen };
+  }
+  if (!online || cqIsFrozen()) return { key: "", gen: 0 };
+  const key = (typeof prefs === "object" && prefs && prefs.active) ? String(prefs.active) : "default";
+  return { key, gen: cqLocalGen };
+}
+function cqCanWriteNow(auth) {
+  const a = auth || cqAuthContext();
+  return !!(a.key && a.gen > 0 && cqCanWrite && cqNegotiatedKey === a.key && cqNegotiatedGen === a.gen);
+}
+function cqReqMatchesAuth(auth) {
+  const a = auth || cqAuthContext();
+  return !!(a.key && a.gen > 0 && cqReqConnKey === a.key && cqReqConnGen === a.gen);
+}
 function cqForget() {
   cqClearTimer();
+  cqLocalGen += 1;
   cqState = null; cqStale = false; cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
   cqErr = ""; cqUnsupported = false; cqUnavailable = false; cqOldServer = false; cqNoReply = false;
   cqSeenProto2 = false; cqCanWrite = false; cqAuthUncertain = false; cqNeedsConfirmRead = false; cqConfirmRead = false;
-  cqReqId = ""; cqEverAnswered = false;
+  cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0; cqNegotiatedKey = ""; cqNegotiatedGen = 0; cqEverAnswered = false;
+}
+function cqMarkGetDowngradeUncertain() {
+  cqClearTimer();
+  cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
+  cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null; cqConfirmRead = false;
+  cqCanWrite = false;
+  cqOldServer = false;
+  cqNoReply = false;
+  cqAuthUncertain = true;
+  if (cqState) {
+    if (cqState.closed === true || cqState.company_quota_unavailable === true) {
+      cqState = null;
+      cqStale = false;
+    } else {
+      cqStale = true;
+    }
+  }
+  cqErr = t("cq.downgradeRetry");
+  cqRedraw();
 }
 function cqFailOldServer() {
+  // Never clear cqSeenProto2 within the same connection generation; once proto 2 has been
+  // seen on this connection, a low-proto GET reply keeps uncertain/retryable state instead.
+  if (cqSeenProto2) {
+    cqMarkGetDowngradeUncertain();
+    return;
+  }
   cqClearTimer();
-  cqReqId = "";
+  cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
   cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
   cqState = null; cqStale = false; cqUnsupported = false; cqUnavailable = false; cqNoReply = false; cqOldServer = true;
-  cqSeenProto2 = false; cqCanWrite = false; cqAuthUncertain = false; cqNeedsConfirmRead = false; cqConfirmRead = false;
+  cqCanWrite = false; cqNegotiatedKey = ""; cqNegotiatedGen = 0;
+  cqAuthUncertain = false; cqNeedsConfirmRead = false; cqConfirmRead = false;
   cqErr = "";
   cqRedraw();
 }
@@ -234,14 +316,15 @@ function cqIsUnavailableState() {
 }
 function cqMarkWriteUnknownAndReread(errMsg, dropCanWrite) {
   cqClearTimer();
-  cqReqId = "";
+  cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
   cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null; cqConfirmRead = false;
   // Same-ID downgrade revokes write capability until re-confirmed, without erasing
   // that this connection has already seen proto 2.
   if (dropCanWrite) cqCanWrite = false;
   cqAuthUncertain = true;
   cqErr = errMsg;
-  if (online) {
+  const auth = cqAuthContext();
+  if (auth.key && auth.gen > 0) {
     cqNeedsConfirmRead = false;
     cqRefresh({ keepErr: true, confirm: true });
   } else {
@@ -250,6 +333,7 @@ function cqMarkWriteUnknownAndReread(errMsg, dropCanWrite) {
   }
 }
 function cqMarkConnectionChanged() {
+  cqLocalGen += 1;
   const wasWrite = cqPending && cqOp === "set";
   const wasRead = cqPending && cqOp === "get";
   const wasConfirmRead = wasRead && cqConfirmRead;
@@ -257,17 +341,19 @@ function cqMarkConnectionChanged() {
   const hadNegotiated = cqSeenProto2 || cqCanWrite;
   cqSeenProto2 = false;
   cqCanWrite = false;
+  cqNegotiatedKey = "";
+  cqNegotiatedGen = 0;
   cqConfirmRead = false;
   if (wasWrite) {
     cqClearTimer();
-    cqReqId = "";
+    cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
     cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
     cqAuthUncertain = true;
     cqNeedsConfirmRead = true;
     cqErr = t("cq.writeUnknown");
   } else if (wasRead) {
     cqClearTimer();
-    cqReqId = "";
+    cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
     cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
     if (wasConfirmRead) cqNeedsConfirmRead = true;
   }
@@ -312,28 +398,31 @@ function cqRefresh(opts) {
   const keepErr = !!(opts && opts.keepErr);
   const silent = !!(opts && opts.silent);
   const confirm = !!(opts && opts.confirm);
-  if (!online || cqBusy || cqPending) return;
+  const auth = cqAuthContext();
+  if (!auth.key || !auth.gen || cqBusy || cqPending) return;
   cqClearTimer();
   const reqId = cqNextReqId();
   cqReqId = reqId;
+  cqReqConnKey = auth.key;
+  cqReqConnGen = auth.gen;
   cqPending = true; cqBusy = false; cqOp = "get"; cqTargetAllowed = null; cqConfirmRead = confirm;
   if (!keepErr) cqErr = "";
   cqUnsupported = false; cqOldServer = false; cqNoReply = false;
   const initial = !cqEverAnswered && !cqState && !cqSeenProto2;
   if (!silent) cqRedraw();
   cqTimer = setTimeout(() => {
-    if (cqReqId !== reqId) return;
+    if (cqReqId !== reqId || !cqReqMatchesAuth()) return;
     cqTimer = null;
-    cqReqId = "";
+    cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
     cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null; cqConfirmRead = false;
     cqNoReply = true;
     cqErr = t("cq.noAnswer");
     cqRedraw();
   }, initial ? 6000 : 10000);
   invoke("control", { msg: { t: "company_quota_get", request_id: reqId } }).catch((e) => {
-    if (cqReqId !== reqId) return;
+    if (cqReqId !== reqId || !cqReqMatchesAuth()) return;
     cqClearTimer();
-    cqReqId = "";
+    cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
     cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null; cqConfirmRead = false;
     cqErr = serverText(String(e));
     cqRedraw();
@@ -341,23 +430,26 @@ function cqRefresh(opts) {
 }
 function cqSetAllowed(allowed) {
   const want = !!allowed;
-  if (!online || cqBusy || cqPending || !cqCanWrite) return;
+  const auth = cqAuthContext();
+  if (!auth.key || !auth.gen || cqBusy || cqPending || !cqCanWriteNow(auth)) return;
   if (want && (cqAuthUncertain || cqStale || cqIsUnavailableState())) return;
   cqClearTimer();
   const reqId = cqNextReqId();
   cqReqId = reqId;
+  cqReqConnKey = auth.key;
+  cqReqConnGen = auth.gen;
   cqPending = true; cqBusy = true; cqOp = "set"; cqTargetAllowed = want; cqConfirmRead = false;
   cqErr = ""; cqOldServer = false; cqNoReply = false;
   cqRedraw();
   cqTimer = setTimeout(() => {
-    if (cqReqId !== reqId) return;
+    if (cqReqId !== reqId || !cqReqMatchesAuth()) return;
     cqTimer = null;
     cqMarkWriteUnknownAndReread(t("cq.writeUnknown"), false);
   }, 10000);
   invoke("control", { msg: { t: "company_quota_set", allowed: want, request_id: reqId } }).catch((e) => {
-    if (cqReqId !== reqId) return;
+    if (cqReqId !== reqId || !cqReqMatchesAuth()) return;
     cqClearTimer();
-    cqReqId = "";
+    cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
     cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null; cqConfirmRead = false;
     cqErr = serverText(String(e));
     cqRedraw();
@@ -377,18 +469,28 @@ function cqHandleLowProto(rid) {
     cqMarkWriteUnknownAndReread(t("cq.writeUnknown"), true);
     return;
   }
+  if (cqSeenProto2) {
+    // Already negotiated proto 2 in this connection generation: pause writes and retain
+    // uncertain/retryable state without erasing history or showing the upgrade banner.
+    cqMarkGetDowngradeUncertain();
+    return;
+  }
   cqFailOldServer();
 }
-// Require proto >= 2 (R-103) and correlate replies strictly by our active non-empty request_id
+// Require proto >= 2 (R-103) and correlate replies strictly by our active non-empty request_id,
+// authenticated profile key, and connection generation
 // (missing, null, and "" all normalize to null, matching c2ly-protocol's Option<String>).
-// Foreign IDs are ignored first regardless of proto; no-ID packets never terminate writes,
-// confirm rereads, or connections that already saw proto 2; same-ID proto < 2 during SET
-// marks result unknown, pauses writes (keeping cqSeenProto2), and re-reads.
+// Foreign IDs and mismatched profile/generation replies are ignored first regardless of proto;
+// no-ID packets never terminate writes, confirm rereads, or connections that already saw proto 2;
+// same-ID proto < 2 during SET marks result unknown, pauses writes (keeping cqSeenProto2), and re-reads;
+// same-ID proto < 2 during GET after proto 2 was seen pauses writes and retains uncertain/retryable state.
 function onCompanyQuota(text) {
   let v = null;
   try { v = JSON.parse(text); } catch {}
   if (!v || typeof v !== "object" || Array.isArray(v)) return;
   if (!cqPending || !cqReqId) return;
+  const auth = cqAuthContext();
+  if (!cqReqMatchesAuth(auth)) return;
   const rid = cqReplyReqId(v);
   if (rid && rid !== cqReqId) return;
   if (cqProto(v) < 2) {
@@ -404,16 +506,18 @@ function onCompanyQuota(text) {
     const conflict = (target === true && (resolved !== true || v.closed === true || v.company_quota_unavailable === true))
       || (target === false && resolved !== false);
     if (conflict) {
-      cqSeenProto2 = true; cqCanWrite = true; cqEverAnswered = true; cqOldServer = false; cqNoReply = false;
+      cqSeenProto2 = true; cqCanWrite = true; cqNegotiatedKey = auth.key; cqNegotiatedGen = auth.gen;
+      cqEverAnswered = true; cqOldServer = false; cqNoReply = false;
       cqMarkWriteUnknownAndReread(t("cq.stateConflict"), false);
       return;
     }
   }
 
   cqClearTimer();
-  cqReqId = "";
+  cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
   cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null; cqConfirmRead = false;
-  cqSeenProto2 = true; cqCanWrite = true; cqEverAnswered = true;
+  cqSeenProto2 = true; cqCanWrite = true; cqNegotiatedKey = auth.key; cqNegotiatedGen = auth.gen;
+  cqEverAnswered = true;
   cqOldServer = false; cqNoReply = false;
   cqErr = "";
 
@@ -445,6 +549,8 @@ function onCompanyQuotaError(text) {
   try { v = JSON.parse(text); } catch {}
   if (!v || typeof v !== "object" || Array.isArray(v)) return;
   if (!cqPending || !cqReqId) return;
+  const auth = cqAuthContext();
+  if (!cqReqMatchesAuth(auth)) return;
   const rid = cqReplyReqId(v);
   if (rid && rid !== cqReqId) return;
   if (cqProto(v) < 2) {
@@ -454,9 +560,10 @@ function onCompanyQuotaError(text) {
   if (!rid) return;
 
   cqClearTimer();
-  cqReqId = "";
+  cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
   cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null; cqConfirmRead = false;
-  cqSeenProto2 = true; cqCanWrite = true; cqEverAnswered = true;
+  cqSeenProto2 = true; cqCanWrite = true; cqNegotiatedKey = auth.key; cqNegotiatedGen = auth.gen;
+  cqEverAnswered = true;
   cqOldServer = false; cqNoReply = false;
 
   const msg = typeof v.message === "string" ? v.message : "";
@@ -488,12 +595,14 @@ function cqEuro(micro, signed) {
   return `${sign}${euros}.${dec} €`;
 }
 function cqTime(sec) {
-  return sec ? new Date(sec * 1000).toLocaleString(locale(), { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—";
+  if (!cqHasTime(sec)) return "—";
+  const d = new Date(sec * 1000);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString(locale(), { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 function cqKind(kind) {
-  const k = String(kind || "");
-  if (["usage", "grant", "purchase", "monthly", "refund", "correction"].includes(k)) return t("cq.kind." + k);
-  return k || "—";
+  if (typeof kind !== "string" || !kind) return "—";
+  if (["usage", "grant", "purchase", "monthly", "refund", "correction"].includes(kind)) return t("cq.kind." + kind);
+  return kind;
 }
 function cqCell(tag, text, cls) {
   const c = el(tag, cls || "", "");
@@ -503,6 +612,9 @@ function cqCell(tag, text, cls) {
 
 function cqSwitchRow(resolvedAllowed, disableEnable) {
   const ctl = el("div", "cqctl", "");
+  const auth = cqAuthContext();
+  const canWrite = cqCanWriteNow(auth);
+  const frozen = cqIsFrozen() || !auth.key || !auth.gen;
   const uncertain = cqAuthUncertain || cqStale || resolvedAllowed === null;
   if (uncertain) {
     const badge = el("span", "hint status-warn", "");
@@ -511,7 +623,7 @@ function cqSwitchRow(resolvedAllowed, disableEnable) {
     offBtn.type = "button";
     offBtn.dataset.cqAction = "turn-off";
     offBtn.textContent = t("cq.turnOff");
-    offBtn.disabled = !online || cqBusy || cqPending || !cqCanWrite;
+    offBtn.disabled = frozen || cqBusy || cqPending || !canWrite;
     offBtn.addEventListener("click", () => cqSetAllowed(false));
     ctl.append(badge, offBtn);
     return row(t("cq.allow"), t("cq.allowPendingD"), ctl);
@@ -520,7 +632,7 @@ function cqSwitchRow(resolvedAllowed, disableEnable) {
   const badge = el("span", "hint" + (allowed ? " status-ok" : ""), "");
   badge.textContent = cqBusy ? t("set.saving") : t(allowed ? "cq.allowedOn" : "cq.allowedOff");
   const sw = check(allowed, (v) => cqSetAllowed(v));
-  sw.disabled = !online || cqBusy || cqPending || !cqCanWrite || (!allowed && !!disableEnable);
+  sw.disabled = frozen || cqBusy || cqPending || !canWrite || (!allowed && !!disableEnable);
   ctl.append(badge, sw);
   return row(t("cq.allow"), t(allowed ? "cq.allowOnD" : "cq.allowOffD"), ctl);
 }
@@ -528,7 +640,9 @@ function cqSwitchRow(resolvedAllowed, disableEnable) {
 function companyQuotaTab(p) {
   cqRendering = true;
   try {
-    if (online && !cqPending && !cqBusy && !cqOldServer && !cqUnsupported && !cqNoReply && !cqErr) {
+    const auth = cqAuthContext();
+    const ready = !!(auth.key && auth.gen > 0);
+    if (ready && !cqPending && !cqBusy && !cqOldServer && !cqUnsupported && !cqNoReply && !cqErr) {
       if ((!cqState && !cqUnavailable) || (!cqSeenProto2 && (cqState || cqAuthUncertain || cqUnavailable))) {
         cqRefresh({ silent: true });
       }
@@ -537,7 +651,7 @@ function companyQuotaTab(p) {
     head.appendChild(heading("cq.title"));
     const ref = el("button", "ghost small", "");
     ref.type = "button"; ref.textContent = t("cq.refresh");
-    ref.disabled = !online || cqPending || cqBusy;
+    ref.disabled = !ready || cqPending || cqBusy;
     ref.addEventListener("click", () => { cqRefresh(); });
     head.appendChild(ref);
     p.appendChild(head);
@@ -546,7 +660,7 @@ function companyQuotaTab(p) {
       const n = el("div", "note err", ""); n.textContent = cqErr; p.appendChild(n);
     }
     if (!cqState) {
-      if (!online) {
+      if (!ready) {
         if (cqAuthUncertain) p.appendChild(cqSwitchRow(null, true));
         p.appendChild(el("p", "hint", escHtml(t("cq.offline"))));
         return;
@@ -621,8 +735,8 @@ function companyQuotaTab(p) {
     const hasLines = Array.isArray(s.lines);
     const holds = hasHolds ? s.holds : [];
     const lines = hasLines ? s.lines : [];
-    const holdsValid = holds.every((h) => h && typeof h === "object" && cqHasMicro(h.amount) && cqHasMicro(h.spent));
-    const linesValid = lines.every((l) => l && typeof l === "object" && cqHasMicro(l.delta));
+    const holdsValid = holds.every(cqValidHold);
+    const linesValid = lines.every(cqValidLine);
     const expectedAvail = (hasBal && totalHeldMicro !== null) ? (s.balance_micro - totalHeldMicro) : null;
     const availConsistent = hasAvail && expectedAvail !== null && cqHasMicro(expectedAvail) && s.available_micro === expectedAvail;
     const amountsConsistent = heldConsistent && availConsistent && holdsValid && linesValid;
@@ -681,12 +795,21 @@ function companyQuotaTab(p) {
       tbl.appendChild(hr);
       for (const h of holds) {
         const tr = el("tr", "", "");
-        tr.append(
-          cqCell("td", cqTime(h.created_at), "cqtime"),
-          cqCell("td", String(h.reference || "—"), "cqmodel"),
-          cqCell("td", cqHasMicro(h.amount) ? cqEuro(h.amount) : "—", "num"),
-          cqCell("td", cqHasMicro(h.spent) ? cqEuro(h.spent) : "—", "num"),
-        );
+        if (!cqValidHold(h)) {
+          tr.append(
+            cqCell("td", "—", "cqtime"),
+            cqCell("td", "—", "cqmodel"),
+            cqCell("td", "—", "num"),
+            cqCell("td", "—", "num"),
+          );
+        } else {
+          tr.append(
+            cqCell("td", cqTime(h.created_at), "cqtime"),
+            cqCell("td", h.reference || "—", "cqmodel"),
+            cqCell("td", cqEuro(h.amount), "num"),
+            cqCell("td", cqEuro(h.spent), "num"),
+          );
+        }
         tbl.appendChild(tr);
       }
       wrap.appendChild(tbl);
@@ -715,17 +838,26 @@ function companyQuotaTab(p) {
     tbl.appendChild(hr);
     for (const l of lines) {
       const tr = el("tr", "", "");
-      const hasDelta = cqHasMicro(l.delta);
-      const noteText = l.note ? String(l.note) : (l.reference ? String(l.reference) : "—");
-      const noteTd = cqCell("td", noteText, "cqnote");
-      if (l.note && l.reference) noteTd.title = String(l.reference);
-      tr.append(
-        cqCell("td", cqTime(l.at), "cqtime"),
-        cqCell("td", cqKind(l.kind)),
-        cqCell("td", hasDelta ? cqEuro(l.delta, true) : "—", "num" + (hasDelta && l.delta > 0 ? " status-ok" : "")),
-        cqCell("td", String(l.model || "—"), "cqmodel"),
-        noteTd,
-      );
+      if (!cqValidLine(l)) {
+        tr.append(
+          cqCell("td", "—", "cqtime"),
+          cqCell("td", "—"),
+          cqCell("td", "—", "num"),
+          cqCell("td", "—", "cqmodel"),
+          cqCell("td", "—", "cqnote"),
+        );
+      } else {
+        const noteText = l.note ? l.note : (l.reference ? l.reference : "—");
+        const noteTd = cqCell("td", noteText, "cqnote");
+        if (l.note && l.reference) noteTd.title = l.reference;
+        tr.append(
+          cqCell("td", cqTime(l.at), "cqtime"),
+          cqCell("td", cqKind(l.kind)),
+          cqCell("td", cqEuro(l.delta, true), "num" + (l.delta > 0 ? " status-ok" : "")),
+          cqCell("td", l.model || "—", "cqmodel"),
+          noteTd,
+        );
+      }
       tbl.appendChild(tr);
     }
     wrap.appendChild(tbl);

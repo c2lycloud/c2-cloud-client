@@ -22,6 +22,12 @@ pub(crate) fn connect() -> mpsc::UnboundedReceiver<ClientMsg> {
     rx
 }
 
+/// Clear the process-wide outbox immediately when stopping or tearing down a connection,
+/// so no late control request can be delivered to a retiring loop.
+pub fn disconnect() {
+    *OUTBOX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Send a conversation message to the server.
 pub fn send(msg: ClientMsg) -> Result<()> {
     let outbox = OUTBOX.lock().unwrap_or_else(|e| e.into_inner());
