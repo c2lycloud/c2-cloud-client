@@ -106,12 +106,14 @@ impl CqBroker {
         }
     }
 
-    /// Assign a unique wire `request_id` for `CompanyQuotaGet` / `CompanyQuotaSet` and
+    /// Assign a unique wire `request_id` for quota reads, settings and decisions and
     /// remember the caller's source + original `request_id` (if any).
     fn rewrite_outbound(&mut self, source: CqSource, msg: &mut c2ly_protocol::ClientMsg) -> Option<String> {
         let slot = match msg {
             c2ly_protocol::ClientMsg::CompanyQuotaGet { request_id } => request_id,
-            c2ly_protocol::ClientMsg::CompanyQuotaSet { request_id, .. } => request_id,
+            c2ly_protocol::ClientMsg::CompanyQuotaSet { request_id, .. }
+            | c2ly_protocol::ClientMsg::CompanyQuotaAccept { request_id, .. }
+            | c2ly_protocol::ClientMsg::CompanyQuotaDecline { request_id, .. } => request_id,
             _ => return None,
         };
         self.prune();
@@ -247,8 +249,9 @@ const WINDOW_ONLY_CMDS: &[&str] = &[
     "quit_app", "vscode_install", "bridge_reply", "bridge_answer", "bridge_programs", "bridge_forget",
 ];
 /// Requests to the server only the window may send: moving the account, a new sign-in code, Claude's
-/// sign-in, pairing a phone, and the link's own.
+/// sign-in, pairing a phone, per-step quota decisions, and the link's own.
 const WINDOW_ONLY_MSGS: &[&str] = &[
+    "company_quota_accept", "company_quota_decline",
     "transfer_start", "login_code_new", "account_login", "account_code", "account_logout", "account_token", "account_token_login",
     "mobile_pair", "companion_pair_start", "companion_list", "companion_revoke",
     "hello", "proof", "node_hello", "node_response", "node_stats", "echo",
@@ -272,7 +275,7 @@ const ASK_MSGS: &[&str] = &[
 
 /// Whether a program of `scope` may make the call `cmd` with `args`.
 pub fn verdict(scope: Scope, cmd: &str, args: &Value) -> Verdict {
-    if WINDOW_ONLY_CMDS.contains(&cmd) {
+    if WINDOW_ONLY_CMDS.contains(&cmd) || matches!(cmd, "company_quota_accept" | "company_quota_decline") {
         return Verdict::Deny;
     }
     let msg = (cmd == "control").then(|| args["msg"]["t"].as_str().unwrap_or(""));
@@ -774,6 +777,22 @@ mod tests {
         forget(&id);
         assert!(program_of(&key).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn company_quota_decisions_are_window_only_and_correlated() {
+        for t in ["company_quota_accept", "company_quota_decline"] {
+            let args = json!({"msg": {"t": t, "offer_id": "abc", "request_id": "orig"}});
+            for scope in [Scope::Normal, Scope::Full] {
+                assert_eq!(verdict(scope, "control", &args), Verdict::Deny);
+                assert_eq!(verdict(scope, t, &args), Verdict::Deny);
+            }
+            let mut broker = CqBroker::default();
+            let mut msg = serde_json::from_value(args["msg"].clone()).unwrap();
+            let wire = broker.rewrite_outbound(CqSource::Window, &mut msg).unwrap();
+            assert_ne!(wire, "orig");
+            assert_eq!(serde_json::to_value(msg).unwrap()["request_id"], wire);
+        }
     }
 
     #[test]

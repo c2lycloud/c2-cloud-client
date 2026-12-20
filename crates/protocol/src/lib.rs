@@ -219,6 +219,26 @@ pub enum ClientMsg {
         )]
         request_id: Option<String>,
     },
+    /// Window only. Accept one step's company quota offer.
+    CompanyQuotaAccept {
+        offer_id: String,
+        #[serde(
+            default,
+            skip_serializing_if = "is_none_or_empty",
+            deserialize_with = "deserialize_non_empty_opt"
+        )]
+        request_id: Option<String>,
+    },
+    /// Window only. Decline one step's company quota offer.
+    CompanyQuotaDecline {
+        offer_id: String,
+        #[serde(
+            default,
+            skip_serializing_if = "is_none_or_empty",
+            deserialize_with = "deserialize_non_empty_opt"
+        )]
+        request_id: Option<String>,
+    },
     /// A backup of the employee's own conversations for this computer: sent back as
     /// `ChatEvent`s of kind `lbackup_chunk`, JSON {name, seq, data (base64), last, size},
     /// or one of kind `lbackup_error`.
@@ -1728,12 +1748,41 @@ pub const COMPANY_QUOTA_EVENT: &str = "company_quota";
 /// `ChatEvent` kind for a company-quota error (`{proto?, request_id?, message}`).
 pub const COMPANY_QUOTA_ERROR_EVENT: &str = "company_quota_error";
 
+pub const COMPANY_QUOTA_OFFER_EVENT: &str = "company_quota_offer";
+
+/// Micro-euros per million tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanyQuotaPrice {
+    pub input_per_m: i64,
+    pub output_per_m: i64,
+    pub cache_read_per_m: i64,
+}
+
+/// The same single-step offer is pushed in chat and listed in the member's snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanyQuotaOffer {
+    pub proto: u32,
+    pub offer_id: String,
+    pub job_id: String,
+    pub step: String,
+    pub agent: String,
+    pub provider: String,
+    pub model: String,
+    pub personal_reset_at: Option<i64>,
+    pub price: CompanyQuotaPrice,
+    pub max_hold_micro: i64,
+    pub available_micro: i64,
+    pub expires_at: i64,
+}
+
 /// Payload of a `ChatEvent` of kind [`COMPANY_QUOTA_EVENT`].
 ///
 /// Covers normal snapshots, disabled-mode `closed` replies (no balance fields), and legacy
 /// replies that omit `proto`, `request_id`, or split hold fields.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CompanyQuotaReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offers: Option<Vec<CompanyQuotaOffer>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proto: Option<u32>,
     #[serde(
@@ -1778,6 +1827,8 @@ pub struct CompanyQuotaReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompanyQuotaError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proto: Option<u32>,
     #[serde(
         default,
@@ -1792,6 +1843,36 @@ pub struct CompanyQuotaError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn company_quota_offer_and_decisions_round_trip() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let offer = json!({
+            "proto": 2, "offer_id": id, "job_id": "j", "step": "build",
+            "agent": "codex", "provider": "openai", "model": "gpt-5.5",
+            "personal_reset_at": null, "expires_at": 1767000900,
+            "price": {"input_per_m": 1, "output_per_m": 2, "cache_read_per_m": 0},
+            "max_hold_micro": 300, "available_micro": 400
+        });
+        let snapshot = json!({"proto": 2, "offers": [offer]});
+        let reply: CompanyQuotaReply = serde_json::from_value(snapshot.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reply).unwrap(), snapshot);
+        for t in ["company_quota_accept", "company_quota_decline"] {
+            let bare = json!({"t": t, "offer_id": id});
+            for req in [json!(null), json!(""), json!("req")] {
+                let wire = json!({"t": t, "offer_id": id, "request_id": req});
+                let msg: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
+                let expected = if req == "req" { wire } else { bare.clone() };
+                assert_eq!(serde_json::to_value(msg).unwrap(), expected);
+            }
+            let msg: ClientMsg = serde_json::from_value(bare.clone()).unwrap();
+            assert_eq!(serde_json::to_value(msg).unwrap(), bare);
+            assert!(serde_json::from_value::<ClientMsg>(json!({"t": t})).is_err());
+        }
+        let error = json!({"proto": 2, "message": "expired", "code": "offer_expired"});
+        let parsed: CompanyQuotaError = serde_json::from_value(error.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), error);
+    }
 
     #[test]
     fn company_quota_msgs_serialize_and_deserialize() {
@@ -1897,6 +1978,7 @@ mod tests {
     fn company_quota_error_event_round_trips() {
         // Proto 2 with non-empty request_id round-trips in both directions.
         let payload = CompanyQuotaError {
+            code: None,
             proto: Some(COMPANY_QUOTA_PROTO),
             request_id: Some("cq-9".into()),
             message: "company quota unavailable".into(),
@@ -1916,7 +1998,7 @@ mod tests {
             let decoded: CompanyQuotaError = serde_json::from_value(wire.clone()).unwrap();
             assert_eq!(
                 decoded,
-                CompanyQuotaError { proto: None, request_id: None, message: "failed".into() },
+                CompanyQuotaError { code: None, proto: None, request_id: None, message: "failed".into() },
                 "{wire}"
             );
             assert_eq!(serde_json::to_value(&decoded).unwrap(), json!({ "message": "failed" }));
@@ -1927,16 +2009,16 @@ mod tests {
             serde_json::from_value(json!({ "proto": 1, "message": "old err" })).unwrap();
         assert_eq!(
             legacy_v1,
-            CompanyQuotaError { proto: Some(1), request_id: None, message: "old err".into() }
+            CompanyQuotaError { code: None, proto: Some(1), request_id: None, message: "old err".into() }
         );
 
         // Serializing None or Some("") omits request_id and round-trips to None.
         for req in [None, Some(String::new())] {
-            let err = CompanyQuotaError { proto: Some(2), request_id: req, message: "failed".into() };
+            let err = CompanyQuotaError { code: None, proto: Some(2), request_id: req, message: "failed".into() };
             let v = serde_json::to_value(&err).unwrap();
             assert_eq!(v, json!({ "proto": 2, "message": "failed" }));
             let decoded: CompanyQuotaError = serde_json::from_value(v).unwrap();
-            assert_eq!(decoded, CompanyQuotaError { proto: Some(2), request_id: None, message: "failed".into() });
+            assert_eq!(decoded, CompanyQuotaError { code: None, proto: Some(2), request_id: None, message: "failed".into() });
         }
 
         // Non-string request_id and non-integer proto are rejected.
@@ -1948,11 +2030,11 @@ mod tests {
             (serde_json::to_string(&payload).unwrap(), payload.clone()),
             (
                 json!({ "request_id": null, "message": "no employee" }).to_string(),
-                CompanyQuotaError { proto: None, request_id: None, message: "no employee".into() },
+                CompanyQuotaError { code: None, proto: None, request_id: None, message: "no employee".into() },
             ),
             (
-                serde_json::to_string(&CompanyQuotaError { proto: Some(2), request_id: None, message: "no employee".into() }).unwrap(),
-                CompanyQuotaError { proto: Some(2), request_id: None, message: "no employee".into() },
+                serde_json::to_string(&CompanyQuotaError { code: None, proto: Some(2), request_id: None, message: "no employee".into() }).unwrap(),
+                CompanyQuotaError { code: None, proto: Some(2), request_id: None, message: "no employee".into() },
             ),
         ] {
             let ev = ServerMsg::ChatEvent {

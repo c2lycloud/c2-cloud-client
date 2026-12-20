@@ -83,6 +83,7 @@ App 在执行每个调用之前检查权限。
 | 云端文件：上传、下载、列目录；读取状态、用量、设置、订阅、公司额度；终端模式 | ✅ | ✅ |
 | 删除对话或文件、分享对话、导出数据、改 Claude 设置/指令/记忆、装删插件、在容器里运行命令、续费、卡密、工单、开关公司额度 | ⚠️ 每次弹窗问用户 | ✅ |
 | 本机命令和本机文件、本机对话备份、删除全部对话、导入数据、App 的其他本机命令 | ❌ | ✅ |
+| 确认或拒绝本步公司额度询问 | ❌ | ❌ 只能由客户本人在窗口点击 |
 | 改连接地址和证书指纹、改安全开关（运行命令前先问、只写项目文件夹、网络、项目文件夹、MCP、hooks）、**替用户回答本机操作授权**（`consent_reply`）、搬账号、换 Claude 登录、手机配对、装更新、管理桥接本身 | ❌ | ❌ 只能在 App 窗口里操作 |
 
 - ⚠️ 的调用会等用户在 App 窗口里点「允许」（2 分钟内），然后才执行；拒绝或超时回 `ok: false`，`"the owner did not allow this"`。
@@ -153,6 +154,7 @@ App 主窗口没开时回 `ok: false`，`"the C2 window is not open"`。
 - **直接执行**：`chat_list`、`chat_send`、`chat_stop`、`chat_answer`、`chat_rewind`、`chat_history`、`chat_export`、`chat_transcript`、`chat_search`、`chat_rename`、`chat_archive`、`chat_refine`、`file_put`、`file_cancel`、`file_list`、`file_get`、`cloud_undo`、`sub_get`、`account_get`、`settings_get`、`instructions_get`、`memory_get`、`plugins_get`、`cloud_get`、`limit_resets`、`company_quota_get`、`ticket_list`、`ticket_get`、`shop_get`、`term_*`、`report`、`account_ask`
 - **先问用户**：`chat_delete`、`chat_share`、`file_remove`、`export_mine`、`shell_run`、`settings_set`、`instructions_set`、`memory_set`、`plugin_install`、`plugin_remove`、`sub_renew`、`invoice_open`、`limit_reset_use`、`company_quota_set`、`ticket_new`、`ticket_reply`、`ticket_close`、`redeem_card`、`redeem_month`、`shop_order`
 - 其他一律拒绝（包括以后新增、还没归类的消息）。
+- 桥接可看到 `company_quota_offer` 事件和快照中的 `offers`。开关只控制是否允许询问。使用公司额度前，每一步都要本人在桌面窗口点击确认。`company_quota_accept` 和 `company_quota_decline` 对所有权限（含 `full`）直接拒绝，不弹窗代批。
 - `company_quota_get` / `company_quota_set` 支持可选字段 `request_id`（非空字符串；缺省、`null` 或空串一律视同未提供）；服务器回复的 `company_quota` 和失败事件 `company_quota_error`（`{proto: 2, request_id?, message}`）带 `proto: 2`，并在提供了非空 `request_id` 时原样带回；若服务器已禁用公司额度且请求 `allowed: false`，会回 `{proto: 2, request_id?, allowed: false, closed: true, company_quota_unavailable: true}`（不含余额字段）。桌面端共用发送层会为窗口和桥接请求统一分配线上唯一的 `request_id`，并按来源把应答映射回原请求方和原始 `request_id`（未提供则省略），避免多方共用连接时同号冲突；`normal` 权限请求 `company_quota_set` 必须带布尔值 `allowed`，确认框会明确区分「开启公司额度（可能产生公司付费）」与「关闭公司额度」。
 
 App 的其他命令（本机文件、备份、MCP 等）只对 `full` 程序开放，名字和参数见开源客户端

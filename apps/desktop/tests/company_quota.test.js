@@ -69,7 +69,7 @@ class FakeEl {
       for (const fn of this.listeners.change || []) fn({ target: this });
       return true;
     }
-    for (const fn of this.listeners.click || []) fn({ target: this });
+    for (const fn of this.listeners.click || []) fn({ target: this, isTrusted: true });
     return true;
   }
   querySelectorAll(pred) {
@@ -416,9 +416,10 @@ test("Disconnect during SET marks pending confirmation and auto-rereads on recon
   h.ctx.billingOffline();
   h.ctx.online = true;
   h.ctx.billingOnline();
-  assert.equal(h.cqMsgs().length, 3, "tab closed, no GET sent yet");
+  assert.equal(h.cqMsgs().length, 4, "recover offers with GET even when the tab is closed");
+  assert.equal(h.cqMsgs()[3].t, "company_quota_get");
   h.ctx.cqSetAllowed(false);
-  assert.equal(h.cqMsgs().length, 3, "cached snapshot must NOT allow write before renegotiation completes");
+  assert.equal(h.cqMsgs().length, 4, "cached snapshot must NOT allow write before renegotiation completes");
 
   // Reopening tab after reconnect to a rolled-back old server triggers GET and detects old server.
   h.ctx.settingsOpen = true;
@@ -2210,6 +2211,171 @@ test("Malformed holds (null/primitive/bad fields) and lines render placeholders,
   assert.ok(h2.getText().includes("不一致"));
   assert.ok(h2.getText().includes("刷新"));
   assert.ok(!h2.getText().includes("余额为零"));
+});
+
+test("Real app event routing binds a push during login GET and ignores replies from a retired generation", async () => {
+  const h = createAppHarness();
+  await h.ctx.connect();
+  h.emit("c2ly-status", "online");
+  h.set('current = "parent"');
+  const offer = quotaOffer();
+  const emit = (kind, body, session = "") => h.emit("c2ly-chat", JSON.stringify({
+    t: "event", session, kind, text: JSON.stringify(body),
+  }));
+  emit("company_quota_offer", offer, "parent");
+  const req = h.cqMsgs()[0].request_id;
+  const snapshot = fullSnapshot(req, { allowed: true, offers: [offer] });
+  emit("company_quota", snapshot);
+  assert.equal(h.cqMsgs().length, 1);
+  assert.ok(h.get('E("cqoffers").textContent').includes(offer.model));
+  assert.ok(!h.get("JSON.stringify(recent)").includes(offer.offer_id));
+  h.set('E("cqoffers").querySelector("button.primary").listeners.click[0]({isTrusted: true})');
+  const decision = h.cqMsgs()[1];
+  assert.equal(decision.t, "company_quota_accept");
+  h.emit("c2ly-status", "online");
+  const refresh = h.cqMsgs()[2];
+  assert.equal(refresh.t, "company_quota_get");
+  emit("company_quota", fullSnapshot(decision.request_id, { offers: [] }));
+  assert.ok(h.get('E("cqoffers").textContent').includes("状态未知"));
+  emit("company_quota", { ...snapshot, request_id: refresh.request_id });
+  assert.equal(h.get('E("cqoffers").querySelector("button.primary").disabled'), false);
+  assert.equal(h.cqMsgs().length, 3);
+});
+
+function quotaOffer(overrides = {}) {
+  return {
+    proto: 2, offer_id: "0123456789abcdef0123456789abcdef", job_id: "job-7", step: "build",
+    agent: "codex", provider: "openai", model: "gpt-5.5", personal_reset_at: null,
+    price: { input_per_m: 1200000, output_per_m: 5600000, cache_read_per_m: 30000 },
+    max_hold_micro: 250000, available_micro: 4500000, expires_at: 1700000900, ...overrides,
+  };
+}
+function offerHarness(offer = quotaOffer(), lang = "zh") {
+  const h = createHarness(lang);
+  h.chat = new FakeEl("div");
+  const E = h.ctx.E;
+  h.ctx.E = id => id === "cqoffers" ? h.chat : E(id);
+  h.ctx.current = "parent";
+  h.answer = (offers, req = h.lastControlMsg().request_id) =>
+    h.ctx.onCompanyQuota(JSON.stringify(fullSnapshot(req, { allowed: true, offers })));
+  h.button = (op, root = h.getPane()) => root.find(n => n.dataset.cqAction === op);
+  h.ctx.onCompanyQuotaOffer(JSON.stringify(offer), "parent");
+  assert.equal(h.lastControlMsg().t, "company_quota_get");
+  assert.ok(!h.getText().includes(offer.model));
+  h.answer([offer]);
+  return h;
+}
+
+test("Push routes to the parent chat and quota page, shows exact terms and requires one trusted click", () => {
+  for (const lang of ["zh", "en", "fr"]) {
+    const h = offerHarness(quotaOffer(), lang);
+    for (const root of [h.chat, h.getPane()]) {
+      for (const label of ["build", "codex", "openai", "gpt-5.5", "1.20 €", "5.60 €", "0.03 €", "0.25 €", "4.50 €", "15:00",
+        h.ctx.t("cq.unknownTime"), h.ctx.t("cq.manual")]) assert.ok(root.textContent.includes(label), label);
+    }
+    assert.notEqual(h.ctx.t("cq.manual"), "cq.manual");
+    h.ctx.current = "other";
+    h.ctx.cqDrawChat();
+    assert.equal(h.chat.hidden, true);
+    h.ctx.current = "parent";
+    h.ctx.cqDrawChat();
+    const accept = h.button("accept", h.chat);
+    const oldDecline = h.button("decline");
+    accept.listeners.click[0]({ isTrusted: false });
+    assert.equal(h.controlMsgs().length, 1);
+    accept.click();
+    oldDecline.click();
+    assert.ok(accept.disabled);
+    assert.equal(h.controlMsgs().length, 2);
+    const msg = h.lastControlMsg();
+    assert.deepEqual(msg, { t: "company_quota_accept", offer_id: quotaOffer().offer_id, request_id: msg.request_id });
+    assert.ok(msg.request_id);
+    h.answer([], "foreign");
+    h.answer([], "");
+    for (const root of [h.chat, h.getPane()]) {
+      assert.ok(root.textContent.includes(h.ctx.t("cq.authPending")));
+      assert.ok(h.button("accept", root).disabled && h.button("decline", root).disabled);
+    }
+    h.answer([]);
+    assert.equal(h.chat.hidden, true);
+    assert.equal(h.button("accept"), null);
+  }
+});
+
+test("Disconnect, stale replies, recovery and account changes never replay a decision", () => {
+  const h = offerHarness();
+  h.button("decline").click();
+  const msg = h.lastControlMsg();
+  assert.equal(msg.t, "company_quota_decline");
+  assert.equal(msg.offer_id, quotaOffer().offer_id);
+  h.ctx.online = false;
+  h.ctx.billingOffline();
+  assert.ok(h.chat.textContent.includes("状态未知，请刷新"));
+  h.ctx.settingsOpen = false;
+  h.ctx.online = true;
+  h.ctx.billingOnline();
+  assert.equal(h.lastControlMsg().t, "company_quota_get");
+  h.answer([], msg.request_id);
+  assert.ok(h.button("accept", h.chat).disabled);
+  h.answer([quotaOffer()]);
+  assert.ok(!h.button("accept", h.chat).disabled);
+  assert.equal(h.controlMsgs().filter(m => m.t === msg.t).length, 1);
+  const staleButton = h.button("accept", h.chat);
+  h.ctx.billingForget();
+  h.ctx.prefs.active = "new";
+  h.ctx.billingOnline();
+  staleButton.click();
+  h.answer([quotaOffer()], msg.request_id);
+  assert.equal(h.chat.hidden, true);
+  h.answer([]);
+  h.ctx.onCompanyQuotaOffer(JSON.stringify(quotaOffer()), "parent");
+  h.answer([]);
+  assert.equal(h.chat.hidden, true);
+  assert.ok(!h.controlMsgs().some(m => m.t === "company_quota_accept"));
+});
+
+test("Expired and malformed offers cannot be accepted, even with a delayed countdown", () => {
+  const h = offerHarness(quotaOffer({ expires_at: 1700000002, personal_reset_at: 1700000010 }));
+  assert.ok(h.chat.textContent.includes(h.ctx.cqTime(1700000010)));
+  const old = h.button("accept", h.chat);
+  h.getPane().find(n => n.className === "cqoffer").isConnected = true;
+  h.advance(2000);
+  assert.ok(h.getText().includes("已过期"));
+  assert.ok(h.button("accept").disabled && h.button("decline").disabled);
+  old.click();
+  assert.equal(h.controlMsgs().length, 1);
+  h.ctx.cqRefresh();
+  h.answer([null, quotaOffer({ price: {} }), quotaOffer({ offer_id: "" })]);
+  assert.equal(h.button("accept"), null);
+});
+
+test("Timeout, delayed success, server expiry and remote views fail closed", () => {
+  const h = offerHarness();
+  h.button("accept").click();
+  const first = h.lastControlMsg();
+  h.advance(10000);
+  assert.equal(h.lastControlMsg().t, "company_quota_get");
+  h.answer([], first.request_id);
+  assert.ok(h.getText().includes("状态未知"));
+  h.answer([quotaOffer()]);
+  h.button("decline").click();
+  h.ctx.onCompanyQuotaError(JSON.stringify({ proto: 2, code: "offer_expired", message: "expired", request_id: h.lastControlMsg().request_id }));
+  assert.ok(h.chat.textContent.includes("已过期"));
+  assert.ok(h.button("accept").disabled);
+  h.ctx.__C2_REMOTE = true;
+  h.ctx.cqRefresh();
+  h.answer([quotaOffer()]);
+  assert.ok(h.button("accept").disabled && h.button("decline").disabled);
+});
+
+test("Bridge cannot forward either quota decision to the window, even with full scope", async () => {
+  const h = createHarness();
+  vm.runInContext(BRIDGE_JS_SRC, h.ctx);
+  for (const t of ["company_quota_accept", "company_quota_decline"]) {
+    await h.ctx.__bridgeInvoke({ client: 7, id: 1, scope: "full", cmd: "control", args: { msg: { t, offer_id: quotaOffer().offer_id } } });
+  }
+  assert.equal(h.sent.length, 2);
+  assert.ok(h.sent.every(x => x.cmd === "bridge_reply" && x.args.ok === false));
 });
 
 (async () => {

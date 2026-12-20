@@ -2550,6 +2550,7 @@ function templates() {
   return box;
 }
 function resetChat(emptyKey) {
+  if (typeof cqDrawChat === "function") cqDrawChat();
   handoff = null; guestCards.clear();
   turn = null; convStats = { turns: 0, steps: 0, tokens: 0, cost: 0 }; lastMark = undefined; drawContext(0);
   findHits = []; findIdx = -1; if (!E("findbar").hidden) E("findn").textContent = "";
@@ -3440,7 +3441,11 @@ listen("c2ly-chat", (e) => {
   // The subscription, invoices and support tickets: they carry secret links, so they go
   // to their own code before anything is copied into the log a problem report carries.
   if (v.t === "event" && !v.session && /^(sub|inv|tk)_/.test(v.kind)) { if (typeof onBilling === "function") onBilling(v.kind, v.text); return; }
-  // V2-604 3b: company quota balance, holds and statement lines (kept out of report logs).
+  // Keep quota offers and statements out of report logs.
+  if (v.t === "event" && v.kind === "company_quota_offer") {
+    if (typeof onCompanyQuotaOffer === "function") onCompanyQuotaOffer(v.text, v.session);
+    return;
+  }
   if (v.t === "event" && !v.session && v.kind === "company_quota") { if (typeof onCompanyQuota === "function") onCompanyQuota(v.text); return; }
   if (v.t === "event" && !v.session && v.kind === "company_quota_error") { if (typeof onCompanyQuotaError === "function") onCompanyQuotaError(v.text); return; }
   // Terminal companion pairing code is one-time secret: never copy into recent log.

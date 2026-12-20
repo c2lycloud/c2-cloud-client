@@ -87,11 +87,27 @@
 | `redeem_month` | — | `card_result`：用一个积分换下一个月 |
 | `limit_resets` | `fresh` | `limit_resets`：Anthropic 赠送的限额重置次数 |
 | `limit_reset_use` | `grant_id` | `limit_resets`（带 `used`） |
-| `company_quota_get` | `request_id?` | `company_quota`：`{proto: 2, request_id?, allowed, balance_micro, available_micro, held_micro, running_held_micro, unknown_micro, balance, available, held, running_held, unknown, holds, lines}`（只读，查看本人的公司额度、运行中占用、待核对和最近明细；`request_id` 缺省、`null` 或空串一律视同未提供并在序列化时省略，非空时原样带回）；失败时回 `company_quota_error`：`{proto: 2, request_id?, message}`（无 `request_id` 时省略，读取兼容 `null` 和空串；客户端要求 `proto >= 2`） |
+| `company_quota_get` | `request_id?` | `company_quota`：`{proto: 2, request_id?, allowed, balance_micro, available_micro, held_micro, running_held_micro, unknown_micro, balance, available, held, running_held, unknown, holds, lines, offers?}`（只读，查看本人的公司额度、运行中占用、待核对和最近明细；`request_id` 缺省、`null` 或空串一律视同未提供并在序列化时省略，非空时原样带回）；失败时回 `company_quota_error`：`{proto: 2, request_id?, message}`（无 `request_id` 时省略，读取兼容 `null` 和空串；客户端要求 `proto >= 2`） |
 | `company_quota_set` | `allowed, request_id?` | `company_quota`（开关本人「允许用公司额度」设置；关闭后不再开始新的公司额度调用，已开始处理的调用仍会结算；若服务器已禁用公司额度且请求 `allowed: false`，返回 `{proto: 2, request_id?, allowed: false, closed: true, company_quota_unavailable: true}`，不带余额字段；`request_id` 规则同上）；失败时回 `company_quota_error`：`{proto: 2, request_id?, message}` |
+| `company_quota_accept` | `offer_id, request_id?` | 仅本人窗口。确认用公司额度继续这一步，成功返回最新 `company_quota` 快照，失败返回 `company_quota_error` |
+| `company_quota_decline` | `offer_id, request_id?` | 仅本人窗口。等待个人订阅重置，应答同上 |
 | `shop_get` / `shop_order` | `plan, note` | `shop` |
 | `transfer_start` | — | `transfer_code {code, text}`：把账号搬到新电脑用的加入码，新电脑登录后这台被停用 |
 | `mobile_pair` | — | `mobile_pair`：手机配对码 |
+
+#### 每一步单独确认公司额度
+
+总开关只允许提出询问。每一步都要客户本人在窗口点击确认才可使用公司额度。伴随设备、桥接（包括 full）和协调员模型均不能代为确认或拒绝。
+
+`ChatEvent` 的 `kind` 为 `company_quota_offer`，窗口用事件的 `session` 关联父对话。`text` 是下面这样的 JSON。时间为 Unix 秒，个人重置时间未知时为 `null`。金额单位为微欧，三项单价按每百万令牌计。
+
+```json
+{"proto":2,"offer_id":"0123456789abcdef0123456789abcdef","job_id":"job-7","step":"build","agent":"codex","provider":"openai","model":"gpt-5.5","personal_reset_at":null,"price":{"input_per_m":1200000,"output_per_m":5600000,"cache_read_per_m":30000},"max_hold_micro":250000,"available_micro":4500000,"expires_at":1767000900}
+```
+
+`company_quota_get` 快照的 `offers` 列出本人所有未处理询问，元素与上例相同。旧版本可省略。推送本身没有账户字段，窗口用当前账户、连接代次和请求号匹配的快照核对并恢复卡片。过期后不可点。点击后两处按钮立即禁用，换连接或超时后状态未知，只重新读快照，不重发决定。
+
+两种决定均传 32 位十六进制 `offer_id`，`request_id` 规则同 GET（只回显非空字符串）。成功快照带 `proto: 2`，该询问已移出 `offers`。失败为 `company_quota_error`，正文为 `{proto: 2, message, code, request_id?}`。`code` 可为 `offer_unknown`、`offer_expired`、`offer_used`、`offer_cancelled`、`closed`、`not_allowed`、`insufficient` 或 `changed`（价格或配置已变）。停用时沿用上面的 `closed` 回执。
 
 #### 公司额度（proto 2）发布与回滚顺序
 

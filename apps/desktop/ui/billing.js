@@ -259,13 +259,125 @@ function cqReqMatchesAuth(auth) {
   const a = auth || cqAuthContext();
   return !!(a.key && a.gen > 0 && cqReqConnKey === a.key && cqReqConnGen === a.gen);
 }
+// Pushes have no account or request ID. Bind the chat session to the opaque ID,
+// but only render terms returned by a correlated snapshot on this connection.
+const cqOfferSessions = new Map();
+const cqDecisionNotes = new Map();
+const cqOfferProbes = new Set();
+let cqOfferOwner = "", cqDecisionId = "";
+
+function cqValidOffer(o) {
+  return cqIsObj(o) && o.proto === 2 && typeof o.offer_id === "string" && /^[a-f0-9]{32}$/i.test(o.offer_id)
+    && [o.job_id, o.step, o.agent, o.provider, o.model].every(x => typeof x === "string" && x.length)
+    && Number.isSafeInteger(o.expires_at) && cqHasTime(o.expires_at)
+    && (o.personal_reset_at === null || (Number.isSafeInteger(o.personal_reset_at) && cqHasTime(o.personal_reset_at)))
+    && cqIsObj(o.price) && [o.price.input_per_m, o.price.output_per_m, o.price.cache_read_per_m,
+      o.max_hold_micro, o.available_micro].every(x => cqHasMicro(x) && x >= 0);
+}
+function onCompanyQuotaOffer(text, session) {
+  if (!cqAuthContext().key) return;
+  let o;
+  try { o = JSON.parse(text); } catch { return; }
+  if (!cqValidOffer(o)) return;
+  if (typeof session === "string" && session) cqOfferSessions.set(o.offer_id, session);
+  if (!cqStale && cqOffers().some(x => x.offer_id === o.offer_id)) {
+    cqDrawChat();
+    return;
+  }
+  // A read already on the wire may predate this offer. Coalesce pushes into one follow-up.
+  if (cqPending) cqOfferProbes.add(o.offer_id);
+  else cqRefresh();
+}
+function cqOffers() {
+  if (!Array.isArray(cqState?.offers) || cqIsUnavailableState() || cqUnsupported) return [];
+  const auth = cqAuthContext();
+  if ((online && !auth.key) || (auth.key && auth.key !== cqOfferOwner)) return [];
+  if (auth.key && !cqStale && (auth.key !== cqNegotiatedKey || auth.gen !== cqNegotiatedGen)) return [];
+  return cqState.offers;
+}
+function cqDecisionUnknown() {
+  if (cqDecisionId) cqDecisionNotes.set(cqDecisionId, "cq.decisionUnknown");
+  cqDecisionId = "";
+}
+function cqCanDecide(o) {
+  return !window.__C2_REMOTE && !cqPending && !cqStale && !cqAuthUncertain && cqCanWriteNow()
+    && cqState?.allowed === true && cqOffers().includes(o) && !cqDecisionNotes.has(o.offer_id)
+    && o.expires_at * 1000 > Date.now();
+}
+function cqDrawChat() {
+  const box = E("cqoffers");
+  if (!box) return;
+  box.textContent = "";
+  box.hidden = true;
+  if (typeof current === "undefined" || !current) return;
+  for (const o of cqOffers()) {
+    if ((cqOfferSessions.get(o.offer_id) || o.job_id) !== current) continue;
+    box.appendChild(cqOfferCard(o));
+    box.hidden = false;
+  }
+}
+function cqOfferCard(o) {
+  const card = el("section", "cqoffer", "");
+  const status = cqCell("div", "", "cqtime");
+  const actions = el("div", "cqctl", "");
+  const price = o.price;
+  card.append(
+    cqCell("strong", [o.step, o.agent, o.provider, o.model].join(" · ")),
+    cqCell("div", t("cq.price", { i: cqEuro(price.input_per_m), o: cqEuro(price.output_per_m), c: cqEuro(price.cache_read_per_m) })),
+    cqCell("div", t("cq.holdLimit", { hold: cqEuro(o.max_hold_micro), balance: cqEuro(o.available_micro) })),
+    cqCell("div", t("cq.resetAt", { time: o.personal_reset_at ? cqTime(o.personal_reset_at) : t("cq.unknownTime") })),
+    cqCell("div", t("cq.manual")), status, actions);
+  const buttons = ["accept", "decline"].map(op => {
+    const btn = cqCell("button", t("cq." + op), op === "accept" ? "primary small" : "ghost small");
+    btn.type = "button";
+    btn.dataset.cqAction = op;
+    btn.disabled = !cqCanDecide(o);
+    btn.addEventListener("click", event => {
+      if (!event.isTrusted || btn.disabled || !cqCanDecide(o)) return;
+      for (const b of buttons) b.disabled = true;
+      cqSendWrite(op, null, o);
+    });
+    actions.appendChild(btn);
+    return btn;
+  });
+  const note = cqDecisionNotes.get(o.offer_id);
+  if (note) {
+    const refresh = cqCell("button", t("cq.refresh"), "ghost small");
+    refresh.type = "button";
+    refresh.disabled = cqPending || !cqAuthContext().key;
+    refresh.addEventListener("click", () => cqRefresh());
+    actions.appendChild(refresh);
+  }
+  function tick() {
+    const ms = o.expires_at * 1000 - Date.now();
+    const left = Math.ceil(ms / 1000);
+    const time = Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0");
+    const expired = ms <= 0 || note === "cq.expired";
+    const label = expired ? t("cq.expired") : t("cq.remaining", { time });
+    const state = cqDecisionId === o.offer_id ? "cq.authPending" : note;
+    status.textContent = state && state !== "cq.expired" ? t(state) + " · " + label : label;
+    if (expired) {
+      for (const b of buttons) b.disabled = true;
+    } else {
+      setTimeout(() => { if (card.isConnected) tick(); }, Math.min(ms, 1000));
+    }
+  }
+  tick();
+  return card;
+}
+
 function cqForget() {
+  cqOfferSessions.clear();
+  cqDecisionNotes.clear();
+  cqDecisionId = cqOfferOwner = "";
+  cqOfferProbes.clear();
   cqClearTimer();
   cqLocalGen += 1;
   cqState = null; cqStale = false; cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
   cqErr = ""; cqUnsupported = false; cqUnavailable = false; cqOldServer = false; cqNoReply = false;
   cqSeenProto2 = false; cqCanWrite = false; cqAuthUncertain = false; cqNeedsConfirmRead = false; cqConfirmRead = false;
   cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0; cqNegotiatedKey = ""; cqNegotiatedGen = 0; cqEverAnswered = false;
+  cqDrawChat();
 }
 function cqMarkGetDowngradeUncertain() {
   cqClearTimer();
@@ -303,6 +415,12 @@ function cqFailOldServer() {
   cqRedraw();
 }
 function cqRedraw() {
+  if (cqOfferProbes.size && !cqPending && cqAuthContext().key) {
+    cqOfferProbes.clear();
+    cqRefresh();
+    return;
+  }
+  cqDrawChat();
   if (!cqRendering && settingsOpen && currentTab === "company_quota") renderSettings();
 }
 function cqResolvedAllowed(v) {
@@ -315,6 +433,7 @@ function cqIsUnavailableState() {
   return !!(cqUnavailable || (!cqStale && cqState && (cqState.closed === true || cqState.company_quota_unavailable === true)));
 }
 function cqMarkWriteUnknownAndReread(errMsg, dropCanWrite) {
+  cqDecisionUnknown();
   cqClearTimer();
   cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
   cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null; cqConfirmRead = false;
@@ -334,6 +453,8 @@ function cqMarkWriteUnknownAndReread(errMsg, dropCanWrite) {
 }
 function cqMarkConnectionChanged() {
   cqLocalGen += 1;
+  cqOfferProbes.clear();
+  cqDecisionUnknown();
   const wasWrite = cqPending && cqOp === "set";
   const wasRead = cqPending && cqOp === "get";
   const wasConfirmRead = wasRead && cqConfirmRead;
@@ -351,7 +472,7 @@ function cqMarkConnectionChanged() {
     cqAuthUncertain = true;
     cqNeedsConfirmRead = true;
     cqErr = t("cq.writeUnknown");
-  } else if (wasRead) {
+  } else if (wasRead || cqPending) {
     cqClearTimer();
     cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
     cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null;
@@ -388,11 +509,8 @@ function cqOnOnline() {
     cqRefresh({ keepErr: true, confirm: true });
     return;
   }
-  if (settingsOpen && currentTab === "company_quota") {
-    cqRefresh();
-    return;
-  }
-  if (cqState || cqAuthUncertain) cqRedraw();
+  // Recover open offers even when the customer never opens settings.
+  cqRefresh();
 }
 function cqRefresh(opts) {
   const keepErr = !!(opts && opts.keepErr);
@@ -429,25 +547,33 @@ function cqRefresh(opts) {
   });
 }
 function cqSetAllowed(allowed) {
-  const want = !!allowed;
+  cqSendWrite("set", !!allowed, null);
+}
+function cqSendWrite(op, want, offer) {
   const auth = cqAuthContext();
   if (!auth.key || !auth.gen || cqBusy || cqPending || !cqCanWriteNow(auth)) return;
   if (want && (cqAuthUncertain || cqStale || cqIsUnavailableState())) return;
+  if (offer && !cqCanDecide(offer)) return;
+  cqDecisionId = offer ? offer.offer_id : "";
   cqClearTimer();
   const reqId = cqNextReqId();
   cqReqId = reqId;
   cqReqConnKey = auth.key;
   cqReqConnGen = auth.gen;
-  cqPending = true; cqBusy = true; cqOp = "set"; cqTargetAllowed = want; cqConfirmRead = false;
+  cqPending = true; cqBusy = true; cqOp = op; cqTargetAllowed = want; cqConfirmRead = false;
   cqErr = ""; cqOldServer = false; cqNoReply = false;
   cqRedraw();
   cqTimer = setTimeout(() => {
     if (cqReqId !== reqId || !cqReqMatchesAuth()) return;
     cqTimer = null;
-    cqMarkWriteUnknownAndReread(t("cq.writeUnknown"), false);
+    cqMarkWriteUnknownAndReread(t(offer ? "cq.decisionUnknown" : "cq.writeUnknown"), false);
   }, 10000);
-  invoke("control", { msg: { t: "company_quota_set", allowed: want, request_id: reqId } }).catch((e) => {
+  const msg = offer
+    ? { t: "company_quota_" + op, offer_id: offer.offer_id, request_id: reqId }
+    : { t: "company_quota_set", allowed: want, request_id: reqId };
+  invoke("control", { msg }).catch((e) => {
     if (cqReqId !== reqId || !cqReqMatchesAuth()) return;
+    cqDecisionUnknown();
     cqClearTimer();
     cqReqId = ""; cqReqConnKey = ""; cqReqConnGen = 0;
     cqPending = false; cqBusy = false; cqOp = ""; cqTargetAllowed = null; cqConfirmRead = false;
@@ -465,6 +591,10 @@ function cqHandleLowProto(rid) {
     return;
   }
   // rid === cqReqId here (foreign IDs were already filtered out).
+  if (cqDecisionId) {
+    cqMarkWriteUnknownAndReread(t("cq.decisionUnknown"), true);
+    return;
+  }
   if (cqOp === "set") {
     cqMarkWriteUnknownAndReread(t("cq.writeUnknown"), true);
     return;
@@ -502,6 +632,12 @@ function onCompanyQuota(text) {
   const op = cqOp;
   const target = cqTargetAllowed;
   const resolved = cqResolvedAllowed(v);
+  const closed = v.closed === true || v.company_quota_unavailable === true;
+  if (cqDecisionId && !closed && (!Array.isArray(v.offers) || resolved === null ||
+      v.offers.some(o => !cqValidOffer(o) || o.offer_id === cqDecisionId))) {
+    cqMarkWriteUnknownAndReread(t("cq.decisionUnknown"), false);
+    return;
+  }
   if (op === "set") {
     const conflict = (target === true && (resolved !== true || v.closed === true || v.company_quota_unavailable === true))
       || (target === false && resolved !== false);
@@ -521,6 +657,15 @@ function onCompanyQuota(text) {
   cqOldServer = false; cqNoReply = false;
   cqErr = "";
 
+  cqDecisionId = "";
+  cqDecisionNotes.clear();
+  cqOfferOwner = auth.key;
+  v.offers = !closed && Array.isArray(v.offers) ? v.offers.filter(cqValidOffer) : [];
+  const open = new Set(v.offers.map(o => o.offer_id));
+  for (const id of open) cqOfferProbes.delete(id);
+  for (const id of cqOfferSessions.keys()) {
+    if (!open.has(id) && !cqOfferProbes.has(id)) cqOfferSessions.delete(id);
+  }
   if (v.enabled === false) {
     cqState = null;
     cqStale = false;
@@ -567,6 +712,14 @@ function onCompanyQuotaError(text) {
   cqOldServer = false; cqNoReply = false;
 
   const msg = typeof v.message === "string" ? v.message : "";
+  if (cqDecisionId) {
+    cqDecisionNotes.set(cqDecisionId, v.code === "offer_expired" ? "cq.expired" : "cq.decisionFailed");
+    cqDecisionId = "";
+    cqErr = serverText(msg || t("cq.decisionFailed"));
+    if (v.code === "closed") cqUnavailable = true;
+    cqRedraw();
+    return;
+  }
   if (v.company_quota_unavailable === true || v.unavailable === true || /unavailable|temporarily|disabled/i.test(msg)) {
     cqUnavailable = true;
     cqUnsupported = false;
@@ -655,6 +808,7 @@ function companyQuotaTab(p) {
     ref.addEventListener("click", () => { cqRefresh(); });
     head.appendChild(ref);
     p.appendChild(head);
+    for (const offer of cqOffers()) p.appendChild(cqOfferCard(offer));
 
     if (cqErr) {
       const n = el("div", "note err", ""); n.textContent = cqErr; p.appendChild(n);

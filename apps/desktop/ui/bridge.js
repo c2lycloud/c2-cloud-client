@@ -8,6 +8,10 @@ if (!window.__C2_REMOTE) {
   window.__bridgeInvoke = async ({ client, id, cmd, args }) => {
     let ok = true, value = null;
     try {
+      // Rust handles control directly. Never forward a quota decision as a window call.
+      if (cmd === "control" && ["company_quota_accept", "company_quota_decline"].includes(args?.msg?.t)) {
+        throw new Error("Quota decisions require the desktop window");
+      }
       if (cmd === "__prefs") {
         // The window's settings, so the other front end starts the way this one is.
         value = {};

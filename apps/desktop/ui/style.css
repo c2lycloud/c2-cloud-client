@@ -1234,6 +1234,12 @@ body.cloud.daylight .cube3d ellipse:not(.c3glow) { opacity: .12; }
 .m.ai.guest.live > .who span:last-child { animation: guestpulse 1.2s infinite; }
 @keyframes guestpulse { 50% { opacity: .35; } }
 
+/* Single-step quota decisions sit above the composer and in quota settings. */
+#cqoffers { max-height: 35vh; overflow: auto; }
+.cqoffer { display: grid; gap: 6px; padding: 12px; margin: 8px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.cqoffer .cqctl { flex-wrap: wrap; }
+.cqoffer .cqtime { font-variant-numeric: tabular-nums; color: var(--warn); }
+
 /* V2-604 3b: company quota settings tab */
 .cqhead { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .cqhead h2 { margin: 0; }
