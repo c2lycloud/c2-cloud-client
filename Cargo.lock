@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "c2ly-client"
-version = "0.1.63"
+version = "0.1.64"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "c2ly-core"
-version = "0.1.63"
+version = "0.1.64"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "c2ly-desktop"
-version = "0.1.63"
+version = "0.1.64"
 dependencies = [
  "base64 0.22.1",
  "c2ly-core",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "c2ly-protocol"
-version = "0.1.63"
+version = "0.1.64"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
