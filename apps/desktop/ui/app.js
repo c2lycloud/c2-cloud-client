@@ -195,6 +195,7 @@ function applyLook() {
   document.body.style.zoom = prefs.zoom;
   document.body.classList.toggle("wrapcode", !!prefs.codeWrap);
   applyI18n();
+  modelNames();
 }
 applyLook();
 
@@ -241,7 +242,7 @@ function setStatus(state) {
     invoke("control", { msg: { t: "shop_get" } }).catch(() => {}); // plans, for the sidebar's renew link
     invoke("control", { msg: { t: "limit_resets" } }).catch(() => {}); // free resets Anthropic granted
     if (typeof billingOnline === "function") billingOnline(); // the subscription and support tickets
-    if (todayKey() !== storeGet("loginCheckDay")) { storeSet("loginCheckDay", todayKey()); invoke("control", { msg: { t: "account_get" } }).catch(() => {}); } // the sign-in's end, once a day
+    if (todayKey() !== storeGet("loginCheckDay") || !askedModelNames) { askedModelNames = true; storeSet("loginCheckDay", todayKey()); invoke("control", { msg: { t: "account_get" } }).catch(() => {}); } // the sign-in's end, once a day
     // This computer's own copy of the conversations, once a folder is chosen in the
     // settings. (C2 made everyone choose one before anything else; a customer's
     // conversations already move to their computer, so C2 Cloud only offers it.)
@@ -3231,7 +3232,25 @@ function ownSelect(sel, chip) {
   return wrap;
 }
 const svgIcon = (d) => { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); s.setAttribute("viewBox", "0 0 24 24"); s.classList.add("ic"); const p = document.createElementNS("http://www.w3.org/2000/svg", "path"); p.setAttribute("d", d); s.append(p); return s; };
+// The version behind each model name ("Opus 5.6"), as the server last said; asked again
+// each time the app is started (the server may have a newer Claude Code since).
+var askedModelNames = false;
+function modelNames() {
+  let names = {};
+  try { names = JSON.parse(storeGet("claudeModels")) || {}; } catch {}
+  for (const o of E("model").options) {
+    // The family alone when the server names no version: none of an earlier list stays.
+    const family = { opus: "Opus", sonnet: "Sonnet", haiku: "Haiku", fable: "Fable" }[o.value];
+    if (family) o.textContent = o.textContent.replace(new RegExp(`^${family}( [0-9.]+)?`), names[o.value] || family);
+  }
+}
+function keepModelNames(a) {
+  if (!a || !a.claude_models || !Object.keys(a.claude_models).length) return;
+  storeSet("claudeModels", JSON.stringify(a.claude_models));
+  modelNames();
+}
 E("model").value = prefs.model; E("effort").value = prefs.effort;
+modelNames();
 ownSelect(E("model"), true); ownSelect(E("effort"), true);
 E("model").addEventListener("change", () => { prefs.model = E("model").value; savePrefs(); });
 E("effort").addEventListener("change", () => { prefs.effort = E("effort").value; savePrefs(); });
@@ -3347,7 +3366,7 @@ listen("c2ly-chat", (e) => {
   if (v.t === "plugins") { plugins = v.state; plugBusy = ""; if (settingsOpen && currentTab === "plugins") renderSettings(); return; }
   if (v.t === "cloud") { cloud = v.state; cloudBusy = false; if (settingsOpen && currentTab === "account") renderSettings(); return; }
   if (v.t === "account") {
-    account = v.state; acctBusy = false; loginReminder(account);
+    account = v.state; acctBusy = false; loginReminder(account); keepModelNames(account);
     if (account && account.cloud && typeof agentsState !== "undefined" && !agentsState) agentsRefresh();
     // Just joined, Claude not signed in yet: straight to where that is done.
     if (justJoined && account && account.cloud && !account.logged_in) { justJoined = false; tell(t("join.signIn")); openSettings("account"); }
