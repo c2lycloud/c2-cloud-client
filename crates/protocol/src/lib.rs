@@ -190,6 +190,16 @@ pub enum ClientMsg {
     /// Use one of those resets (answered with a `ChatEvent` of kind `limit_resets`:
     /// JSON status with `used`: {result, reason, left}).
     LimitResetUse { grant_id: String },
+    /// Multi-agent stage 1: the employee's tasks between assistants (hand-overs with
+    /// `ask_agent` and assistants called by name), newest first; with `session`, only the
+    /// ones that conversation started. Answered with a `ChatEvent` of kind `agent_tasks`:
+    /// JSON `{session, tasks: [{id, kind, parent, child, agent, review, depth, state, said,
+    /// error, started, ended}]}`; `state` is starting, running, done, failed, stopped or
+    /// lost (cut off by a server restart).
+    AgentTasks {
+        #[serde(default)]
+        session: Option<String>,
+    },
     /// V2-604 3b: the employee's own company quota, read only: balance, what running steps
     /// hold, pending-verification amounts, the latest statement lines and their setting
     /// (answered with a `ChatEvent` of kind `company_quota`: JSON `{proto: 2, request_id?,
@@ -1843,6 +1853,17 @@ pub struct CompanyQuotaError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The desktop page sends `{t: "agent_tasks", session}` through the bridge, which
+    /// parses it as a ClientMsg: with or without the session, and back the same.
+    #[test]
+    fn agent_tasks_from_the_page() {
+        let one: ClientMsg = serde_json::from_value(json!({"t": "agent_tasks", "session": "s1"})).unwrap();
+        assert!(matches!(&one, ClientMsg::AgentTasks { session: Some(s) } if s == "s1"));
+        assert_eq!(serde_json::to_value(&one).unwrap(), json!({"t": "agent_tasks", "session": "s1"}));
+        let all: ClientMsg = serde_json::from_value(json!({"t": "agent_tasks"})).unwrap();
+        assert!(matches!(all, ClientMsg::AgentTasks { session: None }));
+    }
 
     #[test]
     fn company_quota_offer_and_decisions_round_trip() {

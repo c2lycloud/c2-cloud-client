@@ -2581,6 +2581,49 @@ function loadHistory(id, before) {
   if (typeof isLocal === "function" && isLocal(id)) { if (!before) openLocal(id); return; }
   invoke("control", { msg: { t: "chat_history", session: id, before: before || null } })
     .catch((err) => add(el("div", "note err", escHtml(t("chat.loadFailed", { err: serverText(String(err)) })))));
+  if (!before) askTasks(id);
+}
+// ---- the work this conversation handed to other assistants ------------------------
+// The server keeps every question put to another assistant and every guest answer, with
+// how it ended; work cut off by a restart comes back as lost. Asked when a conversation
+// opens, after a reconnect and when a turn ends, and drawn as a folded list at the top.
+let tasksShown = null; // { session, tasks } of the last answer, redrawn after the history
+let tasksBox = null;   // the list drawn now
+function askTasks(id) {
+  if (!id || (typeof isLocal === "function" && isLocal(id))) return;
+  invoke("control", { msg: { t: "agent_tasks", session: id } }).catch(() => {});
+}
+function onTasks(text) {
+  let v; try { v = JSON.parse(text); } catch { return; }
+  if (!v || v.session !== current) return;
+  tasksShown = { session: v.session, tasks: Array.isArray(v.tasks) ? v.tasks : [] };
+  drawTasks();
+}
+function drawTasks() {
+  if (tasksBox) { tasksBox.remove(); tasksBox = null; }
+  if (!tasksShown || tasksShown.session !== current || !tasksShown.tasks.length) return;
+  const list = tasksShown.tasks;
+  const box = document.createElement("details"); box.className = "tasks";
+  if (list.some((k) => k.state === "running" || k.state === "starting")) box.open = true;
+  const sum = document.createElement("summary"); sum.textContent = t("tasks.head", { n: list.length });
+  box.appendChild(sum);
+  const ul = document.createElement("ul");
+  for (const k of list) {
+    const li = document.createElement("li");
+    const st = "tasks.state." + k.state;
+    const label = t(k.kind === "guest" ? "tasks.guest" : "tasks.ask") + " · " + (k.agent || "") + " · " + (t(st) === st ? k.state : t(st));
+    li.textContent = label;
+    if (k.state === "failed" || k.state === "lost") li.classList.add("bad");
+    if (k.error) li.title = serverText(k.error);
+    if (k.child) {
+      li.classList.add("go"); li.tabIndex = 0;
+      li.addEventListener("click", () => openConv(k.child));
+      li.addEventListener("keydown", (e) => { if (e.key === "Enter") openConv(k.child); });
+    }
+    ul.appendChild(li);
+  }
+  box.appendChild(ul);
+  msgs.prepend(box); tasksBox = box;
 }
 // The button at the top of a long conversation that loads the page before.
 function moreButton() {
@@ -3457,6 +3500,7 @@ listen("c2ly-chat", (e) => {
   if (v.kind === "account_ask_ok") { acctAskBusy = false; acctAskNote = t("acct.askSent"); if (settingsOpen) renderSettings(); return; }
   if (v.kind === "error" && !v.session && acctAskBusy) { acctAskBusy = false; if (settingsOpen) renderSettings(); }
   if (v.kind === "refined") { onRefined(v.text); return; }
+  if (v.kind === "agent_tasks") { onTasks(v.text); return; }
   if (v.kind === "transfer_code") { showTransfer(v.text); return; }
   if (v.kind === "login_code") { showTransfer(v.text, "code.newTitle", "code.steps"); return; }
   if (v.kind === "mobile_pair") { showPhonePair(v.text); return; }
@@ -3511,6 +3555,7 @@ listen("c2ly-chat", (e) => {
       placeLive();
       follow = true; keepBottom();
     }
+    drawTasks();
     if (v.events.length) oldestId = v.events[0].id;
     return;
   }
@@ -3558,7 +3603,7 @@ listen("c2ly-chat", (e) => {
     drawList();
     if (was && v.text === "idle") chime(false);
     if (was && v.text === "idle") notify("done", t("ntf.doneBody", { t: (c && c.title) || lastTitle }));
-    if (v.session === current && v.text === "idle") expireCards();
+    if (v.session === current && v.text === "idle") { expireCards(); askTasks(current); }
     return;
   }
   if (v.kind === "deleted_all") {

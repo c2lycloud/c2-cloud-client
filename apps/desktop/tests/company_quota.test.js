@@ -1388,6 +1388,16 @@ function createAppHarness(opts = {}) {
       return child;
     }
     append(...items) { for (const i of items) if (i) this.appendChild(i); }
+    prepend(...items) {
+      const add = [];
+      for (let i of items) {
+        if (!i) continue;
+        if (typeof i === "string") { const t = new AppEl("#text"); t.textContent = i; i = t; }
+        if (i.parentElement) i.remove();
+        i.parentElement = this; add.push(i);
+      }
+      this.children = add.concat(this.children);
+    }
     replaceChildren(...items) { this.children = []; this._html = ""; this._text = ""; this.append(...items); }
     insertAdjacentElement(_pos, node) { if (this.parentElement) this.parentElement.appendChild(node); return node; }
     insertBefore(node) { return this.appendChild(node); }
@@ -2378,7 +2388,10 @@ test("Bridge cannot forward either quota decision to the window, even with full 
   assert.ok(h.sent.every(x => x.cmd === "bridge_reply" && x.args.ok === false));
 });
 
-(async () => {
+// agent_tasks.test.js drives the real app.js through this same harness.
+module.exports = { createAppHarness };
+
+if (require.main === module) (async () => {
   let passed = 0;
   for (const { name, fn } of tests) {
     try {

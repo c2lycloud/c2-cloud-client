@@ -1252,3 +1252,11 @@ body.cloud.daylight .cube3d ellipse:not(.c3glow) { opacity: .12; }
 .cqtable td.cqtime { white-space: nowrap; color: var(--muted); font-size: 12px; }
 .cqtable td.cqmodel { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; white-space: nowrap; }
 .cqtable td.cqnote { max-width: 240px; word-break: break-word; }
+
+/* The work this conversation handed to other assistants, folded at the top. */
+details.tasks { align-self: stretch; margin: 0 0 8px; padding: 6px 10px; border: 1px solid var(--line, rgba(127,127,127,.25)); border-radius: 8px; font-size: 12px; color: var(--muted); }
+details.tasks > summary { cursor: pointer; }
+details.tasks ul { margin: 6px 0 0; padding-left: 18px; }
+details.tasks li { margin: 2px 0; }
+details.tasks li.go { cursor: pointer; text-decoration: underline dotted; }
+details.tasks li.bad { color: var(--err); }
