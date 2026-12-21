@@ -200,6 +200,8 @@ pub enum ClientMsg {
         #[serde(default)]
         session: Option<String>,
     },
+    /// Take up again a task the server restart cut off (`lost`): the doer's own conversation is told to go on, under the same task id. Answered with a `ChatEvent` of kind `agent_task_resumed` (the task as JSON) or `error`.
+    AgentTaskResume { id: String },
     /// V2-604 3b: the employee's own company quota, read only: balance, what running steps
     /// hold, pending-verification amounts, the latest statement lines and their setting
     /// (answered with a `ChatEvent` of kind `company_quota`: JSON `{proto: 2, request_id?,
@@ -1863,6 +1865,15 @@ mod tests {
         assert_eq!(serde_json::to_value(&one).unwrap(), json!({"t": "agent_tasks", "session": "s1"}));
         let all: ClientMsg = serde_json::from_value(json!({"t": "agent_tasks"})).unwrap();
         assert!(matches!(all, ClientMsg::AgentTasks { session: None }));
+    }
+
+    #[test]
+    fn agent_task_resume_round_trip() {
+        let wire = json!({"t": "agent_task_resume", "id": "task-1"});
+        let msg: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(&msg, ClientMsg::AgentTaskResume { id } if id == "task-1"));
+        assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+        assert!(serde_json::from_value::<ClientMsg>(json!({"t": "agent_task_resume"})).is_err());
     }
 
     #[test]

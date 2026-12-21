@@ -2599,6 +2599,13 @@ function onTasks(text) {
   tasksShown = { session: v.session, tasks: Array.isArray(v.tasks) ? v.tasks : [] };
   drawTasks();
 }
+function onTaskResumed(v) {
+  let task = null; try { task = JSON.parse(v.text); } catch {}
+  const sess = v.session || (task && task.parent) || "";
+  if (!current || (sess && sess !== current)) return;
+  askTasks(current);
+  add(el("div", "note", escHtml(t("tasks.resumed"))));
+}
 function drawTasks() {
   if (tasksBox) { tasksBox.remove(); tasksBox = null; }
   if (!tasksShown || tasksShown.session !== current || !tasksShown.tasks.length) return;
@@ -2612,13 +2619,28 @@ function drawTasks() {
     const li = document.createElement("li");
     const st = "tasks.state." + k.state;
     const label = t(k.kind === "guest" ? "tasks.guest" : "tasks.ask") + " · " + (k.agent || "") + " · " + (t(st) === st ? k.state : t(st));
-    li.textContent = label;
+    const span = document.createElement("span"); span.textContent = label;
+    li.appendChild(span);
     if (k.state === "failed" || k.state === "lost") li.classList.add("bad");
     if (k.error) li.title = serverText(k.error);
     if (k.child) {
       li.classList.add("go"); li.tabIndex = 0;
       li.addEventListener("click", () => openConv(k.child));
       li.addEventListener("keydown", (e) => { if (e.key === "Enter") openConv(k.child); });
+    }
+    if (k.state === "lost" && k.kind === "ask" && k.child) {
+      const btn = document.createElement("button");
+      btn.type = "button"; btn.className = "resume"; btn.textContent = t("tasks.resume");
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        btn.disabled = true;
+        invoke("control", { msg: { t: "agent_task_resume", id: k.id } }).catch((err) => {
+          btn.disabled = false;
+          add(el("div", "note err", escHtml(serverText(String(err)))));
+        });
+      });
+      btn.addEventListener("keydown", (e) => e.stopPropagation());
+      li.appendChild(btn);
     }
     ul.appendChild(li);
   }
@@ -3501,6 +3523,7 @@ listen("c2ly-chat", (e) => {
   if (v.kind === "error" && !v.session && acctAskBusy) { acctAskBusy = false; if (settingsOpen) renderSettings(); }
   if (v.kind === "refined") { onRefined(v.text); return; }
   if (v.kind === "agent_tasks") { onTasks(v.text); return; }
+  if (v.kind === "agent_task_resumed") { onTaskResumed(v); return; }
   if (v.kind === "transfer_code") { showTransfer(v.text); return; }
   if (v.kind === "login_code") { showTransfer(v.text, "code.newTitle", "code.steps"); return; }
   if (v.kind === "mobile_pair") { showPhonePair(v.text); return; }
@@ -3618,6 +3641,7 @@ listen("c2ly-chat", (e) => {
     return;
   }
   if (v.kind === "error") {
+    if (tasksBox && (!v.session || v.session === current)) for (const b of tasksBox.querySelectorAll("button.resume")) b.disabled = false;
     if (v.session && v.session === current) render("error", v.text);
     else if (!v.session && account && account.login_url && /did not accept this code|no sign-in is waiting|sign-in ended without a token|did not show a link|could not read it|sign-in failed|did not finish|does not say it is signed in/.test(v.text)) {
       // The sign-in in the container is over: its link is no good any more. A refused

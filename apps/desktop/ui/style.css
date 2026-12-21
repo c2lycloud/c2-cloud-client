@@ -1260,3 +1260,5 @@ details.tasks ul { margin: 6px 0 0; padding-left: 18px; }
 details.tasks li { margin: 2px 0; }
 details.tasks li.go { cursor: pointer; text-decoration: underline dotted; }
 details.tasks li.bad { color: var(--err); }
+details.tasks button.resume { margin-left: 8px; padding: 1px 8px; border: 1px solid currentColor; border-radius: 999px; font-size: 11px; text-decoration: none; }
+details.tasks button.resume:hover:not(:disabled) { background: var(--hover); }

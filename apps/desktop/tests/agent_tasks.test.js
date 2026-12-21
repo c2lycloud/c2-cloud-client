@@ -28,6 +28,19 @@ function taskAsks(h) {
     .filter((x) => x.cmd === "control" && x.args && x.args.msg && x.args.msg.t === "agent_tasks")
     .map((x) => x.args.msg);
 }
+function taskResumes(h) {
+  return h.invokes
+    .filter((x) => x.cmd === "control" && x.args && x.args.msg && x.args.msg.t === "agent_task_resume")
+    .map((x) => x.args.msg);
+}
+function clickBubbling(node) {
+  if (node.disabled) return;
+  let stopped = false;
+  const ev = { target: node, preventDefault() {}, stopPropagation() { stopped = true; } };
+  for (let cur = node; cur && !stopped; cur = cur.parentElement) {
+    for (const fn of cur.listeners.click || []) fn(ev);
+  }
+}
 function answer(h, session, tasks) {
   h.emit("c2ly-chat", JSON.stringify({ t: "event", session: "", kind: "agent_tasks", text: JSON.stringify({ session, tasks }) }));
 }
@@ -108,6 +121,59 @@ test("The list survives the history drawn after it and follows the language", as
   const b = box(h);
   assert.ok(b, "still there after the history");
   assert.match(b.textContent, /Réponse invitée · codex · arrêté/);
+});
+
+test("Resume button appears only for lost ask tasks with a child, sends agent_task_resume without opening child", async () => {
+  const h = createAppHarness({ lang: "en" });
+  await online(h);
+  h.ctx.openConv("s1");
+  answer(h, "s1", [
+    task({ id: "ok", kind: "ask", state: "lost", child: "c-lost" }),
+    task({ id: "no-child", kind: "ask", state: "lost", child: null }),
+    task({ id: "empty-child", kind: "ask", state: "lost", child: "" }),
+    task({ id: "guest-lost", kind: "guest", state: "lost", child: "c-guest" }),
+    task({ id: "done-ask", kind: "ask", state: "done", child: "c-done" }),
+    task({ id: "failed-ask", kind: "ask", state: "failed", child: "c-fail" }),
+  ]);
+  const items = box(h).querySelectorAll("li");
+  assert.equal(items.length, 6);
+  const btn = items[0].querySelector("button.resume");
+  assert.ok(btn, "lost ask task with child has resume button");
+  assert.equal(btn.textContent, "Resume");
+  for (let i = 1; i < items.length; i++) {
+    assert.equal(items[i].querySelector("button.resume"), null, `item ${i} has no resume button`);
+  }
+  clickBubbling(btn);
+  assert.equal(btn.disabled, true, "button disabled while resuming");
+  assert.equal(h.get("current"), "s1", "clicking resume does not open child conversation");
+  assert.deepEqual(taskResumes(h), [{ t: "agent_task_resume", id: "ok" }]);
+  clickBubbling(btn);
+  assert.equal(taskResumes(h).length, 1, "disabled button ignores second click");
+  // Error reply re-enables the button so the user can retry.
+  h.emit("c2ly-chat", JSON.stringify({ t: "event", session: "", kind: "error", text: "task busy" }));
+  assert.equal(btn.disabled, false, "error reply re-enables the button");
+});
+
+test("agent_task_resumed refreshes the task list and shows a note", async () => {
+  const h = createAppHarness();
+  await online(h);
+  h.ctx.openConv("s1");
+  const asksBefore = taskAsks(h).length;
+  // Another conversation's event is ignored.
+  h.emit("c2ly-chat", JSON.stringify({
+    t: "event", session: "s2", kind: "agent_task_resumed",
+    text: JSON.stringify(task({ id: "t-other", parent: "s2", child: "c2", state: "running" })),
+  }));
+  assert.equal(taskAsks(h).length, asksBefore, "other conversation's resumed event ignored");
+  h.emit("c2ly-chat", JSON.stringify({
+    t: "event", session: "s1", kind: "agent_task_resumed",
+    text: JSON.stringify(task({ id: "t-1", parent: "s1", child: "c1", state: "running" })),
+  }));
+  assert.equal(taskAsks(h).length, asksBefore + 1, "resumed event refreshes tasks");
+  assert.deepEqual(taskAsks(h).at(-1), { t: "agent_tasks", session: "s1" });
+  const notes = h.ctx.document.getElementById("msgs").querySelectorAll(".note");
+  assert.ok(notes.length >= 1, "note shown");
+  assert.match(notes.at(-1).textContent, /已通知该助手继续任务/);
 });
 
 (async () => {
