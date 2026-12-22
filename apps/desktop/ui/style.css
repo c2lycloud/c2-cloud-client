@@ -941,7 +941,7 @@ body.starry {
 .logo .lname { display: none; }
 
 
-   
+
 
 
 /* One tab on a card of its own, and the snapping that places cards. */
@@ -1001,8 +1001,8 @@ body.starry {
      as tooltips), so they take two rows, not five. */
 @media (max-width: 980px) {
   .panel:not(.float) { position: absolute; top: 0; right: 0; bottom: 0; z-index: 30; max-width: min(400px, 88vw); box-shadow: -14px 0 40px rgba(0,0,0,.18); background: var(--bg); }
-  
-  
+
+
 }
 .chatview.fresh .scroller { flex: 0 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; }
 .chatview .bottom { flex-shrink: 0; }
@@ -1136,3 +1136,11 @@ body.cloud.daylight .house .wall { fill: #c6d5de; } body.cloud.daylight .house .
 .crow > .round { position: absolute; right: 0; bottom: 0; }
 .side-bottom .dot { flex: none; }
 .side-bottom .version { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+@container (max-width: 660px) {
+  #planchip > span, #refine > span, #placechip > span { display: none; }
+  #planchip, #refine, #placechip { padding-left: 8px; padding-right: 8px; }
+  .crow > .chip, .crow > select.chip, .crow > .selwrap { max-width: 150px; }
+}
+@container (max-width: 420px) {
+  .crow > .selwrap, .crow > select.chip { max-width: 88px; }
+}

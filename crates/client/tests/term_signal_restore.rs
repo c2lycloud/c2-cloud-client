@@ -171,7 +171,9 @@ async fn pty_subprocess_restores_termios_on_hup_term_quit_and_int() {
             .expect("spawn c2ly-client term");
 
         // Wait until child prints "READY" AND enters raw mode (ICANON & ECHO cleared).
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Event-driven 20ms poll finishes in ~100ms normally; the ceiling tolerates cold
+        // 40MB debug-binary paging / macOS syspolicyd hashing under full workspace test load.
+        let deadline = Instant::now() + Duration::from_secs(150);
         let mut output = Vec::new();
         let mut entered_raw = false;
         let mut buf = [0u8; 512];
@@ -212,7 +214,7 @@ async fn pty_subprocess_restores_termios_on_hup_term_quit_and_int() {
         );
 
         // Wait for child to restore termios and exit cleanly.
-        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        let exit_deadline = Instant::now() + Duration::from_secs(15);
         let mut exited = false;
         while Instant::now() < exit_deadline {
             // Drain master so child's post-restore eprintln never blocks on full PTY buffer.
@@ -232,7 +234,7 @@ async fn pty_subprocess_restores_termios_on_hup_term_quit_and_int() {
         if !exited {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("{name}: child did not exit within 5s");
+            panic!("{name}: child did not exit within 15s");
         }
         let _ = child.wait();
 
