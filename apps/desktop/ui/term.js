@@ -11,7 +11,7 @@ const termOfConv = {};      // conversation → its terminal
 
 function termTheme() {
   return {
-    background: "#0a0a0a", foreground: "#e4e4e7", cursor: "#ff5e8e", cursorAccent: "#0a0a0a",
+    background: "#0d1d2e", foreground: "#e3ebf0", cursor: "#ffc46b", cursorAccent: "#0d1d2e",
     selectionBackground: "rgba(255,94,142,.28)",
     black: "#18181b", red: "#ff6b72", green: "#4ade80", yellow: "#fbbf24", blue: "#60a5fa", magenta: "#c084fc", cyan: "#22d3ee", white: "#e4e4e7",
     brightBlack: "#52525b", brightRed: "#ff8a8f", brightGreen: "#86efac", brightYellow: "#fcd34d", brightBlue: "#93c5fd", brightMagenta: "#d8b4fe", brightCyan: "#67e8f9", brightWhite: "#fafafa",

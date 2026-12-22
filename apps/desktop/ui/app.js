@@ -2045,6 +2045,7 @@ function drawProjects(all) {
 }
 function drawList() {
   drawTabs();
+  lightHouse();
   const every = listed().filter((c) => !c.archived && !c.project_id);
   drawProjects(every);
   const inProj = (c) => !prefs.proj || projOf(c) === prefs.proj;
@@ -2365,9 +2366,26 @@ function greeting() {
   const key = h >= 5 && h < 12 ? "greet.morning" : h >= 12 && h < 18 ? "greet.afternoon" : "greet.evening";
   return t(key, { n: activeConn().name || "" }).replace(/[，,]\s*$/, "");
 }
-// The empty conversation's picture in the Cloud look: the website's glowing cube.
-const CUBE3D = "<svg class='cube3d' viewBox='0 0 160 150' aria-hidden='true'><defs><linearGradient id='c3t' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#FFB27A'/><stop offset='.5' stop-color='#FF6E9C'/><stop offset='1' stop-color='#B080FF'/></linearGradient><linearGradient id='c3l' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='#E0527F'/><stop offset='1' stop-color='#7A3FD0'/></linearGradient><linearGradient id='c3r' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='#9A55E8'/><stop offset='1' stop-color='#3A64D8'/></linearGradient><radialGradient id='c3g' cx='.5' cy='.5' r='.5'><stop offset='0' stop-color='#FF5E8E' stop-opacity='.45'/><stop offset='1' stop-color='#FF5E8E' stop-opacity='0'/></radialGradient></defs><ellipse class='c3glow' cx='80' cy='80' rx='70' ry='62' fill='url(#c3g)'/><ellipse cx='80' cy='132' rx='34' ry='7' fill='#000' opacity='.45'/><g class='c3body'><polygon points='80,22 122,45 80,68 38,45' fill='url(#c3t)'/><polygon points='38,45 80,68 80,116 38,93' fill='url(#c3l)'/><polygon points='122,45 80,68 80,116 122,93' fill='url(#c3r)'/><path d='M80 22l42 23-42 23-42-23z' fill='#fff' opacity='.18'/><path d='M60 70l12 8-12 8M76 92h14' stroke='#0a0a0a' stroke-width='4' fill='none' stroke-linecap='round' stroke-linejoin='round' opacity='.8'/></g><path class='c3sp s1' d='M22 30l1.6-5 1.6 5 5 1.6-5 1.6-1.6 5-1.6-5-5-1.6z' fill='#fff'/><path class='c3sp s2' d='M138 22l1.2-3.6 1.2 3.6 3.6 1.2-3.6 1.2-1.2 3.6-1.2-3.6-3.6-1.2z' fill='#fff'/><path class='c3sp s3' d='M140 104l1.4-4.2 1.4 4.2 4.2 1.4-4.2 1.4-1.4 4.2-1.4-4.2-4.2-1.4z' fill='#fff'/><circle class='c3sp s4' cx='16' cy='98' r='1.8' fill='#fff'/><circle class='c3sp s5' cx='120' cy='8' r='1.5' fill='#fff'/></svg>";
-for (const c of document.querySelectorAll(".cubeslot")) c.innerHTML = CUBE3D;
+// The empty conversation's picture in the Cloud look: a building, its big window this
+// conversation, and one more window lit for each conversation at work.
+const HOUSE = (() => {
+  let w = "";
+  for (let r = 0; r < 5; r++) for (let c = 0; c < 4; c++) {
+    if ((r === 1 || r === 2) && c < 3) continue;
+    w += `<rect class='win' x='${14 + c * 38}' y='${20 + r * 38}' width='30' height='28'/>`;
+  }
+  return `<svg class='house' viewBox='0 0 172 208' role='img'><title></title><path class='wall' d='M4 6h164v202H4z'/><path class='roof' d='M0 0h172v8H0z'/>${w}
+    <rect class='mine' x='14' y='58' width='106' height='66'/><path class='desk' d='M22 108h74v4H22zM28 112h4v12h-4zM86 112h4v12h-4z'/><path class='scr' d='M34 70h50v32H34zM54 102h10v6H54z'/><rect class='cur' x='40' y='78' width='5' height='9'/></svg>`;
+})();
+for (const c of document.querySelectorAll(".cubeslot")) c.innerHTML = HOUSE;
+// Lit in an order that looks lived in, not row by row.
+function lightHouse() {
+  const wins = [...msgs.querySelectorAll(".house .win")];
+  if (!wins.length) return;
+  const n = sessions.filter((c) => c.running && !c.archived).length;
+  wins.map((w, i) => [(i * 5 + 2) % wins.length, w]).sort((x, y) => x[0] - y[0]).forEach(([, w], i) => w.classList.toggle("on", i < n));
+  msgs.querySelector(".house title").textContent = t("house.on", { n });
+}
 // Ready-made tasks for a new conversation (C2 Cloud): a tap puts the words in the box,
 // the parts in 【】 are for the customer to fill in.
 const TEMPLATES = {"zh": [["写周报", "帮我写一份本周工作周报。我这周做了：【在这里列出要点】。按“完成 / 进行中 / 下周计划 / 需要协助”分段，语气简洁专业。"], ["修网站问题", "我的网站有个问题：【描述看到的现象，附上网址或项目文件夹】。请先找出原因，告诉我打算怎么改，等我同意后再动手。"], ["做一个网页", "帮我做一个单页网站，用来【用途，比如个人作品集 / 活动报名】。要好看，手机上也好用，做完告诉我怎么预览。"], ["分析表格", "我上传了一个表格【文件名】。请读懂它，告诉我关键数字和趋势，画几张图，把结果存成一个文件给我。"], ["整理文件", "帮我整理【文件夹】里的文件：按类型和日期归类，重名或重复的告诉我，不要删除任何东西。先给我看整理计划。"], ["审查代码", "请审查这个项目最近的改动：找出 bug、安全问题和可以简化的地方，按严重程度排序。先不要改代码。"]], "fr": [["Rapport de la semaine", "Rédige mon rapport d’activité de la semaine. Cette semaine j’ai fait : 【listez les points】. En parties « Fait / En cours / Semaine prochaine / Besoin d’aide », ton concis et professionnel."], ["Réparer mon site", "Mon site a un problème : 【décrivez ce que vous voyez, avec l’adresse ou le dossier du projet】. Trouve d’abord la cause, dis-moi ce que tu comptes changer et attends mon accord."], ["Faire une page web", "Fais-moi un site d’une page pour 【usage : portfolio, inscription à un événement…】. Joli, agréable sur téléphone ; dis-moi ensuite comment le voir."], ["Analyser un tableau", "J’ai envoyé un tableau 【nom du fichier】. Lis-le, donne-moi les chiffres clés et les tendances, fais quelques graphiques et enregistre le résultat dans un fichier."], ["Ranger des fichiers", "Range les fichiers de 【dossier】 par type et par date ; signale les doublons, ne supprime rien. Montre-moi d’abord ton plan."], ["Relire du code", "Relis les derniers changements de ce projet : bugs, problèmes de sécurité, simplifications possibles, du plus grave au moins grave. Ne modifie pas encore le code."]], "en": [["Weekly report", "Write my weekly work report. This week I did: 【list the points】. In sections “Done / In progress / Next week / Need help”, concise and professional."], ["Fix my website", "My website has a problem: 【describe what you see, with the address or the project folder】. Find the cause first, tell me what you plan to change, and wait for my OK."], ["Make a web page", "Make me a one-page website for 【purpose: portfolio, event sign-up…】. Good-looking and easy on a phone; then tell me how to preview it."], ["Analyse a spreadsheet", "I uploaded a spreadsheet 【file name】. Read it, tell me the key figures and trends, draw a few charts and save the result in a file for me."], ["Tidy up files", "Tidy the files in 【folder】 by type and date; point out duplicates and delete nothing. Show me the plan first."], ["Review code", "Review this project’s recent changes: bugs, security problems and what could be simpler, most serious first. Do not change the code yet."]]};
@@ -2389,9 +2407,10 @@ function resetChat(emptyKey) {
   findHits = []; findIdx = -1; if (!E("findbar").hidden) E("findn").textContent = "";
   live?.remove();
   if (emptyKey === "chat.newEmpty" && convCloud()) emptyKey = "chat.newEmptyCloud";
-  msgs.innerHTML = emptyKey ? `<div class='empty'>${CUBE3D}<div class='mark'>C2<i></i></div><h2>${escHtml(greeting())}</h2><p>${escHtml(t(emptyKey))}</p></div>` : "";
+  msgs.innerHTML = emptyKey ? `<div class='empty'>${HOUSE}<div class='mark'>C2<i></i></div><h2>${escHtml(greeting())}</h2><p>${escHtml(t(emptyKey))}</p></div>` : "";
   if (emptyKey && cloudOn()) msgs.querySelector(".empty")?.appendChild(templates());
   E("chatview").classList.toggle("fresh", !!emptyKey);
+  lightHouse();
   drawTodos([]);
   drawBar();
 }
