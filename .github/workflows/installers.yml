@@ -1,0 +1,88 @@
+# The Windows and Linux installers of the C2 Cloud app, started by hand by a maintainer
+# (Actions → installers → Run workflow). They are kept in a draft release: C2 Cloud signs
+# the update manifest with their SHA-256 before anything is published.
+name: installers
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # The oldest supported Ubuntu, so that the AppImage runs on older systems too.
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Tests
+        run: cargo test --locked -p c2ly-core -p c2ly-protocol
+      - name: Tauri CLI
+        run: npm install -g @tauri-apps/cli@2.12.3
+      - name: Build AppImage and .deb
+        working-directory: apps/desktop
+        run: tauri build --bundles appimage,deb
+      - name: Keep the installers in a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          tag="build-$v-linux"
+          (cd target/release/bundle && sha256sum appimage/*.AppImage deb/*.deb)
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --draft --title "build $v (linux)" --notes "Build of $v at $GITHUB_SHA (draft)"
+          gh release upload "$tag" target/release/bundle/appimage/*.AppImage target/release/bundle/deb/*.deb --clobber
+
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Tests
+        run: cargo test --locked -p c2ly-core -p c2ly-protocol
+      - name: Tauri CLI
+        run: npm install -g @tauri-apps/cli@2.12.3
+      - name: Icons (Windows needs an .ico)
+        working-directory: apps/desktop
+        run: tauri icon src-tauri/icons/icon.png
+      - name: Build installer
+        working-directory: apps/desktop
+        run: tauri build --bundles nsis
+      # The join page names the installer C2_setup_<code>.exe; installed, the code must
+      # reach the app's settings folder for its first start.
+      - name: Installer keeps the join code
+        shell: pwsh
+        run: |
+          $src = Get-ChildItem target/release/bundle/nsis/*.exe | Select-Object -First 1
+          $named = Join-Path $env:RUNNER_TEMP "C2_setup_K7QM3XPA.exe"
+          Copy-Item $src.FullName $named
+          Start-Process -FilePath $named -ArgumentList "/S" -Wait
+          $f = Join-Path $env:APPDATA "com.c2ly.cloud\installer-name.txt"
+          if (-not (Test-Path $f)) { throw "installer-name.txt was not written" }
+          if ((Get-Content $f -Raw) -notmatch "K7QM3XPA") { throw "the code is not in installer-name.txt" }
+      - name: Keep the installer in a draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          tag="build-$v-windows"
+          sha256sum target/release/bundle/nsis/*.exe
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --draft --title "build $v (windows)" --notes "Build of $v at $GITHUB_SHA (draft)"
+          gh release upload "$tag" target/release/bundle/nsis/*.exe --clobber
