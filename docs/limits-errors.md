@@ -93,7 +93,7 @@
 | `queued` | `the server is busy; your message waits for memory` | 排队中，会自动开始 |
 | `queued` | `the server is restarting for an update; your message goes as soon as it is back` | 服务器更新中，消息已保存，回来后自动发送 |
 | `turn_warn` | `{spent_usd, cap_usd}` | 这一轮花费到了上限的 80% |
-| `turn_cap` | `{spent_usd, cap_usd}` | 到了上限（默认 5 美元），这一轮被停止 |
+| `turn_cap` | `{spent_usd, cap_usd}` | 到了上限（默认 5 美元，以 `cap_usd` 为准），这一轮被停止。请给用户一个「继续」按钮，做法见 [chat.md 第 7 节](chat.md) |
 
 服务器更新期间每台设备最多保存 5 条消息，再多会收到
 `too many messages are waiting for the update to finish; send this again in a moment`。
