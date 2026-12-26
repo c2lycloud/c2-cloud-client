@@ -39,7 +39,7 @@ jobs:
       - name: c2ly-client is in both
         run: |
           deb=$(ls target/release/bundle/deb/*.deb); image=$(realpath target/release/bundle/appimage/*.AppImage)
-          dpkg -c "$deb" | grep -q ' ./usr/bin/c2ly-client$'
+          dpkg -c "$deb" | grep -E ' (\./)?usr/bin/c2ly-client$'
           cd "$RUNNER_TEMP" && "$image" --appimage-extract >/dev/null && squashfs-root/usr/bin/c2ly-client --version
       - name: Keep the installers in a draft release
         env:
