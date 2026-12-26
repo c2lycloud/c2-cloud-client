@@ -9,13 +9,15 @@ const ACTIVITY_MAX = 400;
 const unseen = { changes: 0, output: 0 };
 const openDirs = new Set([""]); // expanded directories of the shown folder
 let treeFolder = null, viewing = null; // the folder the tree shows; the file open in it
+let filesTurn = 0, fileOpen = 0; // how often the folder changed; the latest file asked for by name
 const isChange = (a) => a.tool === "fs_edit" || a.tool === "fs_write";
-const folderOf = (a) => a.root || activeConn().root || "";
 // A cloud conversation's records are its own steps (see cloudStep); a conversation on
-// this computer has what the device reported for its folder.
+// this computer has what the device reported for its folder: each says in which it was done,
+// and is opened and put back there, wherever the connection works by now.
+const inShown = (a) => !!a.root && a.root === filesRoot();
 const here = () => convCloud()
   ? activity.filter((a) => a.cloud && a.conv === current).sort((x, y) => x.at - y.at)
-  : activity.filter((a) => !a.cloud && folderOf(a) === shownFolder());
+  : activity.filter((a) => !a.cloud && inShown(a));
 const convRuns = (id) => sessions.some((s) => s.id === id && s.running);
 const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
@@ -128,8 +130,10 @@ function dockMain(docked) {
 // A tab pulled out of the tab bar becomes a card of its own (overview, files, changes or
 // output), floating where it is dropped and kept there; its head docks it back.
 prefs.panelCards = prefs.panelCards || {};
-const PTABS = ["info", "files", "changes", "output"];
+const PTABS = ["info", "tasks", "files", "changes", "output"];
 const cardOpen = (k) => !!prefs.panelCards[k];
+const tabHere = (k) => k !== "tasks" || leadOn(); // a server that hands out tasks
+const inBar = (k) => tabHere(k) && !cardOpen(k);
 function cardEl(k) {
   let c = E("pcard-" + k);
   if (c) return c;
@@ -167,24 +171,24 @@ function placeCard(k) {
 function drawCards() {
   for (const k of PTABS) {
     const c = E("pcard-" + k);
-    if (!cardOpen(k)) { if (c) c.remove(); continue; }
+    if (!cardOpen(k) || !tabHere(k)) { if (c) c.remove(); continue; }
     placeCard(k);
     unseen[k] = 0;
     const body = cardEl(k).querySelector(".pbody");
-    if (k === "info") drawInfo(body); else if (k === "files") drawFiles(body); else if (k === "changes") drawChanges(body); else drawOutput(body);
+    if (k === "info") drawInfo(body); else if (k === "tasks") drawTasks(body); else if (k === "files") drawFiles(body); else if (k === "changes") drawChanges(body); else drawOutput(body);
   }
   // The panel shows what is not on a card of its own.
-  document.querySelectorAll("#panel [data-ptab]").forEach((b) => { b.hidden = cardOpen(b.dataset.ptab); });
+  document.querySelectorAll("#panel [data-ptab]").forEach((b) => { b.hidden = !inBar(b.dataset.ptab); });
 }
 function tearOff(k, e, from) {
   const r = from.getBoundingClientRect();
   prefs.panelCards[k] = { x: e.clientX / zoomOf() - 60, y: e.clientY / zoomOf() - 18, w: Math.round(r.width / zoomOf()) || 340, h: null };
-  if (ptab === k) ptab = PTABS.find((t2) => !cardOpen(t2)) || ptab;
+  if (ptab === k) ptab = PTABS.find(inBar) || ptab;
   savePrefs(); drawCards(); drawPanel();
   const c = cardEl(k); c.style.zIndex = String(++cardZ);
   dragCard(c, e, (x, y) => { Object.assign(prefs.panelCards[k], { x, y }); placeCard(k); }, (docked) => docked ? dockCard(k) : savePrefs(), true);
   // When every tab has a card of its own, the empty panel closes.
-  if (PTABS.every(cardOpen) && prefs.panel) setPanel(false);
+  if (!PTABS.some(inBar) && prefs.panel) setPanel(false);
 }
 function dockCard(k) {
   delete prefs.panelCards[k]; savePrefs();
@@ -193,7 +197,7 @@ function dockCard(k) {
   drawCards();
   if (!prefs.panel) setPanel(true); else drawPanel();
 }
-window.addEventListener("resize", () => { for (const k of PTABS) if (cardOpen(k)) placeCard(k); });
+window.addEventListener("resize", () => { for (const k of PTABS) if (cardOpen(k) && tabHere(k)) placeCard(k); });
 // A tab is pulled out by dragging it away from the tab bar.
 document.querySelectorAll("#panel [data-ptab]").forEach((b) => b.addEventListener("mousedown", (ev) => {
   if (ev.button !== 0) return;
@@ -230,10 +234,24 @@ drawFloatButton(); placeFloat();
 setTimeout(drawCards, 0); // the cards left floating last time
 document.querySelectorAll("#panel [data-ptab]").forEach((b) => b.addEventListener("click", () => { ptab = b.dataset.ptab; drawPanel(); }));
 
+// Another folder than the one shown: what was open is of the one before, never the file of the
+// same name in this one. Before anything is opened or drawn.
+function filesFollow() {
+  const root = filesRoot();
+  if (treeFolder === root) return;
+  treeFolder = root;
+  filesTurn += 1;
+  filesDrawn = ++filesDraw; // what was asked for before is late, also once this folder is shown again
+  openDirs.clear(); openDirs.add(""); viewing = null;
+  // Until the new one has been read, nothing of the old one stays.
+  if (ptab === "files" && !filesCloud()) E("pbody").replaceChildren();
+  if (cardOpen("files") && !filesCloud()) cardEl("files").querySelector(".pbody").replaceChildren();
+}
 // Called by app.js whenever the shown folder may have changed.
 function panelSync() {
-  if (treeFolder !== shownFolder()) { openDirs.clear(); openDirs.add(""); viewing = null; }
+  filesFollow();
   if (panelConv !== current) { panelConv = current; unseen.changes = unseen.output = 0; }
+  leadSync();
   if (prefs.panel) drawPanel();
   else { drawBadges(); drawCards(); }
 }
@@ -243,17 +261,20 @@ function drawBadges() {
     const n = E("pn-" + k);
     n.textContent = unseen[k] > 99 ? "99+" : String(unseen[k] || "");
   }
-  const total = unseen.changes + unseen.output;
+  const { live, needs } = leadCounts();
+  E("pn-tasks").textContent = live ? String(live) : "";
+  const total = unseen.changes + unseen.output + needs;
   E("panelbadge").textContent = total && !prefs.panel ? String(Math.min(total, 99)) : "";
 }
 
 function drawPanel() {
-  if (cardOpen(ptab)) ptab = PTABS.find((k) => !cardOpen(k)) || ptab;
+  if (!inBar(ptab)) ptab = PTABS.find(inBar) || ptab;
   if (prefs.panel && ptab !== "files") unseen[ptab] = 0;
   document.querySelectorAll("#panel [data-ptab]").forEach((b) => b.classList.toggle("cur", b.dataset.ptab === ptab));
   drawBadges();
   const body = E("pbody");
   if (ptab === "info") drawInfo(body);
+  else if (ptab === "tasks") drawTasks(body);
   else if (ptab === "files") drawFiles(body);
   else if (ptab === "changes") drawChanges(body);
   else drawOutput(body);
@@ -315,12 +336,13 @@ function panelSoon() {
 }
 listen("c2ly-activity", (e) => {
   let a; try { a = JSON.parse(String(e.payload)); } catch { return; }
-  // Only one conversation runs at a time: the change is that one's (for checkpoints).
+  // Whose it is, as the call says; from an older server, the one conversation that runs.
   const run = sessions.filter((c) => c.running);
-  if (run.length === 1) a.conv = run[0].id;
+  if (a.of) a.conv = a.of;
+  else if (run.length === 1) a.conv = run[0].id;
   activity.push(a);
   if (activity.length > ACTIVITY_MAX) activity.shift();
-  if (convCloud() || folderOf(a) !== shownFolder()) return;
+  if (convCloud() || !inShown(a)) return;
   const tab = isChange(a) ? "changes" : "output";
   if (!(prefs.panel && ptab === tab) && !cardOpen(tab)) unseen[tab]++;
   if (cardOpen(tab) || (cardOpen("files") && isChange(a))) { clearTimeout(treeRefresh); treeRefresh = setTimeout(() => prefs.panel ? drawPanel() : drawCards(), 400); }
@@ -360,21 +382,22 @@ function infoHead(key, value, onClick) {
 async function infoGitBranch(cloud, root) {
   const key = (cloud ? "cloud:" : "pc:") + root;
   if (infoBranch.key === key) return infoBranch.name;
-  infoBranch = { key, name: "" };
+  const mine = infoBranch = { key, name: "" };
   try {
     const head = cloud ? new TextDecoder().decode((await cloudPeek(".git/HEAD")).bytes) : await invoke("read_text", { root, rel: ".git/HEAD" });
     const m = String(head).match(/^ref: refs\/heads\/(.+)$/m);
-    infoBranch.name = m ? m[1].trim() : String(head).trim().slice(0, 8);
+    mine.name = m ? m[1].trim() : String(head).trim().slice(0, 8);
   } catch {}
-  return infoBranch.name;
+  return mine.name;
 }
-// What this conversation made: files written (newest first, each once) and handed over.
+// What this conversation made: files written (newest first, each once) and handed over. On this
+// computer those of the shown folder: the same name in the one before is another file.
 function infoOutputs() {
   const conv = current, cloud = convCloud();
-  const mine = activity.filter((a) => isChange(a) && a.ok && !a.undone && (cloud ? a.cloud && a.conv === conv : !a.cloud && conv && a.conv === conv));
+  const mine = activity.filter((a) => isChange(a) && a.ok && !a.undone && (cloud ? a.cloud && a.conv === conv : !a.cloud && conv && a.conv === conv && inShown(a)));
   const out = new Map();
-  for (const a of [...mine].reverse()) if (!out.has(a.path)) out.set(a.path, { path: a.path, at: a.at, made: a.tool === "fs_write" && a.whole !== false });
-  for (const f of handedFiles.filter((f) => f.conv === conv)) out.set(f.path, { path: f.path, at: f.at, handed: true });
+  for (const a of [...mine].reverse()) if (!out.has(a.path)) out.set(a.path, { path: a.path, at: a.at, root: a.root, made: a.tool === "fs_write" && a.whole !== false });
+  for (const f of handedFiles.filter((f) => f.conv === conv && (cloud || inShown(f)))) out.set(f.path, { path: f.path, at: f.at, root: f.root, handed: true });
   return [...out.values()].sort((x, y) => y.at - x.at);
 }
 async function drawInfo(body) {
@@ -384,11 +407,11 @@ async function drawInfo(body) {
   box.appendChild(infoRow(cloud ? "cloud" : "pc", t(cloud ? "info.cloud" : "info.pc"), ""));
   box.appendChild(infoRow("folder", cloud ? "c2ly-work" : root ? baseName(root) : t("folder.none"), cloud ? t("info.container") : root, cloud ? () => { setFilesPlace(true); ptab = "files"; drawPanel(); } : null));
   const br = infoRow("branch", "", ""); br.hidden = true; box.appendChild(br);
-  // Context: how much of the window this conversation fills now.
-  const n = convStats.context || 0, pct = n ? ctxPct(n) : 0;
-  box.appendChild(infoHead("info.ctx", n ? pct + "%" : "—"));
-  const meter = el("div", "imeter" + (n >= CTX_HIGH ? " high" : n >= CTX_WARN ? " warn" : ""), "<i></i>"); meter.firstChild.style.width = pct + "%"; box.appendChild(meter);
-  if (n) box.appendChild(el("div", "ihint", escHtml(t("info.ctxD", { n: tk(n) }))));
+  // Context: how large this conversation is now, and how near to being compacted.
+  const n = convStats.context || 0, fill = n ? ctxFill(n) : 0;
+  box.appendChild(infoHead("info.ctx", n ? tk(n) : "—"));
+  const meter = el("div", "imeter" + (n >= CTX_HIGH ? " high" : n >= CTX_WARN ? " warn" : ""), "<i></i>"); meter.firstChild.style.width = fill + "%"; box.appendChild(meter);
+  if (n && convAgent() === "claude") box.appendChild(el("div", "ihint", escHtml(t("info.ctxD"))));
   // Connectors: the computer's MCP servers that are up (and, in the cloud, the plugins).
   const ready = (mcpState || []).filter((s) => s.state === "ready").length;
   const plug = cloud && plugins && plugins.installed ? plugins.installed.length : null;
@@ -399,7 +422,7 @@ async function drawInfo(body) {
   if (!outs.length) box.appendChild(el("div", "ihint", escHtml(t(current ? "info.outNone" : "info.outNew"))));
   for (const o of outs.slice(0, infoMore ? 50 : 5)) {
     const r = infoRow("file", o.path.split("/").pop(), clock(o.at).slice(0, 5), () => {
-      if (cloud) { cloudViewing = o.path; setFilesPlace(true); ptab = "files"; drawPanel(); } else openPanelFile(o.path);
+      if (cloud) { cloudViewing = o.path; setFilesPlace(true); ptab = "files"; drawPanel(); } else openPanelFile(o.path, o.root);
     });
     r.title = o.path; box.appendChild(r);
   }
@@ -438,10 +461,13 @@ function filesSwitch(head) {
   }
   head.prepend(sw);
 }
+let filesDraw = 0, filesDrawn = 0; // a slow read does not cover what was asked for after it
+const filesLate = (no) => no < filesDrawn || filesCloud();
 async function drawFiles(body) {
-  if (filesCloud()) return drawCloudFiles(body);
-  const root = shownFolder();
-  treeFolder = root;
+  if (!filesCloud()) filesFollow();
+  const no = ++filesDraw;
+  if (filesCloud()) { filesDrawn = no; return drawCloudFiles(body); }
+  const root = filesRoot();
   const head = el("div", "phead", "<span class='ptitle'></span><span class='grow'></span>");
   filesSwitch(head);
   const refresh = el("button", "icon"); refresh.type = "button"; refresh.textContent = "↻"; refresh.title = t("panel.refresh");
@@ -461,14 +487,15 @@ async function drawFiles(body) {
     body.replaceChildren(head, el("div", "pempty", escHtml(t("panel.noFolder"))), acts);
     return;
   }
-  if (viewing) return drawFile(body, root, viewing);
+  if (viewing) return drawFile(body, root, viewing, no);
   head.querySelector(".ptitle").textContent = "📁 " + baseName(root);
   head.querySelector(".ptitle").title = root;
   const tree = el("div", "tree");
   const touched = new Set(here().filter((a) => isChange(a) && a.ok).map((a) => a.path));
   const scroll = body.scrollTop;
   await addDir(tree, root, "", 0, touched);
-  if (treeFolder !== root) return; // the conversation changed meanwhile
+  if (treeFolder !== root || viewing || filesLate(no)) return; // something else is shown meanwhile
+  filesDrawn = no;
   body.replaceChildren(head, tree);
   body.scrollTop = scroll;
 }
@@ -485,6 +512,7 @@ async function addDir(box, root, rel, depth, touched) {
     r.querySelector(".n").textContent = name;
     r.title = path;
     r.addEventListener("click", () => {
+      if (filesCloud() || filesRoot() !== root) return drawPanel(); // (a row of the folder before)
       if (dir) { openDirs.has(path) ? openDirs.delete(path) : openDirs.add(path); drawPanel(); }
       else { viewing = path; drawPanel(); }
     });
@@ -498,6 +526,11 @@ async function addDir(box, root, rel, depth, touched) {
 const cloudDirs = new Set([""]);
 const filesShown = () => ptab === "files" || cardOpen("files"); // in the panel or on a card of its own
 let cloudDraw = 0, cloudTimer = null, cloudViewing = null; // the file of the container shown in the panel
+/** Another account: its container is another one, and nothing of the former's is shown. */
+function cloudForget() {
+  cloudDraw++; cloudViewing = null; cloudDirs.clear(); cloudDirs.add(""); infoBranch = { key: "", name: "" };
+  if (cloudShown) { URL.revokeObjectURL(cloudShown); cloudShown = null; }
+}
 // Called when files may have appeared there (a turn ended, an upload arrived).
 function cloudFilesChanged() {
   if (typeof cloudFiles !== "undefined" && cloudFiles && !cloudFiles.then) cloudFiles = null; // the names @ offers are read again
@@ -513,7 +546,7 @@ async function drawCloudFiles(body) {
   filesSwitch(head);
   // Files sent from here go to the container only, never with the next message.
   const up = el("button", "ghost small"); up.type = "button"; up.textContent = t("files.upload"); up.title = t("files.uploadD");
-  up.addEventListener("click", async () => { for (const p of await invoke("pick_files").catch(() => [])) await uploadPath(p, true); });
+  up.addEventListener("click", async () => { const acct = acctTurn; for (const p of await invoke("pick_files").catch(() => [])) await uploadPath(p, true, acct); });
   head.appendChild(up);
   const refresh = el("button", "icon"); refresh.type = "button"; refresh.textContent = "↻"; refresh.title = t("panel.refresh");
   refresh.addEventListener("click", drawPanel);
@@ -523,14 +556,14 @@ async function drawCloudFiles(body) {
   for (const u of uploads.filter((u) => u.panel)) going.appendChild(uploadChip(u));
   const tree = el("div", "tree");
   const scroll = body.scrollTop;
-  try { await addCloudDir(tree, "", 0); }
+  try { await addCloudDir(tree, "", 0, acctTurn); }
   catch (err) { tree.appendChild(el("div", "pnote err", escHtml(serverText(String((err && err.message) || err))))); }
   if (mine !== cloudDraw || !filesShown()) return; // drawn again meanwhile
   body.replaceChildren(...[head, going.childNodes.length ? going : null, tree, el("div", "pnote hint", escHtml(t("panel.cloudHint")))].filter(Boolean));
   body.scrollTop = scroll;
 }
-async function addCloudDir(box, rel, depth) {
-  const v = await cloudList(rel);
+async function addCloudDir(box, rel, depth, acct) {
+  const v = await cloudList(rel, acct);
   if (!v.entries.length && depth === 0) box.appendChild(el("div", "pempty", escHtml(t("panel.cloudEmpty"))));
   for (const e of v.entries) {
     const path = rel ? rel + "/" + e.name : e.name;
@@ -547,23 +580,23 @@ async function addCloudDir(box, rel, depth) {
     }
     r.appendChild(cloudRemoveButton(path, e.dir));
     box.appendChild(r);
-    if (e.dir && cloudDirs.has(path)) await addCloudDir(box, path, depth + 1);
+    if (e.dir && cloudDirs.has(path)) await addCloudDir(box, path, depth + 1, acct);
   }
   if (v.more) box.appendChild(el("div", "pnote hint", escHtml(t("panel.cloudMore"))));
 }
 // Remove a file or a folder of the container, once the customer has confirmed it: there
 // is no bin to take it back from.
 function cloudRemoveButton(path, dir) {
-  const x = el("button", "rm"); x.type = "button"; x.textContent = "×"; x.title = t("panel.remove");
+  const x = el("button", "rm"), acct = acctTurn; x.type = "button"; x.textContent = "×"; x.title = t("panel.remove");
   x.addEventListener("click", async (ev) => {
     ev.preventDefault(); ev.stopPropagation();
-    if (!(await askConfirm(t(dir ? "panel.removeDirAsk" : "panel.removeAsk", { p: path }), t("panel.remove"), true))) return;
+    if (!(await askConfirm(t(dir ? "panel.removeDirAsk" : "panel.removeAsk", { p: path }), t("panel.remove"), true)) || acct !== acctTurn) return;
     x.disabled = true;
     try {
-      await cloudRemove(path);
+      await cloudRemove(path, acct);
       if (cloudViewing && (cloudViewing === path || cloudViewing.startsWith(path + "/"))) cloudViewing = null;
       delete downloads[path];
-    } catch (err) { add(el("div", "note err", escHtml(t("panel.removeFail", { p: path, err: serverText(String((err && err.message) || err)) })))); }
+    } catch (err) { if (acct !== acctTurn) return; add(el("div", "note err", escHtml(t("panel.removeFail", { p: path, err: serverText(String((err && err.message) || err)) })))); }
     drawPanel();
   });
   return x;
@@ -611,8 +644,15 @@ async function drawCloudFile(body, rel) {
   body.replaceChildren(...[head, node, note].filter(Boolean));
   body.scrollTop = 0;
 }
+// Something still on the screen names a file of the folder it was drawn in (`of`; none: whichever
+// is shown): said when another one is shown now, which may well have one of the same name.
+function ofAnotherFolder(of, rel) {
+  if (!of || convCloud() || samePath(of, filesRoot())) return false;
+  add(el("div", "note err", escHtml(t("file.elsewhere", { p: rel, f: of }))));
+  return true;
+}
 // Open one file of the shown folder in the panel (a path clicked in the conversation).
-async function openPanelFile(rel) {
+async function openPanelFile(rel, of) {
   rel = String(rel || "").replace(/:\d+(:\d+)?$/, "").replace(/^\.\//, "");
   if (convCloud()) {
     // The container's work folder is the root there, however the path was written.
@@ -622,24 +662,42 @@ async function openPanelFile(rel) {
     setFilesPlace(true); ptab = "files"; setPanel(true);
     return;
   }
-  const root = shownFolder();
-  if (!rel || !root) return;
-  // A bare name the answer used (`room.json`) is looked up in the tree first.
+  if (ofAnotherFolder(of, rel)) return;
+  filesFollow();
+  // Nor over what was opened since, or once the folder was another one meanwhile.
+  const root = filesRoot(), id = current, who = connKey(), conn = prefs.active, shown = viewing, no = ++fileOpen, then = filesTurn;
+  const moved = () => current !== id || prefs.active !== conn || connKey() !== who || convCloud() || filesRoot() !== root || viewing !== shown || no !== fileOpen || then !== filesTurn;
+  if (!rel) return;
+  if (!root) { noFolderNote(); return; }
+  // A bare name the answer used (`room.json`) is looked up in the tree first; what comes with its
+  // folder (a link's whole path, a file that was made) is that file or none.
   try {
-    const hits = await invoke("find_file", { root, rel });
+    const hits = await invoke("find_file", { root, rel, exact: !!of });
+    if (moved()) return;
     if (hits.length === 1) rel = hits[0];
-  } catch {}
-  viewing = rel; ptab = "files"; setFilesPlace(false);
+    else if (!hits.length) { add(el("div", "note err", escHtml(t("file.gone", { p: rel, f: root })))); return; }
+  } catch (err) {
+    if (!moved()) add(el("div", "note err", escHtml(rel + ": " + serverText(String((err && err.message) || err)))));
+    return;
+  }
+  filesFollow(); viewing = rel; ptab = "files"; setFilesPlace(false);
   setPanel(true); drawPanel();
 }
-async function drawFile(body, root, rel) {
+async function drawFile(body, root, rel, no) {
   const head = el("div", "phead", "<button type='button' class='icon back'>‹</button><span class='ptitle'></span><span class='grow'></span>");
   head.querySelector(".back").addEventListener("click", () => { viewing = null; drawPanel(); });
   head.querySelector(".ptitle").textContent = rel;
   head.querySelector(".ptitle").title = rel;
   const ed = el("button", "ghost small"); ed.type = "button"; ed.textContent = t("panel.openIn", { e: editorName() });
-  ed.addEventListener("click", () => openInEditor(rel));
+  // This file, wherever the panel has gone meanwhile: never one of the same name elsewhere.
+  const open = (editor) => { if (filesCloud() || filesRoot() !== root) drawPanel(); else openInEditor(rel, null, editor, root, true); };
+  ed.addEventListener("click", () => open());
   head.appendChild(ed);
+  if (VIEWED.test(rel)) {
+    const see = el("button", "ghost small"); see.type = "button"; see.textContent = t("panel.openView");
+    see.addEventListener("click", () => open("system"));
+    head.insertBefore(see, ed);
+  }
   let node;
   try {
     const text = await invoke("read_text", { root, rel });
@@ -650,7 +708,8 @@ async function drawFile(body, root, rel) {
       node.appendChild(row);
     });
   } catch (err) { node = el("div", "pnote err", escHtml(String(err))); }
-  if (viewing !== rel || treeFolder !== root) return;
+  if (viewing !== rel || treeFolder !== root || filesLate(no)) return;
+  filesDrawn = no;
   body.replaceChildren(head, node);
 }
 
@@ -720,13 +779,13 @@ function drawEdits(body) {
     card.open = idx === 0;
     const pth = card.querySelector(".pth");
     pth.textContent = a.path; pth.title = t("panel.openFile");
-    pth.addEventListener("click", (ev) => { ev.preventDefault(); if (a.cloud) cloudViewing = a.path; else viewing = a.path; setFilesPlace(!!a.cloud); ptab = "files"; drawPanel(); });
+    pth.addEventListener("click", (ev) => { ev.preventDefault(); if (!a.cloud && !inShown(a)) return drawPanel(); if (a.cloud) cloudViewing = a.path; else { filesFollow(); viewing = a.path; } setFilesPlace(!!a.cloud); ptab = "files"; drawPanel(); });
     card.querySelector(".stat").innerHTML = a.ok
       ? `<span class='k'>${escHtml(a.undone ? t("panel.undone") : kind)}</span> <span class='plus'>+${added}</span> <span class='minus'>−${removed}</span> <span class='at'>${clock(a.at)}</span>`
       : `<span class='k'>${escHtml(t("panel.failed"))}</span> <span class='at'>${clock(a.at)}</span>`;
     if (a.ok && !a.cloud) {
       const o = el("button", "undo"); o.type = "button"; o.textContent = editorName(); o.title = t("panel.openIn", { e: editorName() });
-      o.addEventListener("click", (ev) => { ev.preventDefault(); ev.stopPropagation(); openInEditor(a.path, a.ok && a.old ? changedLine(a) : null); });
+      o.addEventListener("click", (ev) => { ev.preventDefault(); ev.stopPropagation(); openInEditor(a.path, a.ok && a.old ? changedLine(a) : null, undefined, a.root, !!a.root); });
       card.querySelector(".stat").appendChild(o);
     }
     if (a.ok && !a.undone && !a.cut && !a.running) {
@@ -796,7 +855,7 @@ async function cloudUndo(a, quiet) {
 async function undoChange(a, quiet) {
   if (a.cloud) return cloudUndo(a, quiet);
   try {
-    await invoke("undo_change", { root: folderOf(a), rel: a.path, old: a.old == null ? null : a.old, new: a.new, edit: a.tool === "fs_edit", all: !!a.all });
+    await invoke("undo_change", { root: a.root, rel: a.path, old: a.old == null ? null : a.old, new: a.new, edit: a.tool === "fs_edit", all: !!a.all });
     a.undone = true;
     if (!quiet) drawPanel();
     return true;
@@ -810,14 +869,16 @@ async function undoChange(a, quiet) {
 // The changes a conversation made to files from a moment on (ms), that can still be put
 // back: done, kept whole, not undone yet. Newest first, the order to undo them in.
 function changesSince(conv, ms) {
-  return activity.filter((a) => a.conv === conv && isChange(a) && a.ok && !a.cut && !a.undone && a.at >= ms).reverse();
+  return activity.filter((a) => a.conv === conv && isChange(a) && a.ok && !a.cut && !a.undone && a.at >= ms && (a.cloud || a.root)).reverse();
 }
 // Put the files back as they were at that moment, after the owner sees which files.
 // True when there was nothing to do or everything went back.
 async function restoreSince(conv, ms) {
   const list = changesSince(conv, ms);
   if (!list.length) return true;
-  const files = [...new Set(list.map((a) => a.path))];
+  // The same name in two folders is two files: then each is said with its folder.
+  const roots = new Set(list.map((a) => a.root || ""));
+  const files = [...new Set(list.map((a) => (roots.size > 1 && a.root ? a.root.replace(/[\\/]+$/, "") + "/" : "") + a.path))];
   const body = el("div", "", "");
   body.appendChild(el("p", "hint", escHtml(t("ckpt.ask", { n: list.length, f: files.length }))));
   const ul = el("ul", "ckptfiles"); files.slice(0, 20).forEach((f) => ul.appendChild(el("li", "", escHtml(f))));

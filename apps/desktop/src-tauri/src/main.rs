@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bridge;
+mod terminal;
 mod vscode;
 
 use c2ly_core::consent::{Ask, Consent, Mode};
@@ -40,6 +41,20 @@ impl Default for AppState {
     }
 }
 
+/// Where a conversation without a project folder keeps its files. A folder that stays and
+/// that the customer can find: the temporary folder is emptied by the system, and with it
+/// what was put there for Claude. Named after the app ("C2 Cloud", or a test build's own name).
+fn own_folder(app: &AppHandle) -> PathBuf {
+    let name = app.package_info().name.clone();
+    app.path().home_dir().map(|h| h.join(name)).unwrap_or_else(|_| std::env::temp_dir().join("c2ly-cloud"))
+}
+
+/// The same for the window: it shows and opens what was written there.
+#[tauri::command]
+fn default_folder(app: AppHandle) -> String {
+    own_folder(&app).to_string_lossy().to_string()
+}
+
 /// Start (or restart) the persistent device loop.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // the window's arguments, as Tauri passes them
@@ -54,7 +69,7 @@ fn start(
     profile: Option<String>,
     alt: Option<String>,
     proxy: Option<String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     c2ly_core::set_proxy(proxy);
     c2ly_core::tls::set_pin(Some(pin.trim().to_string()));
     c2ly_core::set_alt(alt.filter(|a| !a.trim().is_empty()));
@@ -76,45 +91,44 @@ fn start(
         if t.is_empty() { None } else { Some(t.to_string()) }
     };
     let root = if root.trim().is_empty() {
-        // A folder that stays and that the customer can find: the temporary folder is
-        // emptied by the system, and with it what was put there for Claude.
-        app.path().home_dir().map(|h| h.join("C2 Cloud")).unwrap_or_else(|_| std::env::temp_dir().join("c2ly-cloud"))
+        own_folder(&app)
     } else {
         PathBuf::from(root.trim())
     };
     std::fs::create_dir_all(&root).map_err(|e| format!("create root: {e}"))?;
     let root = std::fs::canonicalize(&root).map_err(|e| format!("canonicalize root: {e}"))?;
     let root = c2ly_core::plain_path(root);
+    // Where what it writes without a project folder is, until the next start: for the window.
+    let at = root.to_string_lossy().to_string();
 
     let ctl = Control::new();
     *state.ctl.lock().unwrap() = Some(ctl.clone());
 
+    let link = bridge::begin();
+
     let app2 = app.clone();
     let mine = ctl.clone();
     let logger = move |line: String| {
-        // A loop that a newer one replaced (disconnect, then connect again, or another
-        // account) says nothing about the connection now: its late "stopped", its
-        // employee's name or its address must not land on the account that took over.
-        if ["status:", "member:", "endpoint:"].iter().any(|p| line.starts_with(p)) {
-            let current = app2.state::<AppState>().ctl.lock().unwrap().clone();
-            if current.is_some_and(|c| !Arc::ptr_eq(&c, &mine)) {
-                return;
+        // Of the connection: told only while it is the one in use. What one that a newer one
+        // replaced (disconnect, then connect again, or another account) still says, its late
+        // "stopped", its employee's name, figures or conversations, must not land on the account
+        // that took over; and one that was told to stop has only to say that it did.
+        const OF_THE_LINK: [(&str, &str); 7] = [
+            ("status:", "c2ly-status"),
+            ("usage:", "c2ly-usage"),
+            ("chat:", "c2ly-chat"),
+            ("member:", "c2ly-member"),
+            ("endpoint:", "c2ly-endpoint"),
+            ("policy:", "c2ly-policy"),
+            // The proxy the link about to be told of goes through: for the window alone.
+            ("proxy:", "c2ly-proxy"),
+        ];
+        if let Some((rest, name)) = OF_THE_LINK.iter().find_map(|(p, name)| Some((line.strip_prefix(p)?, *name))) {
+            if line == "status:stopped" || !mine.is_stopped() {
+                bridge::emit_of(&app2, link, name, rest, name == "c2ly-proxy");
             }
-        }
-        if let Some(rest) = line.strip_prefix("status:") {
-            bridge::emit(&app2, "c2ly-status", rest.to_string());
-        } else if let Some(rest) = line.strip_prefix("usage:") {
-            bridge::emit(&app2, "c2ly-usage", rest.to_string());
-        } else if let Some(rest) = line.strip_prefix("chat:") {
-            bridge::emit(&app2, "c2ly-chat", rest.to_string());
-        } else if let Some(rest) = line.strip_prefix("member:") {
-            bridge::emit(&app2, "c2ly-member", rest.to_string());
-        } else if let Some(rest) = line.strip_prefix("endpoint:") {
-            bridge::emit(&app2, "c2ly-endpoint", rest.to_string());
         } else if let Some(rest) = line.strip_prefix("activity:") {
             bridge::emit(&app2, "c2ly-activity", rest.to_string());
-        } else if let Some(rest) = line.strip_prefix("policy:") {
-            bridge::emit(&app2, "c2ly-policy", rest.to_string());
         } else if let Some(rest) = line.strip_prefix("update:{") {
             bridge::emit(&app2, "c2ly-update", format!("{{{rest}"));
         } else {
@@ -126,7 +140,7 @@ fn start(
     tauri::async_runtime::spawn(async move {
         run_device_loop(&url, invite, root, ctl, consent, &logger).await;
     });
-    Ok(())
+    Ok(at)
 }
 
 /// Choose which calls ask first: "skip" (none), "exec" (commands) or "all" (commands
@@ -306,8 +320,8 @@ async fn list_dir(root: String, rel: String) -> Result<Vec<(String, bool)>, Stri
 
 /// Where a path an answer named is in a project folder (see `folders::find`).
 #[tauri::command]
-async fn find_file(root: String, rel: String) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || c2ly_core::folders::find(&root, &rel))
+async fn find_file(root: String, rel: String, exact: Option<bool>) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || c2ly_core::folders::find(&root, &rel, exact.unwrap_or(false)))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
@@ -1043,6 +1057,37 @@ fn sign_in_code_shape(s: &str) -> bool {
 /// window never sees anything else that was copied.
 #[tauri::command]
 fn clipboard_code() -> Option<String> {
+    let text = clipboard()?;
+    let text = text.trim();
+    (text.len() <= 600 && sign_in_code_shape(text)).then(|| text.to_string())
+}
+
+/// Empty the clipboard if it holds this and nothing else. False: what it holds is not known.
+fn unclip(ours: &str) -> bool {
+    match clipboard() {
+        Some(now) if now.trim() == ours.trim() => {}
+        Some(_) => return true, // something else by now: not ours to touch
+        None => return false,
+    }
+    #[cfg(target_os = "macos")]
+    let mut c = std::process::Command::new("pbcopy");
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-Command", "Set-Clipboard -Value $null"]).creation_flags(c2ly_core::CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut c = {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "wl-copy -c 2>/dev/null || xclip -selection clipboard </dev/null 2>/dev/null"]);
+        c
+    };
+    c.stdin(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) && clipboard().is_some_and(|now| now.trim() != ours.trim())
+}
+
+fn clipboard() -> Option<String> {
     #[cfg(target_os = "macos")]
     let out = std::process::Command::new("pbpaste").output();
     #[cfg(windows)]
@@ -1052,9 +1097,8 @@ fn clipboard_code() -> Option<String> {
     };
     #[cfg(all(unix, not(target_os = "macos")))]
     let out = std::process::Command::new("sh").args(["-c", "wl-paste -n 2>/dev/null || xclip -o -selection clipboard 2>/dev/null"]).output();
-    let text = String::from_utf8(out.ok()?.stdout).ok()?;
-    let text = text.trim();
-    (text.len() <= 600 && sign_in_code_shape(text)).then(|| text.to_string())
+    let out = out.ok().filter(|o| o.status.success())?;
+    String::from_utf8(out.stdout).ok()
 }
 
 /// Open a link (the sign-in page) in the system browser. Only https links.
@@ -1088,14 +1132,16 @@ fn open_any(target: &str) -> Result<(), String> {
 /// a JetBrains IDE through its launcher (whichever is installed), "system" with
 /// whatever the OS opens the file with.
 #[tauri::command]
-fn open_in_editor(editor: String, root: String, rel: String, line: Option<u32>) -> Result<(), String> {
+fn open_in_editor(editor: String, root: String, rel: String, line: Option<u32>, exact: Option<bool>) -> Result<(), String> {
     // A bare name or a partial path the answer used: the one file it names in the tree.
-    let rel = match c2ly_core::folders::find(&root, &rel).map_err(|e| e.to_string())?.as_slice() {
+    let rel = match c2ly_core::folders::find(&root, &rel, exact.unwrap_or(false)).map_err(|e| e.to_string())?.as_slice() {
         [one] => one.clone(),
+        [] if exact == Some(true) => return Err(format!("no file {rel} in {root}")),
         [] => return Err(format!("no file {rel} in {root} (not in any subfolder either)")),
         many => return Err(format!("{rel} is in several places: {}", many.join(", "))),
     };
-    let path = std::path::Path::new(&root).join(&rel);
+    // A link in it that leads out of the folder is not followed.
+    let path = c2ly_core::folders::inside(&root, &rel).map_err(|e| e.to_string())?;
     let abs = path.to_string_lossy().replace('\\', "/");
     match editor.as_str() {
         "vscode" | "cursor" | "windsurf" => {
@@ -1147,7 +1193,69 @@ fn chat_send(session: Option<String>, text: String, model: Option<String>, effor
 
 #[tauri::command]
 fn chat_stop(session: String) -> Result<(), String> {
-    c2ly_core::chat::send(ClientMsg::ChatStop { session }).map_err(|e| e.to_string())
+    let (_, told) = c2ly_core::stop_now(&session, false);
+    told.then_some(()).ok_or_else(|| "not connected to the server".to_string())
+}
+
+/// Stop a conversation: its calls at this computer end now, whatever the line, and the server is
+/// told over the line there is (c2ly_core::stop_now; `all`: with the tasks it handed out).
+/// {told: it was, known: it is told what was stopped here once it is reached again}.
+#[tauri::command]
+fn stop_here(session: String, all: Option<bool>) -> serde_json::Value {
+    let (what, told) = c2ly_core::stop_now(&session, all.unwrap_or(false));
+    serde_json::json!({ "told": told, "known": what.is_some() })
+}
+
+/// Takes out the questions nobody waits for any more (their call was stopped or is over).
+fn given_up(pending: &mut HashMap<u64, oneshot::Sender<bool>>) -> Vec<u64> {
+    let gone: Vec<u64> = pending.iter().filter(|(_, reply)| reply.is_closed()).map(|(id, _)| *id).collect();
+    gone.iter().for_each(|id| drop(pending.remove(id)));
+    gone
+}
+
+/// The customer's own key (c2ly_core::ownkey): `what` is done for the account `member`. It
+/// answers with the recovery code (`new`), with the versions kept here (`have`), or nothing.
+/// The keychain may ask the person first, so never on the window's own thread.
+#[tauri::command]
+async fn own_key(window: tauri::WebviewWindow, what: String, member: String, id: Option<String>, version: Option<u32>, code: Option<String>, ring: Option<String>, kept: Option<String>, older: Option<String>, auto: Option<i64>) -> Result<serde_json::Value, String> {
+    use c2ly_core::ownkey as k;
+    // The app's own window and nothing else; programs on this computer are refused in bridge.rs.
+    if window.label() != "main" {
+        return Err("not from here".into());
+    }
+    let code = code.map(zeroize::Zeroizing::new);
+    let run = move || -> anyhow::Result<serde_json::Value> {
+        let id = id.unwrap_or_default();
+        let (m, v, c) = (member.as_str(), version.unwrap_or(0), code.as_ref().map(|c| c.as_str()));
+        let typed = || c.ok_or_else(|| anyhow::anyhow!("no code"));
+        let send = |ask| k::send(&id, ask).inspect_err(|_| k::reject(&id));
+        match what.as_str() {
+            "have" => return Ok(serde_json::json!(k::have(m)?)),
+            "new" => return Ok(serde_json::json!(k::new(m)?)),
+            "typed" => k::typed(m, typed()?)?,
+            "drop" => k::drop_new(m),
+            "check" => k::check(m, v, typed()?)?,
+            // Not sent at all: nothing was begun.
+            "encrypt" => send(k::encrypt(m)?).inspect_err(|_| drop(k::encrypt_failed(m)))?,
+            "encrypt_failed" => k::encrypt_failed(m)?,
+            "unlock" => send(k::by_itself(k::from_backup(k::with(m, &id, v, c, k::For::Unlock)?, older.as_deref().unwrap_or_default()), auto))?,
+            "prove" => send(k::with(m, &id, v, c, k::For::Prove)?)?,
+            "off" => send(k::with(m, &id, v, Some(typed()?), k::For::Off)?)?,
+            "keep" => k::keep(m, v)?,
+            "accept" => k::accept(m, &id)?,
+            "reject" => k::reject(&id),
+            "next" => k::next(m, v)?,
+            "forget_with" => k::forget_with(m, typed()?)?,
+            // The recovery code goes from the clipboard, if it is still what is there.
+            "unclip" => return Ok(serde_json::json!(unclip(typed()?))),
+            "change" => send(k::change(m, v, ring.as_deref())?)?,
+            "change_kept" => send(k::change_is_kept(m, v, ring.as_deref(), kept.as_deref().unwrap_or_default())?)?,
+            "forget" => k::forget(m)?,
+            _ => anyhow::bail!("unknown"),
+        }
+        Ok(serde_json::Value::Null)
+    };
+    tauri::async_runtime::spawn_blocking(run).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -1157,18 +1265,22 @@ fn chat_list() -> Result<(), String> {
 
 #[tauri::command]
 fn chat_history(session: String) -> Result<(), String> {
-    c2ly_core::chat::send(ClientMsg::ChatHistory { session, before: None }).map_err(|e| e.to_string())
+    c2ly_core::chat::send(ClientMsg::ChatHistory { session, before: None, live: true }).map_err(|e| e.to_string())
 }
 
-/// The user's answer to question `id` (late answers, after the timeout, are dropped).
+/// The user's answer to question `id`.
 #[tauri::command]
 fn consent_reply(state: State<'_, AppState>, id: u64, allow: bool, minutes: Option<u64>) {
-    // "Allow for 10 minutes", offered on the mouse-and-keyboard questions only.
-    if let (true, Some(m)) = (allow, minutes.filter(|m| (1..=60).contains(m))) {
-        state.consent.trust_desktop(std::time::Duration::from_secs(m * 60));
-    }
-    if let Some(reply) = state.pending.lock().unwrap().remove(&id) {
-        let _ = reply.send(allow);
+    let reply = state.pending.lock().unwrap().remove(&id);
+    answer_consent(&state.consent, reply, allow, minutes);
+}
+
+/// An answer to a question that nobody waits for any more changes nothing: not even
+/// "allow for 10 minutes" (offered on the mouse-and-keyboard questions only).
+fn answer_consent(consent: &c2ly_core::consent::Consent, reply: Option<oneshot::Sender<bool>>, allow: bool, minutes: Option<u64>) {
+    let heard = reply.is_some_and(|reply| reply.send(allow).is_ok());
+    if let (true, true, Some(m)) = (heard, allow, minutes.filter(|m| (1..=60).contains(m))) {
+        consent.trust_desktop(std::time::Duration::from_secs(m * 60));
     }
 }
 
@@ -1255,7 +1367,20 @@ fn main() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut next = 0u64;
-                while let Some(ask) = rx.recv().await {
+                let mut look = tokio::time::interval(std::time::Duration::from_millis(500));
+                loop {
+                    let ask = tokio::select! {
+                        ask = rx.recv() => ask,
+                        // A card whose call is over goes: a yes to it would do nothing.
+                        _ = look.tick() => {
+                            let gone = given_up(&mut pending.lock().unwrap());
+                            for id in gone {
+                                bridge::emit(&handle, "c2ly-consent-gone", serde_json::json!({ "id": id }));
+                            }
+                            continue;
+                        }
+                    };
+                    let Some(ask) = ask else { break };
                     next += 1;
                     pending.lock().unwrap().insert(next, ask.reply);
                     bridge::emit(&handle, "c2ly-consent", serde_json::json!({ "id": next, "tool": ask.tool, "summary": ask.summary }));
@@ -1270,6 +1395,7 @@ fn main() {
             bridge::start(app.handle().clone());
             // An editor with an older copy of the extension gets the one this version carries.
             vscode::refresh();
+            terminal::refresh(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1287,9 +1413,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![quit_app, start, pause, resume, stop, network_back,
             probe_link, verify_download, set_consent, set_consent_deny, set_desktop, set_writes_in_folder, set_network, consent_reply,
-            chat_send, chat_stop, chat_list, chat_history, control, notify, open_url, set_keep_running, set_mcp, test_mcp, mcp_status, mcp_reconnect, import_mcp, open_in_editor, bridge_reply, bridge_answer, bridge_programs, bridge_forget, set_folders, pick_folder, apply_update, list_dir, read_text,
+            own_key, chat_send, chat_stop, stop_here, chat_list, chat_history, control, notify, open_url, set_keep_running, set_mcp, test_mcp, mcp_status, mcp_reconnect, import_mcp, open_in_editor, bridge_reply, bridge_answer, bridge_programs, bridge_forget, set_folders, default_folder, pick_folder, apply_update, list_dir, read_text,
             find_file, is_running, replay_state, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, file_stat, file_read, download_begin, download_write, download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, conv_adopt, set_member_name, seats, run_shell,
-            backup_append, backup_finish, backup_list, backup_remove, backup_read, port_forward, port_stop, port_list, vscode::vscode_editors, vscode::vscode_install])
+            backup_append, backup_finish, backup_list, backup_remove, backup_read, port_forward, port_stop, port_list, vscode::vscode_editors, vscode::vscode_install, terminal::client_command])
         .build(tauri::generate_context!())
         .expect("error while building the C2LY Desk application")
         .run(|app, event| {
@@ -1308,6 +1434,41 @@ fn main() {
             }
             let _ = (app, event);
         });
+}
+
+#[cfg(test)]
+mod given_up_tests {
+    use super::*;
+
+    #[test]
+    fn only_questions_nobody_waits_for_are_taken_out() {
+        let ((a, a_waits), (b, b_waits)) = (oneshot::channel(), oneshot::channel());
+        let mut pending = HashMap::from([(1, a), (2, b)]);
+        drop(a_waits);
+        assert_eq!(given_up(&mut pending), [1]);
+        assert!(given_up(&mut pending).is_empty(), "said once");
+        pending.remove(&2).unwrap().send(true).unwrap();
+        assert!(b_waits.blocking_recv().unwrap());
+    }
+
+    #[test]
+    fn a_late_yes_allows_nothing() {
+        let consent = c2ly_core::consent::Consent::new(c2ly_core::consent::Mode::Skip);
+        let asks = || consent.needs("desktop_click");
+        assert!(asks());
+        answer_consent(&consent, None, true, Some(10));
+        assert!(asks(), "its card was gone");
+        let (reply, waits) = oneshot::channel();
+        drop(waits);
+        answer_consent(&consent, Some(reply), true, Some(10));
+        assert!(asks(), "nobody waited for it");
+        let (reply, waits) = oneshot::channel();
+        answer_consent(&consent, Some(reply), false, Some(10));
+        assert!(asks() && !waits.blocking_recv().unwrap());
+        let (reply, waits) = oneshot::channel();
+        answer_consent(&consent, Some(reply), true, Some(10));
+        assert!(!asks() && waits.blocking_recv().unwrap());
+    }
 }
 
 #[cfg(test)]

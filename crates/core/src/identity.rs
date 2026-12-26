@@ -1,6 +1,6 @@
 //! Device identity storage (M4).
 //!
-//! The device's Ed25519 private seed is kept in the OS keychain (passkey-style: it
+//! The device's Ed25519 private seed is kept in the OS keychain, on Linux in a file (keystore.rs; passkey-style: it
 //! never leaves the machine and is not a password the user types). For headless runs
 //! and tests, `C2LY_KEY_FILE` selects a plain-file backend instead so nothing prompts
 //! for keychain access. Either way the caller gets a [`DeviceKey`]; the server only
@@ -10,7 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use c2ly_protocol::crypto::DeviceKey;
 
-const SERVICE: &str = "com.c2ly.cloud";
+pub(crate) const SERVICE: &str = "com.c2ly.cloud";
 const ACCOUNT: &str = "device-key";
 
 fn b64() -> base64::engine::general_purpose::GeneralPurpose {
@@ -111,18 +111,8 @@ fn load_or_create_file(path: &str) -> Result<DeviceKey> {
 }
 
 fn load_or_create_keychain(account: &str) -> Result<DeviceKey> {
-    let entry = keyring::Entry::new(SERVICE, account).context("open OS keychain entry")?;
-    match entry.get_password() {
-        Ok(seed) => seed_to_key(&seed),
-        Err(keyring::Error::NoEntry) => {
-            let key = DeviceKey::generate();
-            entry
-                .set_password(&b64().encode(key.to_seed()))
-                .context("store device key in OS keychain")?;
-            Ok(key)
-        }
-        Err(e) => Err(e).context("read device key from OS keychain"),
-    }
+    let made = || b64().encode(DeviceKey::generate().to_seed()).into();
+    seed_to_key(&crate::keystore::get_or(account, &made).context("this computer's key")?)
 }
 
 #[cfg(test)]
@@ -131,8 +121,7 @@ mod tests {
 
     #[test]
     fn each_profile_is_its_own_identity() {
-        let dir = std::env::temp_dir().join(format!("c2ly-id-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_tmp::TestDir::new("c2ly-id");
         let base = dir.join("key").to_string_lossy().to_string();
         let a = load_or_create_file(&base).unwrap();
         let b = load_or_create_file(&format!("{base}.{}", account("p17"))).unwrap();
@@ -140,16 +129,13 @@ mod tests {
         assert_eq!(load_or_create_file(&base).unwrap().device_id(), a.device_id());
         assert_eq!(account(""), "device-key");
         assert_eq!(account("p1/../x"), "device-key-p1x");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn key_file_rejects_loose_permissions_and_symlinks() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("c2ly-id-perm-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_tmp::TestDir::new("c2ly-id-perm");
 
         let key_path = dir.join("companion.key");
         let key_str = key_path.to_string_lossy().to_string();
@@ -178,7 +164,5 @@ mod tests {
             Ok(_) => panic!("expected symlink refusal"),
         };
         assert!(sym_err.contains("symlink"), "expected symlink refusal, got: {sym_err}");
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -31,6 +31,8 @@
         <div class="side-scroll">
           <div class="sec projsec2" id="projhead"><span data-i18n="side.projects"></span><span class="cnt" id="projn"></span></div>
           <div id="projpick" class="convs projpick"></div>
+          <div class="sec projsec2 cathead" id="cathead" hidden><span data-i18n="cat.title"></span><button id="catnew" type="button" data-i18n-title="cat.new">+</button></div>
+          <div id="catpick" class="convs projpick" hidden></div>
           <div class="sec" data-i18n="side.conversations"></div>
           <div id="convlist" class="convs"></div>
           <div class="sec" id="projsec" hidden data-i18n="side.projects"></div>
@@ -81,7 +83,7 @@
             <button type="button" id="findnext" class="ghost small">↓</button>
             <button type="button" id="findclose" class="ghost small">×</button>
           </div>
-          <div class="scroller" id="msgs"><div class="empty"><span class="cubeslot"></span><p data-i18n="chat.empty"></p></div></div>
+          <div class="scroller" id="msgs"><div class="empty"><p data-i18n="chat.empty"></p></div></div>
           <div class="bottom">
             <button id="tobottom" class="tobottom" type="button" hidden>↓</button>
             <button id="quotebtn" class="quotebtn" type="button" hidden data-i18n="quote.btn"></button>
@@ -158,10 +160,11 @@
       <aside class="panel" id="panel" hidden>
         <div class="pgrip" id="pgrip"></div>
         <div class="ptabs">
-          <button type="button" data-ptab="info"><span data-i18n="panel.info"></span></button>
-          <button type="button" data-ptab="files"><span data-i18n="panel.files"></span></button>
-          <button type="button" data-ptab="changes"><span data-i18n="panel.changes"></span><span class="n" id="pn-changes"></span></button>
-          <button type="button" data-ptab="output"><span data-i18n="panel.output"></span><span class="n" id="pn-output"></span></button>
+          <button type="button" data-ptab="info" data-i18n-title="panel.info"><span data-i18n="panel.info"></span></button>
+          <button type="button" data-ptab="tasks" hidden><span data-i18n="panel.tasks"></span><span class="n" id="pn-tasks"></span></button>
+          <button type="button" data-ptab="files" data-i18n-title="panel.files"><span data-i18n="panel.files"></span></button>
+          <button type="button" data-ptab="changes" data-i18n-title="panel.changes"><span data-i18n="panel.changes"></span><span class="n" id="pn-changes"></span></button>
+          <button type="button" data-ptab="output" data-i18n-title="panel.output"><span data-i18n="panel.output"></span><span class="n" id="pn-output"></span></button>
           <span class="grow"></span>
           <button class="icon" id="panelfloat" type="button" aria-label="float"></button>
           <button class="icon" id="panelclose" type="button" data-i18n-title="panel.close" aria-label="close">×</button>
@@ -172,6 +175,10 @@
     </div>
     <script src="i18n.js"></script>
     <script src="privacy.js"></script>
+    <script src="place.js"></script>
+    <script src="organize.js"></script>
+    <script src="tasks.js"></script>
+    <script src="palettes.js"></script>
     <script src="app.js"></script>
     <script src="cli.js"></script>
     <script src="panel.js"></script>
@@ -180,6 +187,7 @@
     <script src="export.js"></script>
     <script src="accounts.js"></script>
     <script src="billing.js"></script>
+    <script src="ownkey.js"></script>
     <script src="vendor/xterm.js"></script>
     <script src="vendor/addon-fit.js"></script>
     <script src="term.js"></script>

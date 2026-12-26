@@ -239,8 +239,9 @@ function agentDialog(id, login) {
 
 // The server's answer, and its word when a sign-in ends.
 function onAgents(state) {
-  const before = agentsState;
+  const before = agentsState, marked = agentsOn();
   agentsState = state;
+  if (agentsOn() !== marked) drawList(); // each conversation shows its assistant's mark, or none does
   const id = agentWait;
   if (id) {
     const a = state.agents.find((x) => x.id === id);

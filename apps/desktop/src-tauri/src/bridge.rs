@@ -41,7 +41,39 @@ struct Client {
 }
 
 static CLIENTS: Mutex<Vec<Client>> = Mutex::new(Vec::new());
-static LAST: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+/// The state of the connection in use, which a reloaded window and a new client are shown. Held
+/// while an event of it goes out: nothing of a connection is heard once a newer one has begun, and
+/// nothing older after something newer.
+static STATE: Mutex<State> = Mutex::new(State { link: 0, last: Vec::new() });
+struct State {
+    /// Which one: each start of the connection is another.
+    link: u64,
+    last: Vec<(String, Value)>,
+}
+
+impl State {
+    /// A connection begins: what was known of the one before (whose it was, its figures) is over.
+    fn begin(&mut self) -> u64 {
+        self.link += 1;
+        self.last.clear();
+        self.link
+    }
+    /// Whether an event of the connection `link` is still to be told; the latest are kept.
+    fn heard(&mut self, link: u64, name: &str, payload: &Value) -> bool {
+        if link != self.link {
+            return false;
+        }
+        if STATE_EVENTS.contains(&name) {
+            self.last.retain(|(n, _)| n != name);
+            self.last.push((name.to_string(), payload.clone()));
+        }
+        true
+    }
+}
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
 static TOKEN: Mutex<String> = Mutex::new(String::new());
 static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Questions waiting for the owner in the window (pairing, a sensitive call).
@@ -90,17 +122,17 @@ pub enum Verdict {
 const WINDOW_ONLY_CMDS: &[&str] = &[
     "start", "set_consent", "set_consent_deny", "set_desktop", "set_writes_in_folder", "set_network", "set_hooks", "set_folders",
     "set_mcp", "import_mcp", "set_keep_running", "set_member_name", "consent_reply", "apply_update", "installer_code",
-    "quit_app", "vscode_install", "bridge_reply", "bridge_answer", "bridge_programs", "bridge_forget",
+    "quit_app", "vscode_install", "client_command", "own_key", "bridge_reply", "bridge_answer", "bridge_programs", "bridge_forget",
 ];
 /// Requests to the server only the window may send: moving the account, a new sign-in code, Claude's
 /// sign-in, pairing a phone, and the link's own.
 const WINDOW_ONLY_MSGS: &[&str] = &[
-    "transfer_start", "login_code_new", "account_login", "account_code", "account_logout", "account_token", "account_token_login",
+    "vault", "transfer_start", "login_code_new", "account_login", "account_code", "account_logout", "account_token", "account_token_login",
     "mobile_pair", "companion_pair_start", "companion_list", "companion_revoke",
     "hello", "proof", "node_hello", "node_response", "node_stats", "echo",
 ];
 /// A `normal` program's own commands (beside `control`).
-const NORMAL_CMDS: &[&str] = &["chat_send", "chat_stop", "chat_list", "chat_history", "is_running", "__version", "__prefs"];
+const NORMAL_CMDS: &[&str] = &["chat_send", "chat_stop", "stop_here", "chat_list", "chat_history", "is_running", "__version", "__prefs"];
 /// Requests a `normal` program sends freely.
 const NORMAL_MSGS: &[&str] = &[
     "chat_list", "chat_send", "chat_stop", "chat_answer", "chat_rewind", "chat_history", "chat_export", "chat_transcript",
@@ -154,15 +186,28 @@ fn describe(t: &str, msg: &Value) -> String {
     }
 }
 
+/// The connection is started (anew, or as another account): its number, for `emit_of`.
+pub fn begin() -> u64 {
+    state().begin()
+}
+
+/// Emit an event of the connection `link`, unless a newer one has begun. `window`: to that alone.
+pub fn emit_of(app: &AppHandle, link: u64, name: &str, payload: &str, window: bool) {
+    let mut st = state();
+    if !st.heard(link, name, &Value::from(payload)) {
+        return;
+    }
+    if window {
+        let _ = app.emit(name, payload);
+    } else {
+        emit(app, name, payload);
+    }
+}
+
 /// Emit an event to the window, and to every bridge client.
 pub fn emit<P: serde::Serialize + Clone>(app: &AppHandle, name: &str, payload: P) {
     let _ = app.emit(name, payload.clone());
     let v = serde_json::to_value(payload).unwrap_or(Value::Null);
-    if STATE_EVENTS.contains(&name) {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        last.retain(|(n, _)| n != name);
-        last.push((name.to_string(), v.clone()));
-    }
     let msg = json!({ "t": "event", "name": name, "payload": v }).to_string();
     CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.tx.send(msg.clone()).is_ok());
 }
@@ -170,9 +215,8 @@ pub fn emit<P: serde::Serialize + Clone>(app: &AppHandle, name: &str, payload: P
 /// Send the latest state events to the window again: a reloaded page starts from its
 /// defaults ("offline") while the device loop it reconnects to is still online.
 pub fn replay(app: &AppHandle) {
-    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for (name, v) in last {
-        let _ = app.emit(&name, v);
+    for (name, v) in &state().last {
+        let _ = app.emit(name, v);
     }
 }
 
@@ -409,15 +453,13 @@ async fn serve(app: AppHandle, conn: u64, stream: tokio::net::TcpStream) {
         return;
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).push(Client { conn, program: program.clone(), tx: tx.clone() });
-    let state: Vec<Value> = LAST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|(n, p)| json!({ "name": n, "payload": p }))
-        .collect();
-    let _ = tx.send(json!({ "t": "hello", "version": env!("CARGO_PKG_VERSION"), "scope": scope.name(), "state": state }).to_string());
-    drop(tx);
+    {
+        // The state as it is, and from there on every change of it.
+        let st = state();
+        let last: Vec<Value> = st.last.iter().map(|(n, p)| json!({ "name": n, "payload": p })).collect();
+        let _ = tx.send(json!({ "t": "hello", "version": env!("CARGO_PKG_VERSION"), "scope": scope.name(), "state": last }).to_string());
+        CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).push(Client { conn, program: program.clone(), tx });
+    }
     let writer = tauri::async_runtime::spawn(async move {
         while let Some(m) = rx.recv().await {
             if out.send(Message::Text(m)).await.is_err() {
@@ -494,9 +536,42 @@ mod tests {
         json!({ "msg": { "t": t, "session": "s1" } })
     }
 
+    /// A reloaded window is shown the state of the connection in use, never of the one before:
+    /// that may have been another employee's.
+    #[test]
+    fn the_state_kept_is_the_connection_in_uses() {
+        let mut st = State { link: 0, last: Vec::new() };
+        let kept = |st: &State| st.last.iter().map(|(n, v)| format!("{n}={}", v.as_str().unwrap())).collect::<Vec<_>>();
+        let a = st.begin();
+        assert!(st.heard(a, "c2ly-status", &json!("online")) && st.heard(a, "c2ly-usage", &json!("a")));
+        assert!(st.heard(a, "c2ly-chat", &json!("words")) && st.heard(a, "c2ly-usage", &json!("a2")));
+        assert_eq!(kept(&st), ["c2ly-status=online", "c2ly-usage=a2"], "the latest of each, and no conversation");
+        let b = st.begin();
+        assert!(st.heard(b, "c2ly-status", &json!("connecting")));
+        assert_eq!(kept(&st), ["c2ly-status=connecting"], "nothing of the one before while the new one connects");
+        // What the old one still says, it says to nobody.
+        for name in ["c2ly-usage", "c2ly-status", "c2ly-chat", "c2ly-member"] {
+            assert!(!st.heard(a, name, &json!("late")));
+        }
+        assert_eq!(kept(&st), ["c2ly-status=connecting"]);
+        assert!(st.heard(b, "c2ly-usage", &json!("b")));
+        assert_eq!(kept(&st), ["c2ly-status=connecting", "c2ly-usage=b"]);
+    }
+
+    #[test]
+    fn no_program_touches_the_customers_own_key() {
+        for scope in [Scope::Normal, Scope::Full] {
+            for what in ["new", "forget", "have", "encrypt"] {
+                assert_eq!(verdict(scope, "own_key", &json!({ "what": what, "member": "m-1" })), Verdict::Deny);
+            }
+            assert_eq!(verdict(scope, "control", &json!({ "msg": { "t": "vault", "ask": { "op": "lock" } } })), Verdict::Deny);
+        }
+    }
+
     #[test]
     fn a_normal_program_chats_but_asks_or_is_refused_for_the_rest() {
         assert_eq!(verdict(Scope::Normal, "chat_send", &json!({ "text": "hi" })), Verdict::Allow);
+        assert_eq!(verdict(Scope::Normal, "stop_here", &json!({ "session": "s1" })), Verdict::Allow);
         assert_eq!(verdict(Scope::Normal, "control", &ctl("chat_list")), Verdict::Allow);
         assert_eq!(verdict(Scope::Normal, "control", &ctl("file_get")), Verdict::Allow);
         assert_eq!(verdict(Scope::Normal, "control", &ctl("chat_delete")), Verdict::Ask("chat_delete s1".into()));
@@ -515,7 +590,7 @@ mod tests {
             assert_eq!(verdict(Scope::Full, c, &json!({})), Verdict::Allow, "{c}");
         }
         assert_eq!(verdict(Scope::Full, "control", &ctl("chat_delete_all")), Verdict::Allow);
-        for c in ["start", "consent_reply", "set_consent", "set_desktop", "set_network", "set_folders", "set_mcp", "apply_update", "bridge_reply", "bridge_forget", "vscode_install"] {
+        for c in ["start", "consent_reply", "set_consent", "set_desktop", "set_network", "set_folders", "set_mcp", "apply_update", "bridge_reply", "bridge_forget", "vscode_install", "client_command"] {
             assert_eq!(verdict(Scope::Full, c, &json!({})), Verdict::Deny, "{c}");
         }
         for t in ["transfer_start", "account_login", "account_token", "mobile_pair", "companion_pair_start", "companion_list", "companion_revoke", "hello", ""] {

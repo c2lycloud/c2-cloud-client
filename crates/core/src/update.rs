@@ -295,8 +295,7 @@ mod tests {
 
     #[test]
     fn download_hash_is_checked_against_this_platform() {
-        let dir = std::env::temp_dir().join(format!("c2ly-upd-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_tmp::TestDir::new("c2ly-upd");
         let file = dir.join("pkg.bin");
         std::fs::write(&file, b"release bytes").unwrap();
         let sha = sha256_file(&file).unwrap();
@@ -308,6 +307,5 @@ mod tests {
         let mut elsewhere = good.clone();
         elsewhere.artifacts[0].platform = "plan9-mips".into();
         assert!(check_against(&file, &elsewhere).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

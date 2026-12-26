@@ -170,6 +170,12 @@ async fn run(h: &Hook, root: &Path, input: &Value) -> Verdict {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // One before the call ends with it, and with it all it started, not only its shell.
+    let before = input["hook_event_name"] == "PreToolUse";
+    #[cfg(unix)]
+    if before {
+        cmd.process_group(0);
+    }
     if let Some(f) = input["tool_input"]["file_path"].as_str() {
         cmd.env("CLAUDE_FILE", f);
     }
@@ -185,11 +191,15 @@ async fn run(h: &Hook, root: &Path, input: &Value) -> Verdict {
             return Verdict::Go;
         }
     };
+    let group = before.then(|| crate::device::Group::of(&child));
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input.to_string().as_bytes()).await;
     }
     match tokio::time::timeout(Duration::from_secs(h.timeout), child.wait_with_output()).await {
         Ok(Ok(out)) => {
+            if let Some(group) = group {
+                group.done();
+            }
             let (o, e) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             let v = verdict(out.status.code(), &o, &e);
             if v == Verdict::Go && !out.status.success() {
@@ -227,6 +237,8 @@ pub async fn before(root: &Path, tool: &str, args: &Value) -> Result<()> {
     }
     let inp = input("PreToolUse", &name, &tool_input, root);
     for h in &hooks {
+        // A hook may change something too: none starts for a call that nobody waits for.
+        crate::kept::begin().await;
         if let Verdict::Block(why) = run(h, root, &inp).await {
             return Err(anyhow!("a PreToolUse hook of this project stopped this call: {why}"));
         }
@@ -261,6 +273,10 @@ pub async fn after(root: &Path, tool: &str, args: &Value, result: &Result<Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hooks are switched on for the whole process: tests that do it take turns.
+    #[cfg(unix)]
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn matchers_follow_claude_code() {
@@ -300,7 +316,7 @@ mod tests {
 
     #[test]
     fn settings_files_are_read_and_merged() {
-        let dir = std::env::temp_dir().join(format!("c2ly-hooks-{}", std::process::id()));
+        let dir = crate::test_tmp::TestDir::new("c2ly-hooks");
         std::fs::create_dir_all(dir.join(".claude")).unwrap();
         std::fs::write(
             dir.join(".claude/settings.json"),
@@ -312,13 +328,13 @@ mod tests {
         assert_eq!(got, ["a", "c"]);
         assert_eq!(configured(&dir, "PreToolUse", "Edit")[0], Hook { command: "b".into(), timeout: 5 });
         assert!(configured(&dir, "PostToolUse", "Bash").is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn hooks_run_and_stop_calls_only_when_turned_on() {
-        let dir = std::env::temp_dir().join(format!("c2ly-hooks-run-{}", std::process::id()));
+        let _turn = TURN.lock().await;
+        let dir = crate::test_tmp::TestDir::new("c2ly-hooks-run");
         std::fs::create_dir_all(dir.join(".claude")).unwrap();
         std::fs::write(
             dir.join(".claude/settings.json"),
@@ -339,6 +355,67 @@ mod tests {
         assert_eq!((seen["hook_event_name"].as_str(), seen["tool_name"].as_str()), (Some("PostToolUse"), Some("Write")));
         assert_eq!(seen["tool_response"]["written"], 1);
         set_enabled(false);
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The line drops while the first of two hooks runs: the second starts, and then the
+    /// call, only once the call is wanted again. A hook that runs ends with its call,
+    /// and so does what it started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_hook_starts_for_a_call_that_nobody_waits_for() {
+        let _turn = TURN.lock().await;
+        let pause = |ms| tokio::time::sleep(Duration::from_millis(ms));
+        set_enabled(true);
+        for then in ["stopped at once", "stopped", "left", "wanted"] {
+            let dir = crate::test_tmp::TestDir::new("c2ly-hooks-line");
+            std::fs::create_dir_all(dir.join(".claude")).unwrap();
+            std::fs::write(
+                dir.join(".claude/settings.json"),
+                r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
+                  {"type":"command","command":"echo >> one; (sleep 1; echo >> one-ended); true"},
+                  {"type":"command","command":"echo >> two"}]}]}}"#,
+            )
+            .unwrap();
+            let count = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default().lines().count();
+            let kept = std::sync::Arc::new(crate::kept::Kept::default());
+            let host = std::sync::Arc::new(crate::device::DeviceHost::new(dir.canonicalize().unwrap()));
+            let req = c2ly_protocol::RpcRequest {
+                id: 1,
+                method: "tools/call".into(),
+                params: json!({ "name": "exec", "arguments": { "command": "echo >> ran" }, "call": "a", "tag": "a" }),
+            };
+            kept.start(&host, req.clone());
+            for _ in 0..100 {
+                if count("one") == 1 {
+                    break;
+                }
+                pause(20).await;
+            }
+            kept.line_lost();
+            if then == "stopped at once" {
+                kept.stop(&["a"]);
+            }
+            pause(1500).await;
+            assert_eq!((count("one"), count("two"), count("ran")), (1, 0, 0), "{then}: without a line");
+            assert_eq!(count("one-ended"), usize::from(then != "stopped at once"), "{then}: the hook that ran");
+
+            let sweep = tokio::spawn({
+                let kept = kept.clone();
+                async move { kept.sweep().await }
+            });
+            kept.line_up();
+            match then {
+                "stopped" => kept.stop(&["a"]),
+                "left" => pause(crate::kept::UNASKED.as_millis() as u64 + 1000).await,
+                "wanted" => kept.start(&host, req),
+                _ => {}
+            }
+            let (answer, _) = kept.answer("a", 2).await;
+            pause(300).await;
+            let once = usize::from(then == "wanted");
+            assert_eq!((count("one"), count("two"), count("ran")), (1, once, once), "{then}: {answer:?}");
+            sweep.abort();
+        }
+        set_enabled(false);
     }
 }

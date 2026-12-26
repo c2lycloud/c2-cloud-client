@@ -104,16 +104,7 @@ pub fn wrap(root: &Path, cmd: &str, args: &[String]) -> Plan {
     #[cfg(target_os = "linux")]
     {
         if let Some(bwrap) = find_in_path("bwrap") {
-            let r = root.to_string_lossy().to_string();
-            let mut a: Vec<String> = vec![
-                "--ro-bind".into(), "/".into(), "/".into(),
-                "--dev".into(), "/dev".into(),
-                "--bind".into(), r.clone(), r.clone(),
-                "--chdir".into(), r,
-            ];
-            if !network_allowed() {
-                a.push("--unshare-net".into());
-            }
+            let mut a = bwrap_args(root, crate::keystore::folder().filter(|d| d.is_dir()).as_deref(), network_allowed());
             a.push(cmd.to_string());
             a.extend_from_slice(args);
             return Plan { program: bwrap, args: a, sandboxed: true };
@@ -121,6 +112,23 @@ pub fn wrap(root: &Path, cmd: &str, args: &[String]) -> Plan {
     }
 
     plain(cmd, args)
+}
+
+/// All of the disk to read, only `root` to write; of the folder with this computer's keys
+/// (a file on Linux, see keystore.rs) nothing is to be seen. Later mounts win.
+#[cfg(any(target_os = "linux", test))]
+fn bwrap_args(root: &Path, keys: Option<&Path>, network: bool) -> Vec<String> {
+    let r = root.to_string_lossy();
+    let mut a = vec!["--ro-bind", "/", "/", "--dev", "/dev", "--bind", &r, &r];
+    let k = keys.map(|k| k.to_string_lossy());
+    if let Some(k) = &k {
+        a.extend(["--tmpfs", k]);
+    }
+    a.extend(["--chdir", &r]);
+    if !network {
+        a.push("--unshare-net");
+    }
+    a.into_iter().map(str::to_string).collect()
 }
 
 /// Seatbelt policy: allow everything, then deny all writes, then re-allow writes under
@@ -150,6 +158,13 @@ fn find_in_path(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keys_of_this_computer_are_covered_also_inside_the_root() {
+        let a = bwrap_args(Path::new("/home/a"), Some(Path::new("/home/a/.local/share/x/keys")), false).join(" ");
+        assert_eq!(a, "--ro-bind / / --dev /dev --bind /home/a /home/a --tmpfs /home/a/.local/share/x/keys --chdir /home/a --unshare-net");
+        assert_eq!(bwrap_args(Path::new("/w"), None, true).join(" "), "--ro-bind / / --dev /dev --bind /w /w --chdir /w");
+    }
     use std::path::PathBuf;
 
     // One test: the two cases mutate the same process-wide env var, so they must run

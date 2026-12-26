@@ -7,15 +7,26 @@ function drawAccount() {
   E("acctname").textContent = activeConn().name || "C2 Cloud";
 }
 
+/** The only way another account comes into use: what the former one said, chose and typed is put
+ *  away first, so that nothing of it is taken for this one's. The caller has disconnected. */
+/** (`key`: that of the line in use, when the settings name another by now.) */
+function useAccount(id, key = "") {
+  keepDraft(); // the former one's, under its own name
+  accountLeft(); lastUsage = null; ownerNamed = ""; // (named again, what the other one wrote meanwhile comes along)
+  prefs.active = id; shownWho = key ? id + "\n" + key : whoNow(); shownOwner = key ? ownerAt(activeConn(), key) : ownerOf(activeConn()); savePrefs(); syncFolders();
+  // The new account has its own conversations: show none until its list arrives.
+  sessions = []; current = null; localForget(); organizeForget(); leadForget(); searchForget(); newConversation();
+  if (typeof vaultForget === "function") vaultForget();
+  if (typeof termForget === "function") termForget();
+  if (typeof billingForget === "function") billingForget(); // the other account's subscription and tickets
+  drawAccount(); drawQuota();
+}
 async function switchAccount(id) {
   closeMenu();
-  if (id === prefs.active && running) return;
+  // The one in use stays as it is on the screen; it connects again if it had stopped.
+  if (id === prefs.active) { if (!running) await connect(); return; }
   if (running) await disconnect();
-  prefs.active = id; savePrefs(); syncFolders();
-  // The new account has its own conversations: show none until its list arrives.
-  sessions = []; current = null; newConversation();
-  if (typeof billingForget === "function") billingForget(); // the other account's subscription and tickets
-  drawAccount();
+  useAccount(id);
   await connect();
 }
 

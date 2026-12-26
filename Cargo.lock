@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "c2ly-client"
-version = "0.1.66"
+version = "0.1.67"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -379,11 +379,12 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-tungstenite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "c2ly-core"
-version = "0.1.66"
+version = "0.1.67"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -407,12 +408,14 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "windows-sys 0.60.2",
+ "zeroize",
 ]
 
 [[package]]
 name = "c2ly-desktop"
-version = "0.1.66"
+version = "0.1.67"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "c2ly-core",
  "c2ly-protocol",
@@ -426,11 +429,12 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "tokio-tungstenite",
+ "zeroize",
 ]
 
 [[package]]
 name = "c2ly-protocol"
-version = "0.1.66"
+version = "0.1.67"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -438,10 +442,12 @@ dependencies = [
  "flate2",
  "futures-util",
  "rand 0.8.8",
+ "ring",
  "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "zeroize",
 ]
 
 [[package]]

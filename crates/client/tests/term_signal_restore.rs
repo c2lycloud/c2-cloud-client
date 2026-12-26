@@ -37,6 +37,7 @@ async fn start_mock_term_server() -> String {
                             zip: false,
                             cert: None,
                             proof: None,
+                            stops: false,
                         },
                     )
                     .await;
@@ -51,6 +52,7 @@ async fn start_mock_term_server() -> String {
                                         session: String::new(),
                                         kind: "term_list".into(),
                                         text: json!({ "terms": [] }).to_string(),
+                                        turn: None,
                                     },
                                 )
                                 .await;
@@ -63,6 +65,7 @@ async fn start_mock_term_server() -> String {
                                         session: String::new(),
                                         kind: "term_opened".into(),
                                         text: json!({ "id": id, "term": "t-r53", "session": "" }).to_string(),
+                                        turn: None,
                                     },
                                 )
                                 .await;
@@ -77,6 +80,7 @@ async fn start_mock_term_server() -> String {
                                             "data": base64::engine::general_purpose::STANDARD.encode(b"READY\r\n"),
                                         })
                                         .to_string(),
+                                        turn: None,
                                     },
                                 )
                                 .await;
@@ -107,9 +111,14 @@ async fn pty_subprocess_restores_termios_on_hup_term_quit_and_int() {
     let url = start_mock_term_server().await;
     let bin = env!("CARGO_BIN_EXE_c2ly-client");
 
-    let dir = std::env::temp_dir().join(format!("c2-r53-sig-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let dir_guard = DirGuard(std::env::temp_dir().join(format!("c2-r53-sig-{}", std::process::id())));
+    let dir = &dir_guard.0;
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
     let key_base = dir.join("comp.key");
     let cfg_path = dir.join("companion.json");
 
@@ -248,6 +257,4 @@ async fn pty_subprocess_restores_termios_on_hup_term_quit_and_int() {
         assert_eq!(after.c_oflag, before.c_oflag, "{name}: c_oflag not restored");
         assert_eq!(after.c_cflag, before.c_cflag, "{name}: c_cflag not restored");
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

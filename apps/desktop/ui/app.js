@@ -2,7 +2,24 @@
 // events; this page renders conversations and settings and sends requests back through
 // `invoke`. Choices that belong to this computer live in localStorage ("c2ly-prefs");
 // Claude Code's own settings, instructions and sign-in live on the server.
-const invoke = window.__TAURI__.core.invoke;
+const program = window.__TAURI__.core.invoke;
+const invoke = (cmd, args) => (cmd === "control" ? toServer(args.msg) : program(cmd, args));
+/** What only asks, and has nothing of anyone's in it. */
+const ASKS = new Set(["chat_list", "shop_get", "limit_resets", "account_get", "sub_get", "ticket_list", "agents_get", "term_list"]);
+const NOT_SAID = "the server has not said whose account this is yet, so nothing is sent; try again in a moment, or disconnect and connect again in the settings";
+/** All that goes to the server goes through here. Nothing of an employee's leaves before the
+ *  server has said on this very line that it is theirs (`lineKnown`): it waits for that word for a
+ *  moment, and does not go at all when it turns out to be another's. */
+async function toServer(msg) {
+  const asks = ASKS.has(msg.t) || (msg.t === "vault" && !!msg.ask && msg.ask.op === "get");
+  if (online && !lineKnown && !asks) {
+    const acct = acctTurn, known = await whenOnline(15000);
+    if (acct !== acctTurn) throw Object.assign(new Error("another account is in use now"), { refused: true });
+    if (!known && online) throw new Error(NOT_SAID);
+  }
+  if (!online) throw new Error("not connected to the server");
+  return program("control", { msg });
+}
 const listen = window.__TAURI__.event.listen;
 const E = (id) => document.getElementById(id);
 const el = (tag, cls, html) => { const d = document.createElement(tag); if (cls) d.className = cls; if (html != null) d.innerHTML = html; return d; };
@@ -109,6 +126,8 @@ function loadPrefs() {
   return p;
 }
 let prefs = loadPrefs();
+// (A test version kept the whole address of a proxy there, with who signs in to it.)
+if ("proxyOk" in prefs) { delete prefs.proxyOk; savePrefs(); }
 // C2 Cloud's own look (the website's) for whoever never chose one.
 // It follows the system's light and dark (light by day, dark at night where macOS
 // switches by itself); the title bar's sun and moon switch it at once.
@@ -119,21 +138,111 @@ if (!prefs.look) { prefs.look = "cloud"; prefs.theme = "system"; savePrefs(); }
   if (c && c.root && !prefs.folders.includes(c.root)) prefs.folders.unshift(c.root);
   if (!prefs.lastFolder && !prefs.noFolder && prefs.folders.length) prefs.lastFolder = prefs.folders[0];
 })();
-function savePrefs() { try { localStorage.setItem("c2ly-prefs", JSON.stringify(prefs)); } catch {} }
+const prefsStored = () => { try { return JSON.parse(localStorage.getItem("c2ly-prefs")) || {}; } catch { return {}; } };
+function savePrefs(p = prefs) {
+  const put = (x) => { try { localStorage.setItem("c2ly-prefs", JSON.stringify(x)); return true; } catch { return false; } };
+  // (`histTo` only saves asking the server again: nothing else goes unsaved for want of its room.)
+  if (!put(p) && !(p.histTo && put({ ...p, histTo: undefined }))) return false;
+  if (typeof histStored === "function") histStored();
+  return true;
+}
 const activeConn = () => prefs.connections.find((c) => c.id === prefs.active) || prefs.connections[0];
 
-// The theme color, chosen by the owner (none: the theme's own). The text on it is black
-// or white, whichever reads better; the soft tint and the selection follow from it.
+// Whose a connection is. It signs in with a key of its own (its profile) to one server: a new
+// invite gives it another key, and with it maybe another employee. The employee each of them
+// turned out to be is remembered with the connection (`c.me`, by key and server), for what this
+// computer keeps to be found while the server is out of reach.
+const idKey = (c) => (c.profile || "") + "|" + (c.url || "");
+const knownMe = (c) => (c && c.me && c.me[idKey(c)]) || "";
+const whoNow = () => prefs.active + "\n" + idKey(activeConn());
+/** Under whose name things are kept: the employee's, once the server has named them for this key
+ *  and address; before that, whoever will sign in with these. */
+const ownerAt = (c, key) => (c.me || {})[key] || "?" + key;
+const ownerOf = (c) => ownerAt(c, idKey(c));
+// (Kept by the connection's name alone before.)
+if (prefs.me) {
+  for (const c of prefs.connections) if (prefs.me[c.id] && !c.invite && !c.pending && c.prevProfile === undefined) c.me = { [idKey(c)]: prefs.me[c.id] };
+  delete prefs.me; savePrefs();
+}
+/** Whose the conversation on the screen, the lists and the box are: a connection's, with a key. */
+let shownWho = whoNow(), shownOwner = ownerOf(activeConn());
+const connKey = () => shownOwner;
+/** What is kept under one name is the other's from now on: the same employee, whom the server has
+ *  now named, or who has a new number. */
+function ownerIs(from, to) {
+  if (!from || from === to) return;
+  const named = (box) => (box && box.endsWith(" " + from) ? box.slice(0, -from.length) + to : box);
+  for (const all of [unacked, sentLog]) for (const u of all.values()) { if (u.conn === from) u.conn = to; u.box = named(u.box); }
+  for (const s of sending.values()) s.draft = named(s.draft);
+  for (const g of prefs.localGone || []) if (g.conn === from) g.conn = to;
+  if (typeof deleting !== "undefined") for (const d of deleting) if (d.conn === from) d.conn = to;
+  if (typeof histMoved === "function") { histMoved(from, to); shellMoved(named); }
+  if (typeof planBy !== "undefined") for (const k of Object.keys(planBy)) if (named(k) !== k) { planBy[named(k)] = planBy[k]; delete planBy[k]; }
+  for (const box of [...goneBoxes]) if (named(box) !== box) { goneBoxes.delete(box); goneBoxes.add(named(box)); }
+  if (shownOwner === from) shownOwner = to;
+  // (Before it was known whose it is: written since; a former number's words are the older ones.)
+  renameBoxes([...new Set([...Object.keys(drafts), ...Object.keys(draftEdits), ...kept.map((x) => x.box), draftFor || ""])].map((box) => [box, named(box)]), from.startsWith("?"));
+}
+/** This connection has become another employee's, and the next start has to know, also when there
+ *  is no room for the settings: then those stored name nobody for it any more. Whose it was is said
+ *  in place of that (`ex`, which is shorter, so there is room for it), while what was kept before
+ *  there were names still has to be given to them. */
+function ownerStored(c) {
+  if (savePrefs()) return;
+  const d = prefsStored(), x = (d.connections || []).find((o) => o.id === c.id);
+  if (!x) return;
+  const was = d.me && d.me[x.id] ? [d.me[x.id]] : [...new Set(Object.values(x.me || {}))];
+  if (!d.byOwner && was.length === 1) x.ex = was[0];
+  delete x.me; if (d.me) { delete d.me[x.id]; if (!Object.keys(d.me).length) delete d.me; }
+  if (!savePrefs(d)) { delete x.ex; savePrefs(d); } // (nobody's, rather than still theirs)
+}
+/** The page finds a line that is in use already. What it was begun with is written down since then;
+ *  else (another front end of the window's) it can only be what the settings say. The settings may
+ *  have been changed under it, and the page was drawn by them: it is the line's employee's now. */
+function lineGoesOn() {
+  if (!prefs.lineOf) prefs.lineOf = { id: activeConn().id, key: idKey(activeConn()) };
+  const key = lineKey();
+  if (key && shownOwner !== ownerAt(activeConn(), key)) useAccount(prefs.active, key);
+}
+/** The key and address the line in use was begun with: the settings may be changed since. */
+const lineKey = () => (prefs.lineOf && prefs.lineOf.id === activeConn().id ? prefs.lineOf.key : "");
+/** The same server at another address: the same employee, and what is on its way to it as well. */
+function readdress(c, url, pin) {
+  const was = idKey(c), me = knownMe(c), owner = ownerOf(c), shown = c === activeConn() && shownWho === whoNow();
+  c.url = url; if (pin !== undefined) c.pin = pin;
+  const now = idKey(c); if (now === was) return;
+  if (me) { delete c.me[was]; c.me[now] = me; }
+  if (prefs.lineOf && prefs.lineOf.id === c.id && prefs.lineOf.key === was) prefs.lineOf.key = now;
+  if (shown) shownWho = whoNow();
+  ownerIs(owner, ownerOf(c));
+}
+
+// The theme color, chosen by the owner (none: the theme's own). It is written with as well as
+// filled with, so it is made darker by day and lighter at night until it reads on every ground;
+// the text on it is black or white, whichever reads better.
 const ACCENTS = ["#e5702a", "#2563eb", "#7c3aed", "#0d9488", "#16a34a", "#db2777", "#dc2626", "#64748b"];
+const rgbOf = (c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16));
+function lumOf(c) {
+  const [r, g, b] = rgbOf(c).map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+const contrastOf = (a, b) => { const [x, y] = [lumOf(a), lumOf(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+/** The chosen color as it can be read by day or at night: the hardest ground is the chosen row by day, one's own message at night. */
+function readable(c, day) {
+  const p = paletteNow(), ground = day ? (p ? p.sel : "#ebebeb") : p ? p.userbg : "#2e2e2e", to = day ? 0 : 255;
+  for (let k = 0; k <= 20; k++) {
+    const mixed = "#" + rgbOf(c).map((v) => Math.round(v + (to - v) * k / 20).toString(16).padStart(2, "0")).join("");
+    if (contrastOf(mixed, ground) >= 4.5) return mixed;
+  }
+  return day ? "#000000" : "#ffffff";
+}
 function applyAccent() {
-  const r = document.documentElement.style, c = /^#[0-9a-f]{6}$/i.test(prefs.accent || "") ? prefs.accent : "";
-  for (const k of ["--accent", "--accentfg", "--accentsoft"]) r.removeProperty(k);
-  if (!c) return;
-  const [R, G, B] = [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
-  const lum = 0.2126 * R + 0.7152 * G + 0.0722 * B;
+  const r = document.documentElement.style, own = /^#[0-9a-f]{6}$/i.test(prefs.accent || "") ? prefs.accent : "";
+  applyPalette(); // its own accent, or the page's
+  if (!own) return;
+  const c = readable(own, isDay());
   r.setProperty("--accent", c);
-  r.setProperty("--accentfg", lum > 0.4 ? "#1b1a18" : "#ffffff");
-  r.setProperty("--accentsoft", c + "1f");
+  r.setProperty("--accentfg", contrastOf(c, "#1b1a18") > contrastOf(c, "#ffffff") ? "#1b1a18" : "#ffffff");
 }
 // Glass (after Pi Studio): on macOS the window lets the desktop show through, blurred by
 // the system; the page's own surfaces go translucent by as much as the owner chose.
@@ -179,7 +288,7 @@ function drawDay() {
     b.title = t(day ? "theme.toNight" : "theme.toDay");
   }
 }
-darkSystem?.addEventListener?.("change", () => { if (prefs.theme === "system") drawDay(); });
+darkSystem?.addEventListener?.("change", () => { if (prefs.theme === "system") { drawDay(); applyAccent(); } });
 document.getElementById("daybtn")?.addEventListener("click", () => {
   prefs.theme = isDay() ? "dark" : "light"; savePrefs(); applyLook();
   if (typeof settingsOpen !== "undefined" && settingsOpen) renderSettings();
@@ -228,19 +337,22 @@ function setStatus(state) {
   const dot = E("dot"), label = E("statelabel");
   const map = { online: ["ok", "app.online"], connecting: ["warn", "app.connecting"], offline: ["warn", "app.reconnecting"],
                 error: ["err", "app.error"], paused: ["", "app.paused"], stopped: ["", "app.stopped"] };
-  const [cls, key] = map[state] || ["", "app.offline"];
+  const waits = proxyWait && (state === "error" || state === "connecting");
+  const [cls, key] = waits ? ["warn", "app.proxyWait"] : map[state] || ["", "app.offline"];
   dot.className = "dot" + (cls ? " " + cls : "");
   label.dataset.i18n = key; label.textContent = t(key);
-  label.title = state === "error" ? connWhy : "";
+  label.title = state === "error" || waits ? connWhy : "";
   // Once connected, the empty start page becomes the greeting of a new conversation.
   try { if (state === "online" && !current && msgs.querySelector(".empty") && !msgs.querySelector(".empty h2")) resetChat("chat.newEmpty"); } catch {}
   const wasOnline = online;
   online = state === "online";
+  leadOffline();
   if (online) {
     everOnline = true;
     invoke("control", { msg: { t: "chat_list" } }).catch(() => {});
     invoke("control", { msg: { t: "shop_get" } }).catch(() => {}); // plans, for the sidebar's renew link
     invoke("control", { msg: { t: "limit_resets" } }).catch(() => {}); // free resets Anthropic granted
+    if (typeof vaultOnline === "function") vaultOnline(); // whether their files are encrypted, and locked
     if (typeof billingOnline === "function") billingOnline(); // the subscription and support tickets
     if (todayKey() !== storeGet("loginCheckDay") || !askedModelNames) { askedModelNames = true; storeSet("loginCheckDay", todayKey()); invoke("control", { msg: { t: "account_get" } }).catch(() => {}); } // the sign-in's end, once a day
     // This computer's own copy of the conversations, once a folder is chosen in the
@@ -257,6 +369,10 @@ function setStatus(state) {
 // being typed in: a link that keeps failing (a wrong proxy) redrew the page on every
 // retry and wiped what was typed, so the bad value could never be removed.
 var proxyFails = 0; // failures through the proxy in a row (the status handler)
+var proxyGiven = null; // the proxy the settings named when this link was begun
+var proxyVia = ""; // the one the link just opened goes through, by its address; none: straight
+var proxyWait = false; // waiting for one that worked before
+listen("c2ly-proxy", (e) => { proxyVia = String(e.payload || ""); });
 var settingsStale = false; // var: a status may arrive before this line has run
 function typingInSettings() {
   const a = document.activeElement, pane = document.getElementById("spane");
@@ -301,20 +417,40 @@ function parseInvite(text) {
     return v && typeof v.u === "string" && typeof v.c === "string" && /^wss?:\/\//.test(v.u) ? v : false;
   } catch { return false; }
 }
+// The connection in use, as it was started: the settings may say another by now. And the one a
+// terminal's pairing code was asked for on.
+let lineAt = null, pairAt = null;
 async function connect() {
   const c = activeConn();
+  // Nobody has signed in here yet: what is in the box is written by the one who is about to.
+  if (shownWho !== whoNow() && !joined(c) && shownWho.startsWith(c.id + "\n") && connKey().startsWith("?")) { ownerIs(connKey(), ownerOf(c)); shownWho = whoNow(); }
+  // The screen stays only while it is surely the same employee's. A new invite, another key or
+  // another server may bring someone else, who must not see what the former one had open.
+  if (typeof useAccount === "function" && (shownWho !== whoNow() || (c.invite && joined(c)))) {
+    const tab = settingsOpen ? currentTab : null;
+    if (c.invite && c.me) delete c.me[idKey(c)];
+    useAccount(prefs.active);
+    if (tab) openSettings(tab);
+  }
   lastUsage = null; drawQuota(); // the figures come again for this connection's account
   if (!c.url || c.url === "wss://") { line(t("conn.needInvite")); if (settingsOpen) renderSettings(); return; }
+  const lineWas = prefs.lineOf;
   try {
     // Joining with a seat card: the name the new employee goes by goes with it.
     if (c.invite && typeof isCardKey === "function" && isCardKey(c.invite)) await invoke("set_member_name", { name: c.joinName || "" }).catch(() => {});
-    await invoke("start", { url: c.url.trim(), invite: c.invite || "", root: (c.root || "").trim(), pin: (c.pin || "").trim(), wait: Number(prefs.wait) || 15, profile: c.profile || "", alt: c.alt || (c.url === HOME_SERVER.u ? HOME_SERVER.a : ""), proxy: (prefs.proxy || "").trim() });
-    running = true; paused = false; prefs.connected = true;
+    const at = { url: c.url.trim(), pin: (c.pin || "").trim(), alt: c.alt || (c.url === HOME_SERVER.u ? HOME_SERVER.a : "") };
+    proxyGiven = (prefs.proxy || "").trim(); proxyVia = "";
+    prefs.lineOf = { id: c.id, key: idKey(c) };
+    const startedAt = await invoke("start", { url: at.url, invite: c.invite || "", root: (c.root || "").trim(), pin: at.pin, wait: Number(prefs.wait) || 15, profile: c.profile || "", alt: at.alt, proxy: proxyGiven });
+    lineAt = { ...at, now: at.url }; running = true; paused = false; prefs.connected = true;
+    if (startedAt) c.startedAt = startedAt;
+    syncFolders(); // its own folder is there from the first start on
+    if (typeof panelSync === "function") panelSync(); // works in another folder: at once, before any list has come
     if (c.invite) c.pending = c.invite;
     delete c.invite; delete c.inviteText; savePrefs();
   } catch (err) {
     line("start: " + err);
-    if (/already running/.test(String(err))) running = true; // so Disconnect is offered
+    if (/already running/.test(String(err))) { running = true; prefs.lineOf = lineWas || prefs.lineOf; } // so Disconnect is offered
   }
   if (settingsOpen) renderSettingsSoft();
 }
@@ -329,7 +465,7 @@ function whyText(detail) {
 async function disconnect() {
   prefs.connected = false; savePrefs();
   try { await invoke("stop"); } catch {}
-  running = false; setStatus("stopped");
+  lineAt = null; running = false; setStatus("stopped");
 }
 listen("c2ly-log", (e) => line(String(e.payload)));
 // Why the server refused an invite, in the owner's words (the server says which).
@@ -369,25 +505,37 @@ listen("c2ly-status", (e) => {
   if (state === "error" && c.prevUrl && /could not be reached|reach the server|timed out|refused|reset|dns|resolve/i.test(detail || "")) {
     c.newFails = (c.newFails || 0) + 1;
     if (c.newFails >= 3) {
-      c.url = c.prevUrl; c.pin = c.prevPin || c.pin; delete c.prevUrl; delete c.prevPin; delete c.newFails; savePrefs();
+      readdress(c, c.prevUrl, c.prevPin || c.pin); delete c.prevUrl; delete c.prevPin; delete c.newFails; savePrefs();
       disconnect().then(connect);
       return;
     }
     savePrefs();
   }
   if (state === "online") {
-    resendUnacked(); if (typeof termReattach === "function") termReattach(); setTimeout(wakeOnlineWaiters, 0);
+    lineKnown = false; if (typeof cardsNewLine === "function") cardsNewLine();
     connWhy = "";
-    if (!c.joined) { c.joined = true; savePrefs(); justJoined = true; send({ t: "account_get" }); }
+    if (!c.joined) { c.joined = true; savePrefs(); justJoined = true; askedModelNames = false; } // (`setStatus` asks for the account)
   }
   if (state === "error") connWhy = whyText(detail);
   // A proxy that does not work (wrong address, port, account, or the proxy down): the
   // link retried through it forever. After three failures in a row, stop, say so and
-  // open the connection settings, where the proxy is corrected or emptied.
-  if (state === "online") proxyFails = 0;
+  // open the connection settings, where the proxy is corrected or emptied. The very one a link
+  // went through before (`proxyAt`: its host and port, nothing of who signs in to it) is only
+  // down for now (a proxy program that starts later or starts again): the link goes on trying,
+  // and that is said beside the state. Not when it refuses outright (an account, a rule), nor
+  // when it is not known which proxy it was.
+  proxyWait = proxyWait && (state === "error" || state === "connecting");
+  if (state === "online") {
+    proxyFails = 0;
+    // (The settings may have been changed since this link was begun: they are not what worked.)
+    if (proxyVia && proxyGiven === (prefs.proxy || "").trim() && prefs.proxyAt !== proxyVia) { prefs.proxyAt = proxyVia; savePrefs(); }
+  }
+  if (state === "error") proxyWait = false;
   if (state === "error" && /the proxy|proxy's port/.test(detail || "") && running) {
-    proxyFails += 1;
-    connWhy = t("conn.proxyBad");
+    const at = [...detail.matchAll(/the proxy (\S+) (?:could not be reached|closed the connection|refused the connection)/g)].map((m) => m[1]);
+    const down = proxyWait = at.length > 0 && at.every((x) => x === prefs.proxyAt) && !/proxy's port|refused the connection:\s+\S+\s+4(?!08|29)\d\d/.test(detail);
+    proxyFails = down ? 0 : proxyFails + 1;
+    connWhy = t(down ? "conn.proxyDown" : "conn.proxyBad");
     if (proxyFails >= 3) {
       proxyFails = 0;
       disconnect();
@@ -459,6 +607,7 @@ listen("c2ly-status", (e) => {
 // The employee this connection signs in as, by the name the console gave them: that is
 // the account's name in the switcher, not whatever was typed when it was added.
 listen("c2ly-member", (e) => {
+  if (!running) return; // (of a link that is over: maybe another account's)
   let v; try { v = JSON.parse(String(e.payload)); } catch { return; }
   const c = activeConn();
   if (!v.name || c.name === v.name) return;
@@ -471,19 +620,42 @@ listen("c2ly-member", (e) => {
 
 // The server's public address: an app that reached it some other way (an old address
 // that forwards here) moves to it from the next connection.
+/** Another address typed in: the second way in was the former server's (kept, should that be
+ *  typed again), and so was the address to go back to. */
+function addressTyped(c, url) {
+  const old = (c.url || "").trim(), was = c.altWas;
+  if (url === old) return;
+  if (c.alt) c.altWas = { url: old, alt: c.alt };
+  c.alt = was?.url === url ? was.alt : "";
+  c.url = url; delete c.prevUrl; delete c.prevPin; delete c.newFails;
+}
+/** One line of the connection's settings. */
+function connField(c, box, label, ph, prop) {
+  const l = el("label"); l.textContent = t(label);
+  const i = el("input"); i.type = "text"; i.value = c[prop] || ""; if (ph) i.placeholder = t(ph); i.spellcheck = false;
+  i.addEventListener("change", () => { const v = i.value.trim(); if (prop === "url") addressTyped(c, v); c[prop] = v; savePrefs(); syncFolders(); drawFolder(); });
+  box.append(l, i);
+}
 listen("c2ly-endpoint", (e) => {
+  if (!running) return;
   let v; try { v = JSON.parse(String(e.payload)); } catch { return; }
   const c = activeConn();
   if (!v.url || !/^wss?:\/\//.test(v.url)) return;
+  const alt = typeof v.alt === "string" && /^wss:\/\//.test(v.alt);
+  if (lineAt) {
+    if (alt) lineAt.alt = v.alt;
+    // Another address was typed in meanwhile: what this server says of itself is not that one's.
+    if (c.url.trim() !== lineAt.now) return;
+    lineAt.now = v.url;
+  }
   // The second way in (443) the server says it has: kept for the next connection.
-  if (typeof v.alt === "string" && /^wss:\/\//.test(v.alt) && c.alt !== v.alt) { c.alt = v.alt; savePrefs(); }
+  if (alt && c.alt !== v.alt) { c.alt = v.alt; savePrefs(); }
   if (c.url === v.url) return;
   line(t("conn.moved"));
   // The old address is kept until the new one has worked once (see c2ly-status): a
   // wrong one would otherwise leave the app unable to come back.
   if (!c.prevUrl) { c.prevUrl = c.url; c.prevPin = c.pin; c.newFails = 0; }
-  c.url = v.url;
-  if (v.pin) c.pin = v.pin;
+  readdress(c, v.url, v.pin || undefined);
   savePrefs();
 });
 
@@ -541,7 +713,13 @@ function chime(failed) {
 }
 
 // ---- consent questions ----------------------------------------------------------------
-listen("c2ly-consent", (e) => {
+// The cards on show by question, so one whose call is over can be taken away.
+const askCards = new Map();
+function askGone(e) {
+  const off = askCards.get(e.payload.id);
+  if (off) off();
+}
+function askCard(e) {
   const q = e.payload;
   const desk = String(q.tool || "").startsWith("desktop_");
   const what = t(q.tool === "exec" ? "ask.exec" : desk ? "ask.desktop" : "ask.write");
@@ -562,13 +740,16 @@ listen("c2ly-consent", (e) => {
     yes.remove(); no.remove();
     card.querySelector(".left").textContent = t("ask.inWindow");
     E("asks").appendChild(card);
-    setTimeout(() => card.remove(), 120000);
+    askCards.set(q.id, () => { askCards.delete(q.id); card.remove(); });
+    setTimeout(() => askGone(e), 120000);
     return;
   }
   let left = 120;
   const tick = setInterval(() => { left -= 1; card.querySelector(".left").textContent = t("ask.left", { s: left }); if (left <= 0) done(false); }, 1000);
+  const off = () => { askCards.delete(q.id); clearInterval(tick); card.remove(); };
+  askCards.set(q.id, off);
   const done = (allow, minutes) => {
-    clearInterval(tick); card.remove();
+    off();
     invoke("consent_reply", { id: q.id, allow, minutes: minutes || null }).catch(() => {});
     line(t(allow ? "ask.allowed" : "ask.denied", { tool: q.tool, s: q.summary }));
   };
@@ -577,7 +758,9 @@ listen("c2ly-consent", (e) => {
   no.addEventListener("click", () => done(false));
   E("asks").appendChild(card);
   notify("approval", t("ntf.approvalBody", { what }));
-});
+}
+listen("c2ly-consent", askCard);
+listen("c2ly-consent-gone", askGone);
 
 // ---- Claude at the controls ------------------------------------------------------------
 // While Claude uses the mouse and keyboard, a bar says so with a button that takes them
@@ -609,7 +792,7 @@ listen("c2ly-desktop", (e) => {
 // use (no conversation working, nothing typed) after a short countdown that can be
 // cancelled. The app downloads it, checks it against the signed manifest, swaps itself
 // and starts again.
-let updTimer = null;
+let updTimer = null, updOf = "";
 async function applyUpdate() {
   clearInterval(updTimer); updTimer = null; E("updlater").hidden = true;
   E("updnow").disabled = true; E("updres").className = "hint"; E("updres").textContent = t("upd.working");
@@ -621,7 +804,17 @@ listen("c2ly-update", (e) => {
   E("updtitle").textContent = t("upd.ready", { v: u.version, cur: u.current });
   E("updnotes").textContent = u.notes || "";
   E("update").classList.add("show");
-  if (!u.artifact) { E("updnow").hidden = true; E("updres").textContent = t("upd.none", { p: u.platform }); return; }
+  // (Said again as a release is completed: there may be one for this computer only later, or none any more.)
+  E("updnow").hidden = !u.artifact;
+  if (!u.artifact) {
+    clearInterval(updTimer); updTimer = null; E("updlater").hidden = true;
+    E("updres").textContent = t("upd.none", { p: u.platform }); return;
+  }
+  // (Another version than the one counted down to: its notice is read first too.)
+  const of = u.version + " " + JSON.stringify(u.artifact);
+  if (updTimer && of !== updOf) { clearInterval(updTimer); updTimer = null; E("updlater").hidden = true; }
+  updOf = of;
+  if (!updTimer && !E("updnow").disabled) E("updres").textContent = "";
   const busy = appBusy();
   if (prefs.autoUpdate && !busy && !updTimer) {
     let left = 30;
@@ -668,7 +861,7 @@ function validityLine(u) {
   const key = e <= now ? "card.expired" : e - now < 7 * 86400 ? "card.soon" : "card.until";
   // What is left: days, then (under two days) hours and minutes.
   const s = e - now;
-  const left = s <= 0 ? "" : " · " + (s >= 2 * 86400 ? t("card.leftd", { n: Math.floor(s / 86400) }) : t("card.lefthm", { h: Math.floor(s / 3600), m: Math.floor((s % 3600) / 60) }));
+  const left = s <= 0 ? "" : " · " + (s >= 2 * 86400 ? t("card.leftd", { n: Math.round(s / 86400) }) : t("card.lefthm", { h: Math.floor(s / 3600), m: Math.floor((s % 3600) / 60) }));
   // Renewing (Settings → Subscription), near and after the end; the shop link as before.
   const renew = (cloudOn() && e - now < 7 * 86400) ? ` <a href='#' class='sublink'>${escHtml(t("sub.renew"))}</a>` : (shop && shop.plans.length ? ` <a href='#' class='shoplink'>${escHtml(t("shop.renew"))}</a>` : "");
   // Points: one becomes the next month, only once this one has ended.
@@ -728,35 +921,39 @@ function maybeBackup(force) {
 setInterval(() => maybeBackup(false), 30 * 60 * 1000);
 function onBackupChunk(text) {
   let c; try { c = JSON.parse(text); } catch { return; }
-  const dir = prefs.backupDir;
+  const dir = prefs.backupDir, turn = acctTurn;
   lb.chain = lb.chain.then(() => invoke("backup_append", { dir, name: c.name, data: c.data, first: c.seq === 0 }))
-    .then(() => c.last ? invoke("backup_finish", { dir, name: c.name }).then((size) => backupDone(c.name, size)) : null)
-    .catch((e) => { lb.busy = false; lb.error = String(e); invoke("backup_remove", { dir, name: c.name, part: true }).catch(() => {}); if (settingsOpen && currentTab === "backup") renderSettings(); });
+    .then(() => c.last ? invoke("backup_finish", { dir, name: c.name }).then((size) => backupDone(c.name, size, turn)) : null)
+    .catch((e) => { if (turn === acctTurn) { lb.busy = false; lb.error = String(e); } invoke("backup_remove", { dir, name: c.name, part: true }).catch(() => {}); if (settingsOpen && currentTab === "backup") renderSettings(); });
 }
-async function backupDone(name, size) {
-  lb.busy = false; prefs.backupDay = today(); savePrefs();
+/** `turn`: the account it is of (another may be in use by the time it is written). */
+async function backupDone(name, size, turn = acctTurn) {
+  if (turn === acctTurn) { lb.busy = false; prefs.backupDay = today(); savePrefs(); }
   if (name) {
     // Only the newest ones stay, as many as the owner chose (at least one).
     const keep = Math.max(1, Math.min(30, +prefs.backupKeep || 7));
     const all = await invoke("backup_list", { dir: prefs.backupDir }).catch(() => []);
     for (const b of all.slice(keep)) await invoke("backup_remove", { dir: prefs.backupDir, name: b.name, part: false }).catch(() => {});
-    invoke("control", { msg: { t: "local_backup_done", name, size } }).catch(() => {});
+    if (turn === acctTurn) invoke("control", { msg: { t: "local_backup_done", name, size } }).catch(() => {});
   }
   if (settingsOpen && currentTab === "backup") renderSettings();
 }
 async function restoreBackup(name) {
+  const turn = acctTurn, left = () => turn !== acctTurn; // into the account it was asked for in
   if (await dialog(t("lb.restoreTitle"), el("div", "", escHtml(t("lb.restoreBody"))), [[t("sw.cancel"), "", false], [t("lb.restore"), "primary", true]]) !== true) return;
+  if (left()) return;
   lb.restoring = true; lb.error = ""; renderSettings();
   const id = "r" + Date.now().toString(36);
   try {
     let offset = 0, seq = 0;
     for (;;) {
       const [data, last] = await invoke("backup_read", { dir: prefs.backupDir, name, offset, len: 512 * 1024 });
+      if (left()) return;
       await invoke("control", { msg: { t: "local_restore_chunk", id, seq, data, last } });
       if (last) break;
       offset += 512 * 1024; seq++;
     }
-  } catch (e) { lb.restoring = false; lb.error = serverText(String(e)); renderSettings(); }
+  } catch (e) { if (left()) return; lb.restoring = false; lb.error = serverText(String(e)); renderSettings(); }
 }
 function onRestoreDone(text) {
   lb.restoring = false;
@@ -781,18 +978,21 @@ window.addEventListener("focus", async () => {
 const im = { busy: false, note: "" };
 async function importMine() {
   if (im.busy) return;
+  const turn = acctTurn, left = () => turn !== acctTurn; // into the account it was asked for in
   const paths = await invoke("pick_files").catch(() => []);
   const path = paths && paths[0];
   if (!path) return;
   const st = await invoke("file_stat", { path }).catch(() => null);
   if (!st || !/\.(tgz|gz)$/i.test(st.name)) { im.note = t("im.notExport"); renderSettings(); return; }
   if (await dialog(t("im.askTitle"), el("div", "", escHtml(t("im.askBody", { f: st.name }))), [[t("sw.cancel"), "", false], [t("im.go"), "primary", true]]) !== true) return;
+  if (left()) return;
   Object.assign(im, { busy: true, note: t("im.sending", { p: 0 }) }); renderSettings();
   const id = "i" + Date.now().toString(36);
   const part = 512 * 1024;
   try {
     for (let offset = 0, seq = 0; ; offset += part, seq++) {
       const data = await invoke("file_read", { path, offset, len: part });
+      if (left()) return;
       const last = offset + part >= st.size;
       await new Promise((resolve, reject) => {
         // An answer that does not come (the link dropped) ends the import, said; the
@@ -805,7 +1005,8 @@ async function importMine() {
       im.note = t("im.sending", { p: Math.min(99, Math.round(100 * (offset + part) / st.size)) });
       if (settingsOpen && currentTab === "backup") renderSettings();
     }
-  } catch (e) { Object.assign(im, { busy: false, note: t("im.failed", { e: serverText(String(e && e.message || e)) }) }); }
+  } catch (e) { if (left()) return; Object.assign(im, { busy: false, note: t("im.failed", { e: serverText(String(e && e.message || e)) }) }); }
+  if (left()) return;
   imWait = null;
   if (settingsOpen && currentTab === "backup") renderSettings();
 }
@@ -846,10 +1047,11 @@ function onExportChunk(text) {
     .then(() => c.seq === 0 ? invoke("download_begin", { id, name: c.name }) : null)
     .then(() => invoke("download_write", { id, data: c.data }))
     .then(() => c.last ? invoke("download_end", { id, ok: true }).then((path) => {
+      if (ex.id !== id) return; // (another account is in use now)
       Object.assign(ex, { busy: false, path, id: "" });
       if (settingsOpen && currentTab === "backup") renderSettings();
     }) : null)
-    .catch(mineExportFailed);
+    .catch((e) => { if (ex.id === id) mineExportFailed(e); });
 }
 function backupTab(p) {
   if (typeof localSection === "function") localSection(p);
@@ -1009,8 +1211,35 @@ function quotaAlerts(who, rows, when) {
 }
 // A window may pass its reset while nothing new comes in: look again every minute.
 setInterval(() => { if (lastUsage) drawQuota(); }, 60_000);
+/** Whose the line is by what the server has just said on it: "same" (as before, or the first word
+ *  of it), "other", or "" while that is not known. */
+function whoseLine(u) {
+  const key = lineKey(); if (!key) return "";
+  // (C2 Cloud names the employee, unless it could not look them up; another server never does.)
+  if (!u.me) return u.cloud ? "" : "same";
+  const was = (activeConn().me || {})[key];
+  return !was || was === u.me || (u.former || []).includes(was) ? "same" : "other";
+}
+/** The server has someone else behind this key now (the computer was given to another employee):
+ *  nothing of the former one stays, and all is asked again. */
+function someoneElse(u) {
+  const c = activeConn();
+  c.me = { ...c.me, [lineKey()]: u.me };
+  useAccount(prefs.active); ownerStored(c);
+  disconnect().then(connect);
+}
 listen("c2ly-usage", (e) => {
-  lastUsage = JSON.parse(String(e.payload));
+  if (!running) return; // a late word of a link that is over, maybe another employee's
+  const u = JSON.parse(String(e.payload)), whose = whoseLine(u);
+  if (whose === "other") { someoneElse(u); return; }
+  // The page was still another's than the line is (see `lineGoesOn`): put away before anything goes.
+  if (whose && ![u.me, "?" + lineKey(), ownerAt(activeConn(), lineKey()), ...(u.former || [])].includes(shownOwner)) {
+    useAccount(prefs.active, lineKey()); invoke("control", { msg: { t: "chat_list" } }).catch(() => {});
+  }
+  lastUsage = u;
+  if (typeof noteAccount === "function") noteAccount();
+  // From here on it is known whose line this is: what waited for it goes.
+  if (online && !lineKnown && whose) { lineKnown = true; resendUnacked(); wakeOnlineWaiters(); readDue(); reportTitles(); tellGone(); if (typeof termReattach === "function") termReattach(); }
   if (typeof localSync === "function") localSync();
   E("attachbtn").title = t(convCloud() ? "up.add" : "attach.add");
   drawPlaceChip();
@@ -1034,13 +1263,16 @@ function remindExpiry(u) {
   const today = new Date().toDateString();
   try { if (localStorage.getItem(key) === today) return; localStorage.setItem(key, today); } catch { return; }
   const when = new Date(e * 1000).toLocaleString(locale(), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-  const text = t("exp.remind", { t: when, n: Math.max(1, Math.ceil((e - now) / 86400)) });
+  const text = t("exp.remind", { t: when, n: Math.max(1, Math.round((e - now) / 86400)) }); // rounded as in expiryLine: the two are seen together
   if (!document.hasFocus()) invoke("notify", { title: "C2 Cloud", body: text, sound: false }).catch(() => {});
   dialog(text, null, [[t("exp.later"), "ghost", false], [t("sub.renew"), "primary", true]]).then((go) => { if (go) openSettings("subscription"); });
 }
 
 // ---- conversations ----------------------------------------------------------------
 let current = null, wantNew = false, sessions = [];
+let newFor = null; // the id of the message whose new conversation is waited for (wantNew)
+let newKnown = false; // whether the server it went to says which message a new conversation is for
+const madeFor = new Map(); // a new conversation, and the id of the message it was made for
 let turn = null; // the turn being drawn: {group, streaming, thinking, lastTool, steps, stats}
 let convStats = { turns: 0, steps: 0, tokens: 0, cost: 0 };
 // The conversation's context (the latest request's whole prompt) next to the composer:
@@ -1049,9 +1281,9 @@ const CTX_WARN = 80_000, CTX_HIGH = 130_000;
 function drawContext(n) {
   const c = E("ctxchip"); if (!c) return;
   c.hidden = !n; if (!n) return;
-  // Short, as Pi Studio's line: what went up and down, and how full the context is.
+  // Short: what went up and down, and how large the context is.
   const io = convStats.up || convStats.down ? "↑" + tk(convStats.up || 0) + " ↓" + tk(convStats.down || 0) + " · " : "";
-  c.textContent = io + "ctx " + ctxPct(n) + "% / " + tk(ctxWindow(n));
+  c.textContent = io + "ctx " + tk(n);
   c.className = "ctxchip" + (n >= CTX_HIGH ? " high" : n >= CTX_WARN ? " warn" : "");
   c.title = t("ctx.chip", { n: tk(n) }) + " — " + t(n >= CTX_HIGH ? "ctx.high" : n >= CTX_WARN ? "ctx.warn" : "ctx.ok");
   if (prefs.panel && typeof ptab !== "undefined" && ptab === "info") drawPanel();
@@ -1059,7 +1291,7 @@ function drawContext(n) {
 const msgs = E("msgs");
 
 function md(text) {
-  const parts = text.split(/```/);
+  const parts = linkCode(text.replace(/\u0002/g, "").split(/```/));
   return parts.map((part, i) => {
     if (i % 2) {
       const lang = (part.match(/^([\w+#-]*)\n/) || [])[1] || "";
@@ -1070,46 +1302,100 @@ function md(text) {
     return tables(part);
   }).join("");
 }
+// Whether the character there is written with a \ before it, as one that means nothing.
+const literal = (s, at) => { let n = 0; while (s[at - 1 - n] === "\\") n++; return n % 2 === 1; };
+// In a link, code is only how its text looks: the link says where it goes, also one written in a
+// way that is not drawn as a link here. Such code is marked (\u0002) before the text is taken
+// apart line by line: a link's text may go over several. When in doubt it leads nowhere.
+// (A reference, `[name]` with a `[name]: where` elsewhere: told by the code in the name alone, not
+// by comparing names, which would have to be read the same way in both places.)
+function linkCode(parts) {
+  const name = (c) => c.slice(1, -1).trim().toLowerCase(), defined = new Set();
+  // Every bracket that closes: with the code in it, from the outermost one it is in on (when none is
+  // open, from the paragraph's first), and what comes right after it. Read twice, as either may be
+  // meant: with \[ and \] as brackets like the others, and as plain characters.
+  const brackets = (p, each) => {
+    for (const plain of [false, true]) {
+      let codes = [], open = [], first = -1;
+      for (const m of p.matchAll(/`[^`\n]+`|\n[ \t\r]*(?=\n)|[[\]]/g)) {
+        const at = m.index, w = m[0];
+        if (w[0] === "`") codes.push([at, w]);
+        else if (w[0] === "\n") { codes = []; open = []; first = -1; }
+        else if (plain && literal(p, at)) continue;
+        else if (w === "[") { open.push(at); if (first < 0) first = at; }
+        else if (first >= 0) {
+          const from = open.length ? open[0] : first;
+          each(codes.filter(([c]) => c > from), p[at + 1] || "");
+          open.pop();
+        }
+      }
+    }
+  };
+  const texts = parts.filter((_, i) => !(i % 2));
+  for (const p of texts) brackets(p, (own, next) => { if (next === ":") for (const [, c] of own) defined.add(name(c)); });
+  return parts.map((p, i) => {
+    if (i % 2) return p;
+    const shown = new Set();
+    brackets(p, (own, next) => { for (const [c, w] of own) if (next === "(" || next === "[" || defined.has(name(w))) shown.add(c); });
+    return shown.size ? p.replace(/`[^`\n]+`/g, (c, at) => (shown.has(at) ? "`\u0002" + c.slice(1) : c)) : p;
+  });
+}
 // Inline marks: code first (nothing inside it is touched), then links, bold, italics.
 function inline(s) {
   const codes = [];
-  let h = escHtml(s).replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return "\u0000" + (codes.length - 1) + "\u0000"; });
-  h = h.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)'"<>]+)\)/g, (_, t, u) => `<a class='ext' href='#' data-href='${u}'>${t}</a>`)
-    .replace(/\[([^\]\n]+)\]\(((?:file:\/\/)?[^\s)'"<>]+)\)/g, (_, t, u) => fileLink(t, u))
+  let h = escHtml(s).replace(/[\u0000\u0001]/g, "").replace(/`([^`\n]+)`/g, (_, c) => {
+    const at = c[0] === "\u0002" ? "\u0001" : "\u0000"; // (in a link: linkCode)
+    codes.push(c.replace("\u0002", "")); return at + (codes.length - 1) + at;
+  }).replace(/\u0002/g, "");
+  // (`<a path with spaces>`, a title after it, brackets in it: the plain way of writing them.)
+  h = h.replace(/\]\([ \t]*(?:&lt;([^\n]*?)&gt;|((?:[^\s()]|\([^\s()]*\))+))(?:[ \t]+(?:&quot;[^\n]*?&quot;|&#39;[^\n]*?&#39;))?[ \t]*\)/g,
+      (_, a, b) => "](" + (a ?? b).replace(/[\s()]/g, (c) => ({ "(": "%28", ")": "%29" })[c] || "%20") + ")")
+    // (No bracket in its text, nor one written \[: which target is of which text is then not for
+    // this to say, and none of it is a link.)
+    .replace(/\[((?:[^[\]\\\n]|\\(?![[\]]))+)\]\((https?:\/\/[^\s)'"<>\u0000\u0001]+)\)/g, (all, t, u, at, of) => (literal(of, at) ? all : `<a class='ext' href='#' data-href='${u}'>${t}</a>`))
+    .replace(/\[((?:[^[\]\\\n]|\\(?![[\]]))+)\]\(((?:file:\/\/)?[^\s)'"<>\u0000\u0001]+)\)/g, (all, t, u, at, of) => (literal(of, at) ? all : fileLink(t, u)))
     .replace(/(^|[\s(（])(https?:\/\/(?:[^\s<>'"&)）]|&amp;)+[^\s<>'"&)）.,;:!?。，])/g, (_, b, u) => `${b}<a class='ext' href='#' data-href='${u}'>${u}</a>`)
     .replace(/~~([^~\n]+)~~/g, "<s>$1</s>")
     .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
     .replace(/(^|[^\w*])\*([^*\s][^*\n]*?)\*(?![\w*])/g, "$1<i>$2</i>");
-  return h.replace(/\u0000(\d+)\u0000/g, (_, n) => (isPath(codes[n]) ? `<code class='fp' data-rel='${codes[n]}'>` : "<code>") + codes[n] + "</code>");
+  return h.replace(/\u0001(\d+)\u0001/g, (_, n) => "<code>" + codes[n] + "</code>").replace(/\u0000(\d+)\u0000/g, (_, n) => (isPath(codes[n]) ? `<code class='fp' data-rel='${codes[n]}'>` : "<code>") + codes[n] + "</code>");
 }
 // A markdown link to a file (`[sorted.txt](/Users/me/app/sorted.txt)`, `file:///…` or a
 // path of the project): its name, opened like a path of the project when it is in the
 // shown folder; otherwise just its name, the whole path on hover.
 function fileLink(text, url) {
-  let p = url.replace(/^file:\/\//, "");
-  try { p = decodeURIComponent(p).replace(/['"<>]/g, ""); } catch {}
+  // Its name as it is, every character of it: another one may be another file.
+  let p = url.replace(/^file:\/\//, "").replace(/&(lt|gt|quot|#39|amp);/g, (_, c) => ({ lt: "<", gt: ">", quot: '"', "#39": "'", amp: "&" })[c]);
+  try { p = decodeURIComponent(p); } catch {}
+  if (/[\u0000-\u001f]/.test(p)) return `<span>${text}</span>`;
   if (/^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1);
-  const root = (typeof shownFolder === "function" ? shownFolder() : "").replace(/[\\/]+$/, "");
-  const norm = (x) => x.replace(/\\/g, "/");
-  let rel = "";
-  if (root && norm(p).startsWith(norm(root) + "/")) rel = norm(p).slice(norm(root).length + 1);
+  const root = (typeof filesRoot === "function" ? filesRoot() : "").replace(/[\\/]+$/, "");
+  // (Windows: the letter of the drive is written both ways.)
+  const norm = (x) => x.replace(/\\/g, "/").replace(/^[a-z]:/, (d) => d.toUpperCase());
+  let rel = "", of = "";
+  if (root && norm(p).startsWith(norm(root) + "/")) { rel = norm(p).slice(norm(root).length + 1); of = ` data-root='${escHtml(root)}'`; }
   else if (isPath(p)) rel = p;
-  if (rel && isPath(rel)) return `<code class='fp' data-rel='${rel}' title='${p}'>${text}</code>`;
-  return `<span title='${p}'>${text}</span>`;
+  if (rel && isPath(rel)) return `<code class='fp' data-rel='${rel}'${of} title='${escHtml(p)}'>${text}</code>`;
+  return `<span title='${escHtml(p)}'>${text}</span>`;
 }
 // The editors a file can open in; the owner's choice is prefs.editor (VS Code by default).
 const EDITORS = [["vscode", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"], ["jetbrains", "JetBrains"], ["system", ""]];
 const editorName = () => (EDITORS.find(([k]) => k === (prefs.editor || "vscode")) || EDITORS[0])[1] || t("ed.system");
-// Open a file of the shown folder in the owner's editor (at a line); says why not.
-function openInEditor(rel, line) {
+// Open a file of the shown folder in the owner's editor (at a line); says why not. `exact`: this
+// file and no other, not a name to look for in the tree.
+function openInEditor(rel, line, editor = prefs.editor || "vscode", root = filesRoot(), exact = false) {
   const m = String(rel).match(/^(.*?)(?::(\d+))?(?::\d+)?$/);
-  invoke("open_in_editor", { editor: prefs.editor || "vscode", root: shownFolder(), rel: m[1], line: line || (m[2] ? +m[2] : null) })
-    .catch((err) => add(el("div", "note err", escHtml(t("ed.failed", { e: editorName(), err: String(err) })))));
+  if (!root) { noFolderNote(); return; }
+  const e = editor === (prefs.editor || "vscode") ? editorName() : t("ed.system");
+  invoke("open_in_editor", { editor, root, rel: m[1], line: line || (m[2] ? +m[2] : null), exact })
+    .catch((err) => add(el("div", "note err", escHtml(t("ed.failed", { e, err: String(err) })))));
 }
+// Made to be looked at, not read: a page, a picture. Opened with what this computer opens it with.
+const VIEWED = /\.(html?|svg|png|jpe?g|gif|webp|pdf)$/i;
 // A relative file path of the project (`src/main.rs`, `build/make.sh:12`): opened in
 // the panel when clicked, in the editor with ⌘/Ctrl held. A folder part or a known
 // extension tells it from other code.
-const PATH_EXT = /\.(rs|js|ts|tsx|jsx|mjs|py|md|json|toml|yaml|yml|html|css|scss|sh|cs|cpp|cc|c|h|hpp|java|go|rb|txt|csv|xml|sql|swift|kt|m|mm|php|vue|svelte|lock|env|cfg|ini|conf|plist|gradle|unity|prefab|asset|meta)$/i;
+const PATH_EXT = /\.(rs|js|ts|tsx|jsx|mjs|py|md|json|toml|yaml|yml|html|css|scss|sh|cs|cpp|cc|c|h|hpp|java|go|rb|txt|csv|xml|sql|swift|kt|m|mm|php|vue|svelte|lock|env|cfg|ini|conf|plist|gradle|unity|prefab|asset|meta|htm|svg|png|jpe?g|gif|webp|pdf)$/i;
 function isPath(s) {
   const m = s.match(/^([\w.@+-]+(?:\/[\w.@+-]+)*)(?::\d+(?::\d+)?)?$/);
   if (!m || /^https?:/.test(s) || s.startsWith("/") || s.startsWith("~") || s.startsWith(".")) return false;
@@ -1118,7 +1404,12 @@ function isPath(s) {
 // Links in Claude's answers open in the browser, not in the app.
 document.addEventListener("click", (e) => {
   const f = e.target.closest && e.target.closest(".fp");
-  if (f && typeof openPanelFile === "function") { e.preventDefault(); (e.metaKey || e.ctrlKey) ? openInEditor(f.dataset.rel) : openPanelFile(f.dataset.rel); return; }
+  if (f && typeof openPanelFile === "function") {
+    e.preventDefault();
+    if (!(e.metaKey || e.ctrlKey)) openPanelFile(f.dataset.rel, f.dataset.root);
+    else if (!ofAnotherFolder(f.dataset.root, f.dataset.rel)) openInEditor(f.dataset.rel, null, undefined, undefined, !!f.dataset.root);
+    return;
+  }
   const a = e.target.closest && e.target.closest("a.ext");
   if (!a) return;
   e.preventDefault();
@@ -1442,6 +1733,18 @@ function stepEnd(d, v) {
 }
 // The answers of another assistant called in this conversation, by its conversation.
 const guestCards = new Map();
+/** A called assistant that asks something does so in its own conversation: that is said here too,
+ * where the user called it, with the way there. */
+function guestNeeds() {
+  for (const [id, card] of guestCards) {
+    const c = sessions.find((s) => s.id === id), needs = !!(c && c.waiting);
+    if (card.classList.contains("needs") === needs) continue;
+    card.classList.toggle("needs", needs);
+    const said = card.querySelector(".who")?.lastChild, open = card.querySelector(".gopen");
+    if (said) said.textContent = " · " + t(needs ? "guest.needs" : "guest.working");
+    if (open) open.textContent = t(needs ? "guest.answer" : "guest.open");
+  }
+}
 // Once a turn: who answers, where more than one assistant may (C2 Cloud).
 function whoFor() {
   if (!turn || turn.who || typeof agentsOn !== "function" || !agentsOn()) return;
@@ -1488,7 +1791,7 @@ function stepsLine(g) {
     c[k in c ? k : "other"]++;
   });
   const parts = Object.keys(c).filter((k) => c[k]).map((k) => t("sum." + k, { n: c[k] }));
-  return parts.length ? parts.join(" · ") : t("chat.steps", { n: 0 });
+  return parts.length ? parts.join(" · ") : t("chat.thinking"); // nothing done: only thoughts in it
 }
 function updateGroup() {
   if (!turn || !turn.group) return;
@@ -1563,34 +1866,60 @@ function copyable(m) {
 let lastMark;
 let rewindFrom = null; // { session, at } while the composer holds a message to redo
 // `since` (ms): when that message was sent; the files can go back to how they were then.
-function startRewind(session, at, text, since) {
+// `kept`: the text is a rewrite taken up again; else it is the old message as it was.
+function startRewind(session, at, text, since, focus = true, kept = false) {
   const n = since && typeof changesSince === "function" ? changesSince(session, since).length : 0;
-  rewindFrom = { session, at, since };
-  const i = E("input"); i.value = text; i.dispatchEvent(new Event("input")); i.focus();
+  rewindFrom = { session, at, since, was: kept ? null : text };
+  const i = E("input"); i.value = text; i.dispatchEvent(new Event("input")); if (focus) i.focus();
   E("rwfiles").hidden = E("rwonly").hidden = !n;
   E("rwfiles").querySelector("input").checked = true;
   E("rwfiles").querySelector("span").textContent = t("ckpt.also", { n });
   E("rewind").hidden = false;
 }
 function cancelRewind() { rewindFrom = null; E("rewind").hidden = true; }
+/** Its conversation is left while an earlier message is being written anew: what was written is
+ * kept there as that, not as a draft that would be added at the end of it, or sent elsewhere. */
+function leaveRewind() {
+  const r = rewindFrom; if (!r) return;
+  if (typeof histLeave === "function") histLeave();
+  cancelRewind();
+  const i = E("input"), text = i.value.trim(); if (!text) return;
+  if (r.was === null || text !== String(r.was).trim()) keepUnsent(draftFor, text, r, draftFor);
+  i.value = ""; i.style.height = "auto"; keepDraft();
+}
 E("rwcancel").addEventListener("click", cancelRewind);
 // Only the files go back; the conversation stays as it is.
 E("rwonly").addEventListener("click", async () => {
-  const r = rewindFrom; if (!r) return;
-  if (await restoreSince(r.session, r.since)) { cancelRewind(); E("input").value = ""; E("input").dispatchEvent(new Event("input")); }
+  const r = rewindFrom, box = boxNow(); if (!r) return;
+  if (await restoreSince(r.session, r.since) && box === boxNow() && rewindFrom === r) { cancelRewind(); E("input").value = ""; E("input").dispatchEvent(new Event("input")); }
 });
+// What the server writes to a conversation by itself, so that it goes on: it says so in the event
+// before (`auto`, why), and it reads as a note of ours, not as the customer's words. The text is
+// never judged: someone may well type the same.
+const AUTO = ["tasks", "reset", "restart"];
+let autoNext = null;
+function autoNote(why, text) {
+  const d = document.createElement("details"); d.className = "note";
+  const s = document.createElement("summary"); s.textContent = t("auto." + why);
+  const p = el("div", "autotext", ""); p.textContent = text;
+  d.append(s, p); return d;
+}
 function render(kind, text) {
   // Claude Code's marker for a turn cut off earlier (kept in old histories): not shown.
   if ((kind === "error" || kind === "text") && /^\s*\[Request interrupted by user/.test(text || "")) return;
   if (!renderAt && current) idleFor = { id: current, at: Date.now(), said: false }; // said now: the hour counts from here
+  const auto = kind === "user" ? autoNext : null;
+  // (That the word itself could not be kept is told between the two.)
+  if (kind !== "error" || !/^part of this conversation could not be saved on the server/.test(text)) autoNext = kind === "auto" && AUTO.includes(text) ? text : null;
   switch (kind) {
     case "user": {
       if (typeof cloudTurn === "function") cloudTurn();
       if (!sink) liveSince = renderAt ? renderAt * 1000 : Date.now(); // the working row counts from here
       newTurn(); convStats.turns++;
+      if (auto) { add(autoNote(auto, text)); return; }
       const b = add(el("div", "m user", ""));
       // Live, the images just sent show in the bubble; from history, a note says how many.
-      if (sentImages.length && !sink) {
+      if (sentImages.length && !sink && !renderAt) {
         const imgs = el("div", "imgs");
         sentImages.forEach((u) => { const i = document.createElement("img"); i.src = u; imgs.appendChild(i); });
         b.appendChild(imgs); sentImages = [];
@@ -1748,7 +2077,8 @@ function render(kind, text) {
         o.addEventListener("click", () => openConv(g.child));
         card.appendChild(o);
       }
-      card.classList.toggle("live", g.state === "running");
+      card.classList.toggle("live", g.state === "running"); card.classList.remove("needs");
+      guestNeeds();
       return;
     }
     case "agent_text": case "agent_done": {
@@ -1815,11 +2145,13 @@ function render(kind, text) {
       c.title = v.path;
       c.appendChild(dlButton(v.path));
       add(c); keepBottom();
-      if (typeof handedFiles !== "undefined" && current) { handedFiles.push({ conv: current, path: v.path, at: renderAt ? renderAt * 1000 : Date.now() }); if (handedFiles.length > 400) handedFiles.shift(); }
+      if (typeof handedFiles !== "undefined" && current) { handedFiles.push({ conv: current, path: v.path, at: renderAt ? renderAt * 1000 : Date.now(), root: renderAt ? "" : filesRoot() }); if (handedFiles.length > 400) handedFiles.shift(); }
       return;
     }
     case "answer": closeCard(text); return;
-    case "compaction": add(el("div", "note", escHtml(t("chat.compacted")))); return;
+    // The steps after it come below it, in a fold of their own: in the one before it, the notes of a
+    // long task piled up under all its steps. (A step still at work keeps its place, and its end.)
+    case "compaction": if (turn) turn.group = null; add(el("div", "note", escHtml(t("chat.compacted")))); return;
     case "notes_sync": {
       // AGENTS.md / CLAUDE.md made the same on the computer and in the cloud.
       let v = {}; try { v = JSON.parse(text); } catch {}
@@ -1863,14 +2195,12 @@ function render(kind, text) {
     // Stop (or any message) cancels that.
     case "restarted": {
       const n = add(el("div", "note", escHtml(t("restart.note"))));
-      if (!sink && current) {
-        const s = current;
-        const b = el("button", "ghost small retry", ""); b.type = "button"; b.textContent = t("resume.cancel");
-        b.addEventListener("click", () => { b.remove(); invoke("control", { msg: { t: "chat_stop", session: s } }).catch(() => {}); n.appendChild(el("span", "", " " + escHtml(t("resume.cancelled")))); });
-        n.appendChild(b);
-      }
+      const turn = resumeTurn; resumeTurn = "";
+      if (!sink && current) n.appendChild(resumeOff(current, n, turn));
       return;
     }
+    // Said right before either of the two: the turn that is to go on.
+    case "resume_turn": resumeTurn = text; return;
     // The Claude limit stopped it: the server sends "continue" once it resets. Stop
     // (or any message) cancels that.
     case "resume_at": {
@@ -1878,22 +2208,12 @@ function render(kind, text) {
       const same = at.toDateString() === new Date().toDateString();
       const ts = same ? at.toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" }) : at.toLocaleString(locale(), { weekday: "short", hour: "2-digit", minute: "2-digit" });
       const n = add(el("div", "note", escHtml(t("resume.at", { t: ts }))));
-      if (!sink && current) {
-        const s = current;
-        const b = el("button", "ghost small retry", ""); b.type = "button"; b.textContent = t("resume.cancel");
-        b.addEventListener("click", () => { b.remove(); invoke("control", { msg: { t: "chat_stop", session: s } }).catch(() => {}); n.appendChild(el("span", "", " " + escHtml(t("resume.cancelled")))); });
-        n.appendChild(b);
-      }
+      const turn = resumeTurn; resumeTurn = "";
+      if (!sink && current) n.appendChild(resumeOff(current, n, turn));
       return;
     }
     case "error": case "budget": case "locked": {
-      const n = add(el("div", "note err", escHtml(serverText(text))));
-      const last = lastSent;
-      if (kind === "error" && !sink && last) {
-        const r = el("button", "ghost small retry", ""); r.type = "button"; r.textContent = t("msg.retry");
-        r.addEventListener("click", () => { r.remove(); const i = E("input"); i.value = last; sendMsg(); });
-        n.appendChild(r);
-      }
+      errorNote(text, kind === "error" && !sink);
       return;
     }
     default: return;
@@ -1948,14 +2268,16 @@ let filter = "", closedGroups = new Set(), doneNew = new Set();
 // More than one assistant on offer: each conversation shows its assistant's mark.
 const multiAgent = () => typeof agentsOn === "function" && agentsOn();
 function convRow(c) {
+  const waiting = c.waiting || leadNeeds(c.id), runs = c.running || leadRuns(c.id); // its steps speak through it
   const own = !c.project_id; // a shared project's conversations are not one person's to put away
   const busy = typeof moving !== "undefined" && (c.id === moving || c.id === returning);
   const d = el("div", "conv" + (c.id === current ? " cur" : "") + (c.archived ? " arc" : "") + (c.local ? " local" : "") + (busy ? " moving" : ""),
-    "<span class='t'></span>" + (c.waiting ? "<span class='needs'></span>" : c.running ? "<span class='run'></span>" : doneNew.has(c.id) ? "<span class='fresh'>✓</span>" : "") + (c.local || busy ? "<span class='loc'></span>" : "") + (c.agent && !multiAgent() ? "<span class='agtag'></span>" : "") + (own ? "<button class='more' type='button'>⋯</button>" : ""));
+    "<span class='t'></span>" + (waiting ? "<span class='needs'></span>" : runs ? "<span class='run'></span>" : doneNew.has(c.id) ? "<span class='fresh'>✓</span>" : "") + (c.local || busy ? "<span class='loc'></span>" : "") + (c.agent && !multiAgent() ? "<span class='agtag'></span>" : "") + (own ? "<button class='more' type='button'>⋯</button>" : ""));
   d.querySelector(".t").textContent = c.title || t("conv.untitled");
   if (multiAgent()) d.prepend(avatar(c.agent || "claude", true));
   else if (c.agent) d.querySelector(".agtag").textContent = typeof agentName === "function" ? agentName(c.agent) : c.agent;
-  if (c.waiting) d.querySelector(".needs").textContent = t("conv.needs." + c.waiting);
+  if (waiting) d.querySelector(".needs").textContent = t("conv.needs." + waiting);
+  leadFolder(d, c);
   d.title = (c.folder ? baseName(c.folder) + " · " : "") + new Date(c.updated_at * 1000).toLocaleString() + (c.device ? " · " + t("conv.on", { d: c.device }) : "") + (c.local ? " · " + t("local.mark") : "");
   if (filter && hitsFor === filter && hits[c.id]) d.appendChild(el("small", "snip", escHtml(hits[c.id])));
   d.addEventListener("click", () => { closeSettings(); openConv(c.id); });
@@ -1974,21 +2296,23 @@ function convMenu(c, x, y) {
   const place = () => { document.body.appendChild(m); m.style.left = Math.min(x, innerWidth - m.offsetWidth - 8) + "px"; m.style.top = Math.min(y, innerHeight - m.offsetHeight - 8) + "px"; };
   if (c.local) {
     // Kept on this computer: it can be exported, go back to the server, or be deleted here, where the only copy is.
+    // Its title, archive and category are the server's to keep (organize.js).
+    if (canOrganize(c)) {
+      item(t("conv.rename"), "", () => renameConv(c));
+      item(t("cat.move"), "", () => sortMenu(c, x, y));
+    }
     item(t("export.menu"), "", () => exportConv(c.id));
     item(t("local.sendBack"), "", async () => { if (online) { await ensureOnServer(c.id); if (c.id === current) openConv(c.id); } else tell(t("err.notConnected")); });
+    if (canOrganize(c)) item(t(c.archived ? "conv.unarchive" : "conv.archive"), "", () => archiveConv(c));
     item(t("conv.delete"), "bad", async () => {
       if (!(await askConfirm(t("local.deleteAsk", { n: c.title || t("conv.untitled") }), t("conv.deleteBtn"), true))) return;
-      await invoke("conv_remove", { account: localAccount(), id: c.id }).catch(() => {});
-      if (c.id === current) newConversation();
-      loadLocal();
+      await deleteLocal(c);
     });
     return place();
   }
   if (cloudOn() && !c.running) item(t("local.moveHere"), "", () => moveConv(c.id, "hand"));
-  item(t("conv.rename"), "", async () => {
-    const n = await askText(t("conv.renameAsk"), c.title || "");
-    if (n && n.trim() && n.trim() !== c.title) invoke("control", { msg: { t: "chat_rename", session: c.id, title: n.trim() } }).catch(() => {});
-  });
+  item(t("conv.rename"), "", () => renameConv(c));
+  if (organized()) item(t("cat.move"), "", () => sortMenu(c, x, y));
   item(t("export.menu"), "", () => exportConv(c.id));
   if (cloudOn()) item(t("share.menu"), "", () => invoke("control", { msg: { t: "chat_share", session: c.id, on: true } }).catch(() => {}));
   const pinned = prefs.pinned.includes(c.id);
@@ -1996,15 +2320,11 @@ function convMenu(c, x, y) {
     prefs.pinned = pinned ? prefs.pinned.filter((x) => x !== c.id) : [c.id, ...prefs.pinned];
     savePrefs(); drawList();
   });
-  item(t(c.archived ? "conv.unarchive" : "conv.archive"), "", () => {
-    invoke("control", { msg: { t: "chat_archive", session: c.id, archived: !c.archived } }).catch(() => {});
-    if (!c.archived && c.id === current) newConversation();
-  });
+  item(t(c.archived ? "conv.unarchive" : "conv.archive"), "", () => archiveConv(c));
   item(t("conv.delete"), "bad", async () => {
     if (c.running) return tell(t("conv.deleteRunning"));
     if (!(await askConfirm(t("conv.deleteAsk", { n: c.title || t("conv.untitled") }), t("conv.deleteBtn"), true))) return;
-    invoke("control", { msg: { t: "chat_delete", session: c.id } }).catch(() => {});
-    if (c.id === current) newConversation();
+    if (await orgSend({ t: "chat_delete", session: c.id }) && c.id === current) newConversation();
   });
   document.body.appendChild(m);
   m.style.left = Math.min(x, innerWidth - m.offsetWidth - 8) + "px";
@@ -2045,11 +2365,14 @@ function drawProjects(all) {
 }
 function drawList() {
   drawTabs();
-  lightHouse();
-  const every = listed().filter((c) => !c.archived && !c.project_id);
+  const rows = leadFold(listed());
+  const every = rows.filter((c) => !c.archived && !c.project_id);
   drawProjects(every);
+  drawCategories(every);
   const inProj = (c) => !prefs.proj || projOf(c) === prefs.proj;
-  const matching = listed().filter((c) => inProj(c) && (!filter || (c.title || "").toLowerCase().includes(filter) || (hitsFor === filter && hits[c.id])));
+  const found = (c) => (c.title || "").toLowerCase().includes(filter) || (hitsFor === filter && hits[c.id]);
+  const matching = rows.filter((c) => inProj(c) && inCategory(c) && (!filter || found(c) || leadSteps(c.id).some(found)));
+  const put = (box, c) => leadPut(box, c, filter ? found : null);
   const shown = matching.filter((c) => !c.archived);
   const mine = shown.filter((c) => !c.project_id);
   const box = E("convlist");
@@ -2062,7 +2385,7 @@ function drawList() {
   const pins = prefs.pinned.map((id) => mine.find((c) => c.id === id)).filter(Boolean);
   if (pins.length) {
     box.appendChild(el("div", "day", escHtml(t("side.pinned"))));
-    pins.forEach((c) => box.appendChild(convRow(c)));
+    pins.forEach((c) => put(box, c));
   }
   const byDay = new Map();
   for (const c of [...mine].filter((c) => !pins.includes(c)).sort((a, b) => b.updated_at - a.updated_at)) {
@@ -2072,7 +2395,7 @@ function drawList() {
   }
   for (const [k, items] of byDay) {
     box.appendChild(el("div", "day", escHtml(t("side." + k))));
-    items.forEach((c) => box.appendChild(convRow(c)));
+    items.forEach((c) => put(box, c));
   }
   const groups = new Map();
   for (const c of shown.filter((c) => c.project_id)) {
@@ -2086,7 +2409,7 @@ function drawList() {
     box.querySelector(".caret").textContent = closedGroups.has(id) ? "▸" : "▾";
     box.querySelector(".ghead .t").textContent = "★ " + g.name;
     box.querySelector(".ghead").addEventListener("click", () => { closedGroups.has(id) ? closedGroups.delete(id) : closedGroups.add(id); drawList(); });
-    g.items.forEach((c) => box.querySelector(".gbody").appendChild(convRow(c)));
+    g.items.forEach((c) => put(box.querySelector(".gbody"), c));
     pl.appendChild(box);
   }
   // The archive: folded away at the bottom, opened by its heading.
@@ -2095,29 +2418,46 @@ function drawList() {
   E("arcn").textContent = arc.length ? ` (${arc.length})` : "";
   E("arcsec").querySelector(".caret").textContent = showArchived ? "▾" : "▸";
   const al = E("arclist"); al.innerHTML = ""; al.hidden = !showArchived;
-  if (showArchived) arc.forEach((c) => al.appendChild(convRow(c)));
+  if (showArchived) arc.forEach((c) => put(al, c));
   try { drawPlaceChip(); } catch {} // (defined further down: not yet at the very first draw)
   const cur = listed().find((c) => c.id === current);
   setWorking(!!(cur && cur.running));
   E("convtitle").textContent = cur ? cur.title || t("conv.untitled") : t("conv.newShort");
+  drawTitle(cur);
   E("exportbtn").hidden = !cur; E("stepsbtn").hidden = !cur;
   E("convmeta").textContent = cur ? [cur.project ? "★ " + cur.project : "", cur.device ? t("conv.on", { d: cur.device }) : ""].filter(Boolean).join(" · ") : "";
   drawFolder();
 }
+E("convtitle").addEventListener("click", titlePressed);
+E("convtitle").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); titlePressed(); } });
+E("catnew").addEventListener("click", () => newCategory());
 E("searchbtn").addEventListener("click", () => { const s = E("convsearch"); s.hidden = !s.hidden; if (!s.hidden) s.focus(); else { s.value = ""; filter = ""; drawList(); } });
 let hits = {}, hitsFor = "", hitTimer = null; // session id -> snippet, for the search box's text
 // The server searches what it holds; the conversations kept on this computer are searched
 // here (offline too), and both answers for the same text make one set of hits.
 let localHits = { q: "", map: {} };
 async function searchLocal(q) {
-  const account = typeof localAccount === "function" ? localAccount() : "";
+  const who = () => (typeof localAccount === "function" ? localAccount() : ""), account = who(), turn = acctTurn;
   const found = account ? await invoke("conv_search", { account, q }).catch(() => []) : [];
-  if (q !== filter) return;
+  if (q !== filter || turn !== acctTurn || account !== who()) return; // the same words, asked for by another account
   localHits = { q, map: {} };
   for (const h of found) localHits.map[h.id] = h.snippet;
   if (hitsFor !== q) { hits = {}; hitsFor = q; }
   Object.assign(hits, localHits.map);
   drawList();
+}
+function onHits(v) {
+  if (!filter || v.q !== filter) return;
+  hits = {}; for (const h of v.hits) hits[h.session] = h.snippet;
+  if (localHits.q === v.q) Object.assign(hits, localHits.map);
+  hitsFor = v.q; drawList();
+}
+/** Another account: what was searched for and found is the former one's, and so is what a problem
+ *  report would carry. */
+function searchForget() {
+  clearTimeout(hitTimer); filter = ""; hits = {}; hitsFor = ""; localHits = { q: "", map: {} };
+  E("convsearch").value = "";
+  recent.length = logLines.length = 0;
 }
 E("convsearch").addEventListener("input", () => {
   filter = E("convsearch").value.trim().toLowerCase();
@@ -2158,19 +2498,11 @@ E("newconv2").addEventListener("click", () => newConversation());
 // Project folders: each conversation works in one of the folders the owner added here;
 // the chip by the message box shows it and switches it (for a new conversation, or
 // for this one from its next message). The device accepts only folders on this list.
-let pendingFolder = null;
+// Which folder is the shown one: place.js.
 const baseName = (p) => (p || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
 function syncFolders() {
-  const all = [...new Set([...prefs.folders, activeConn().root].filter(Boolean))];
+  const all = [...new Set([...prefs.folders, activeConn().root || ownFolder, activeConn().startedAt].filter(Boolean))];
   invoke("set_folders", { folders: all }).catch(() => {});
-}
-// A new conversation can also go without a folder (just talking): prefs.noFolder, chosen
-// in the chip's menu, until a folder is chosen again.
-const newWithoutFolder = () => !current && !pendingFolder && !!prefs.noFolder;
-function shownFolder() {
-  const cur = sessions.find((c) => c.id === current);
-  if (newWithoutFolder()) return "";
-  return pendingFolder || (cur ? cur.folder : prefs.lastFolder) || activeConn().root || "";
 }
 function drawFolder() {
   const f = shownFolder();
@@ -2185,7 +2517,8 @@ function useFolder(path) {
   savePrefs(); syncFolders(); drawFolder();
 }
 async function pickFolder() {
-  try { const p = await invoke("pick_folder"); if (p) useFolder(p); } catch (err) { line("folder: " + err); }
+  const box = boxNow();
+  try { const p = await invoke("pick_folder"); if (p && box === boxNow()) useFolder(p); } catch (err) { line("folder: " + err); }
 }
 // ---- moving to a new computer -------------------------------------------------------
 function showTransfer(text, title = "move.codeTitle", steps = "move.steps") {
@@ -2222,21 +2555,53 @@ function showPhonePair(text) {
   document.body.appendChild(back);
 }
 
-// One-time terminal companion pairing code (valid 10 min, never logged).
-function showCompanionPair(text) {
-  let v = {}; try { v = JSON.parse(text); } catch {}
-  document.querySelector(".dlgback")?.remove();
-  const until = v.until ? new Date(v.until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-  const cmd = "c2ly-client pair " + (v.text || v.code || "");
-  const back = el("div", "dlgback", `<div class="dlg"><b></b><div class="movecode"></div><div class="hint"></div>
-    <div class="row"><span class="grow"></span><button type="button" class="ghost"></button><button type="button" class="primary">OK</button></div></div>`);
-  back.querySelector("b").textContent = t("comp.codeTitle");
-  back.querySelector(".movecode").textContent = v.code || "";
-  back.querySelector(".hint").textContent = t("comp.steps", { t: until, cmd });
-  const [copy, ok] = back.querySelectorAll("button");
+// How `c2ly-client`, which comes with the app, is typed on this computer. An older app has none
+// beside it (the plain name then), and one opened where it was downloaded has no lasting place.
+async function clientCommand() {
+  const r = await invoke("client_command").catch(() => null);
+  return r?.move ? { why: t("comp.moveFirst") } : r?.error ? { why: t("comp.failed", { err: r.error }) } : { cmd: r?.cmd || "c2ly-client" };
+}
+
+/** What `pair` is given: the code with where it is good for. A server that does not know its own
+ *  address gives the bare code: the address is then that of the connection it was asked for on
+ *  (`at`; null when that is not known). Null: nothing can be said for certain. */
+function pairWith(v, at) {
+  const whole = v.text ? parseInvite(v.text) : at && { u: at.url, p: at.pin || null, c: v.code };
+  if (!whole) return v.text || null;
+  // The second way in, unless the server named it itself.
+  if (whole.a || !at || at.url !== whole.u || !/^wss?:\/\//.test(at.alt)) { if (v.text) return v.text; }
+  else whole.a = at.alt;
+  return "c2ly1." + btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(whole)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** A command to copy: the line itself, and its button. */
+function commandLine(cmd) {
+  const line = el("div", "cmdline", "<code></code>"), copy = el("button", "ghost small"); copy.type = "button";
+  line.querySelector("code").textContent = cmd;
   copy.textContent = t("comp.copyCmd");
   copy.addEventListener("click", () => navigator.clipboard?.writeText(cmd).then(() => { copy.textContent = t("move.copied"); }).catch(() => {}));
-  ok.addEventListener("click", () => { back.remove(); send({ t: "companion_list" }); });
+  line.appendChild(copy);
+  return line;
+}
+
+// One-time terminal companion pairing code (valid 10 min, never logged).
+async function showCompanionPair(text) {
+  let v = {}; try { v = JSON.parse(text); } catch {}
+  const at = pairAt, { cmd: me, why } = await clientCommand();
+  // Asked for on a connection that is not the one in use any more: it is not to be mistaken for this one's.
+  const code = at === lineAt ? pairWith(v, at) : null;
+  document.querySelector(".dlgback")?.remove();
+  const until = v.until ? new Date(v.until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  const back = el("div", "dlgback", `<div class="dlg"><b></b><div class="hint"></div>
+    <div class="row"><span class="grow"></span><button type="button" class="primary">OK</button></div></div>`);
+  back.querySelector("b").textContent = t("comp.codeTitle");
+  const say = back.querySelector(".hint"), row = back.querySelector(".row");
+  if (me && !code) say.textContent = t("comp.again");
+  else if (me) {
+    say.textContent = t("comp.steps", { t: until }) + (/Windows/.test(navigator.userAgent) ? " " + t("comp.powershell") : "");
+    row.before(commandLine(me + " pair " + code), el("div", "hint", escHtml(t("comp.then"))), commandLine(me + " term"));
+  } else say.textContent = why;
+  row.querySelector("button").addEventListener("click", () => { back.remove(); send({ t: "companion_list" }); });
   document.body.appendChild(back);
 }
 
@@ -2251,7 +2616,8 @@ function dialog(title, body, buttons) {
   if (body) back.querySelector(".dlgbody").append(body);
   return new Promise((res) => {
     const row = back.querySelector(".row");
-    const close = (v) => { back.remove(); res(v); };
+    // Asked of one account, it is not answered for another (it may be to delete something).
+    const acct = acctTurn, close = (v) => { back.remove(); res(acct === acctTurn ? v : null); };
     for (const [label, cls, value] of buttons) {
       const b = el("button", cls, ""); b.type = "button"; b.textContent = label;
       b.addEventListener("click", () => close(value));
@@ -2351,6 +2717,7 @@ E("folderchip").addEventListener("click", (ev) => {
 });
 document.addEventListener("click", (ev) => { if (!ev.target.closest?.(".menu")) closeMenu(); });
 syncFolders();
+invoke("default_folder").then((f) => { ownFolder = f || ""; syncFolders(); if (typeof panelSync === "function") panelSync(); }).catch(() => {});
 E("noticebtn")?.addEventListener("click", showNotices);
 pollNotices(); setInterval(pollNotices, 10 * 60 * 1000);
 // The version, from the app itself.
@@ -2365,26 +2732,6 @@ function greeting() {
   const h = new Date().getHours();
   const key = h >= 5 && h < 12 ? "greet.morning" : h >= 12 && h < 18 ? "greet.afternoon" : "greet.evening";
   return t(key, { n: activeConn().name || "" }).replace(/[，,]\s*$/, "");
-}
-// The empty conversation's picture in the Cloud look: a building, its big window this
-// conversation, and one more window lit for each conversation at work.
-const HOUSE = (() => {
-  let w = "";
-  for (let r = 0; r < 5; r++) for (let c = 0; c < 4; c++) {
-    if ((r === 1 || r === 2) && c < 3) continue;
-    w += `<rect class='win' x='${14 + c * 38}' y='${20 + r * 38}' width='30' height='28'/>`;
-  }
-  return `<svg class='house' viewBox='0 0 172 208' role='img'><title></title><path class='wall' d='M4 6h164v202H4z'/><path class='roof' d='M0 0h172v8H0z'/>${w}
-    <rect class='mine' x='14' y='58' width='106' height='66'/><path class='desk' d='M22 108h74v4H22zM28 112h4v12h-4zM86 112h4v12h-4z'/><path class='scr' d='M34 70h50v32H34zM54 102h10v6H54z'/><rect class='cur' x='40' y='78' width='5' height='9'/></svg>`;
-})();
-for (const c of document.querySelectorAll(".cubeslot")) c.innerHTML = HOUSE;
-// Lit in an order that looks lived in, not row by row.
-function lightHouse() {
-  const wins = [...msgs.querySelectorAll(".house .win")];
-  if (!wins.length) return;
-  const n = sessions.filter((c) => c.running && !c.archived).length;
-  wins.map((w, i) => [(i * 5 + 2) % wins.length, w]).sort((x, y) => x[0] - y[0]).forEach(([, w], i) => w.classList.toggle("on", i < n));
-  msgs.querySelector(".house title").textContent = t("house.on", { n });
 }
 // Ready-made tasks for a new conversation (C2 Cloud): a tap puts the words in the box,
 // the parts in 【】 are for the customer to fill in.
@@ -2402,15 +2749,14 @@ function templates() {
   return box;
 }
 function resetChat(emptyKey) {
-  handoff = null; guestCards.clear();
+  handoff = null; guestCards.clear(); autoNext = null;
   turn = null; convStats = { turns: 0, steps: 0, tokens: 0, cost: 0 }; lastMark = undefined; drawContext(0);
   findHits = []; findIdx = -1; if (!E("findbar").hidden) E("findn").textContent = "";
   live?.remove();
   if (emptyKey === "chat.newEmpty" && convCloud()) emptyKey = "chat.newEmptyCloud";
-  msgs.innerHTML = emptyKey ? `<div class='empty'>${HOUSE}<div class='mark'>C2<i></i></div><h2>${escHtml(greeting())}</h2><p>${escHtml(t(emptyKey))}</p></div>` : "";
+  msgs.innerHTML = emptyKey ? `<div class='empty'><div class='mark'>C2<i></i></div><h2>${escHtml(greeting())}</h2><p>${escHtml(t(emptyKey))}</p></div>` : "";
   if (emptyKey && cloudOn()) msgs.querySelector(".empty")?.appendChild(templates());
   E("chatview").classList.toggle("fresh", !!emptyKey);
-  lightHouse();
   drawTodos([]);
   drawBar();
 }
@@ -2429,10 +2775,30 @@ function drawTodos(list) {
     ol.appendChild(li);
   }
 }
+/** The open conversation whose beginning is to be read when it is known whose the line is, however
+ *  late that comes. (An older page that was asked for meanwhile goes with it: all is drawn anew.) */
+let histDue = null;
+function readDue() {
+  const due = histDue; histDue = null;
+  if (due && due.id === current) loadHistory(due.id);
+}
 function loadHistory(id, before) {
-  if (typeof isLocal === "function" && isLocal(id)) { if (!before) openLocal(id); return; }
-  invoke("control", { msg: { t: "chat_history", session: id, before: before || null } })
-    .catch((err) => add(el("div", "note err", escHtml(t("chat.loadFailed", { err: serverText(String(err)) })))));
+  if (typeof isLocal === "function" && isLocal(id)) {
+    if (histDue && histDue.id === id) histDue = null; // (it was waited for from the server before)
+    if (!before) openLocal(id); return;
+  }
+  if (typeof vaultHolds === "function" && vaultHolds("lockedView")) return; // read when it is unlocked (ownkey.js)
+  // Not known yet whose the line is: read once that is, and once only (`readDue`).
+  if (online && !lineKnown) {
+    const due = histDue = { id };
+    setTimeout(() => { if (histDue === due && online && current === id) add(el("div", "note err", escHtml(t("chat.loadFailed", { err: serverText(NOT_SAID) })))); }, 15000);
+    return;
+  }
+  const acct = acctTurn;
+  // `live`: a page to show, not one of an export; the most recent one comes in its place among the
+  // events: what was heard before it is in it.
+  invoke("control", { msg: { t: "chat_history", session: id, before: before || null, live: true } })
+    .catch((err) => acct === acctTurn && current === id && add(el("div", "note err", escHtml(t("chat.loadFailed", { err: serverText(String(err)) })))));
 }
 // The button at the top of a long conversation that loads the page before.
 function moreButton() {
@@ -2456,10 +2822,13 @@ function handoffButton() {
 async function startHandoff() {
   if (!current || handoff) return;
   if (sessions.some((s) => s.id === current && s.running)) { add(el("div", "note", escHtml(t("handoff.busy")))); return; }
-  if (typeof ensureOnServer === "function" && !(await ensureOnServer(current))) return;
-  handoff = { session: current };
+  if (typeof vaultHolds === "function" && vaultHolds("notNow")) return;
+  const id = current;
+  if (typeof ensureOnServer === "function" && !(await ensureOnServer(id))) return;
+  if (current !== id) return; // another one was opened meanwhile: the summary was wanted of the first
+  handoff = { session: id };
   try {
-    await invoke("control", { msg: { t: "chat_send", session: current, text: t("handoff.prompt"), model: prefs.model || null, effort: prefs.effort || null, images: [], folder: null, plan: false } });
+    await invoke("control", { msg: { t: "chat_send", session: id, text: t("handoff.prompt"), model: prefs.model || null, effort: prefs.effort || null, images: [], folder: null, plan: false } });
     follow = true; keepBottom();
   } catch (err) { handoff = null; add(el("div", "note err", escHtml(t("chat.notSent", { err: serverText(String(err)) })))); }
 }
@@ -2507,7 +2876,7 @@ async function onShare(session, url) {
   if (pick === "copy") { try { await navigator.clipboard.writeText(url); } catch { inp.select(); document.execCommand("copy"); } }
   if (pick === "end") invoke("control", { msg: { t: "chat_share", session, on: false } }).catch(() => {});
 }
-function openConv(id) { cancelRewind(); setWorking(false); switchDraft(id); current = id; doneNew.delete(id); wantNew = false; pendingFolder = null; resetChat(null); tabsAdd(id); drawList(); loadHistory(id); }
+function openConv(id) { leaveRewind(); setWorking(false); switchDraft(id); current = id; doneNew.delete(id); wantNew = false; newFor = null; pendingFolder = null; resetChat(null); tabsAdd(id); drawList(); loadHistory(id); }
 // Tabs (after Pi Studio): the conversations open at hand, eight at most, kept between
 // starts. A click switches; × closes (the conversation stays in the list).
 const TABS_MAX = 8;
@@ -2550,7 +2919,7 @@ function drawTabs() {
   }
   box.querySelector(".tab.cur")?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
-function newConversation() { cancelRewind(); switchDraft(""); closeSettings(); current = null; wantNew = false; resetChat("chat.newEmpty"); drawList(); E("input").focus(); }
+function newConversation() { leaveRewind(); switchDraft(""); closeSettings(); current = null; wantNew = false; newFor = null; resetChat("chat.newEmpty"); drawList(); E("input").focus(); }
 E("newconv").addEventListener("click", newConversation);
 // Images to send with the next message: pasted, dropped or picked; shown as thumbnails.
 let pending = [];   // { media_type, data (base64), url (for the thumbnail) }
@@ -2586,7 +2955,7 @@ const UP_CHUNK = 512 * 1024;
 const FILE_IC = "<svg class='ic' viewBox='0 0 24 24' aria-hidden='true'><path d='M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z'/><path d='M14 3v5h5'/></svg>";
 let uploads = [];      // { id, path, name, size, sent, state: waiting|sending|done|error, remote, error, node, panel }
                        // panel: sent from the Files page, for the container only: never part of a message
-let sendWhenDone = null; // the conversation whose send waits for its files to arrive
+let sendWhenDone = null; // a send that waits for its files to arrive: {box, typed, edits, redo, images, files, to}
 let upChain = Promise.resolve(); // one file at a time
 const upWait = {};     // upload id → the answer the part just sent is waiting for
 // Where the next new conversation runs: this computer, every time. The cloud is chosen
@@ -2600,7 +2969,8 @@ const cloudOn = () => !!((lastUsage && lastUsage.cloud) || (account && account.c
 function onComputer() {
   if (!cloudOn()) return false;
   if (!current) return newPlace !== "cloud"; // new conversations: this computer unless the cloud is chosen for this one
-  const c = sessions.find((s) => s.id === current);
+  // Also one kept on this computer for now: it goes on where it ran.
+  const c = listed().find((s) => s.id === current);
   return !!(c && c.on_computer);
 }
 function convCloud() { return cloudOn() && !onComputer(); }
@@ -2686,7 +3056,7 @@ function dropUpload(up) {
 }
 // From the start again, under the same id: the server drops what it had of it.
 function retryUpload(up) {
-  if (up.state !== "error") return;
+  if (up.state !== "error" || !uploads.includes(up)) return;
   up.state = "waiting"; up.sent = 0; up.error = ""; drawUpload(up);
   upChain = upChain.then(() => runUpload(up));
 }
@@ -2696,10 +3066,20 @@ function uploadsSettled() {
   if (!sendWhenDone) return;
   const mine = uploads.filter((u) => !u.panel);
   if (mine.some((u) => u.state === "waiting" || u.state === "sending")) return;
-  const conv = sendWhenDone; sendWhenDone = null;
+  const w = sendWhenDone; sendWhenDone = null;
   if (mine.some((u) => u.state === "error")) { add(el("div", "note err", escHtml(t("up.sendHeld")))); return; }
-  if (conv === (current || "new")) sendMsg();
+  if (w.box !== boxNow()) { add(el("div", "note err", escHtml(t("up.leftUnsent")))); return; } // written in another one: it waits there
+  if (asPressed(w, mine)) sendMsg(); else add(el("div", "note err", escHtml(t("up.changed"))));
 }
+/** Whether everything is as it was when Send was pressed: the words, what they are to do and for
+ * whom, the pictures and the files. Whatever is different waits for its writer to press again. */
+function asPressed(w, files) {
+  const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+  return !attaching.size && w.edits === boxEdits && E("input").value.trim() === w.typed && rewindFrom === w.redo
+    && w.to === sendTo() && same(w.images, pending) && same(w.files, files);
+}
+/** Who is to answer the next message, and where a new conversation runs (the box says which one). */
+const sendTo = () => [newPlace, typeof newAgent !== "undefined" ? newAgent : "", typeof replyId === "function" ? replyId() : ""].join("|");
 function onFileAnswer(kind, text) {
   let a; try { a = JSON.parse(text); } catch { return; }
   const q = fileWait[a.id];
@@ -2712,10 +3092,12 @@ function onFileAnswer(kind, text) {
   if (kind === "file_error") w.reject(Object.assign(new Error(a.error || ""), { refused: true }));
   else if (kind === "file_done" || a.seq === w.seq) w.resolve({ kind, ...a });
 }
-// Resolves true once the link is up (at once if it is), false after `ms`.
+/** The link is up, and the server has said whose it is: what is this account's may go over it. */
+const lineUp = () => online && lineKnown;
+// Resolves true once that is so (at once if it is), false after `ms`.
 const onlineWaiters = [];
 function whenOnline(ms) {
-  if (online) return Promise.resolve(true);
+  if (lineUp()) return Promise.resolve(true);
   return new Promise((resolve) => {
     const w = { resolve, timer: setTimeout(() => { onlineWaiters.splice(onlineWaiters.indexOf(w), 1); resolve(false); }, ms) };
     onlineWaiters.push(w);
@@ -2726,8 +3108,9 @@ function wakeOnlineWaiters() {
 }
 // Send one part and wait for its answer. A connection that drops loses the answer, not
 // the file: the same part goes again (the server writes it once) until it is answered.
-async function sendPart(msg) {
+async function sendPart(msg, wanted) {
   for (let tries = 0; ; tries++) {
+    if (!wanted()) throw Object.assign(new Error("not wanted any more"), { refused: true });
     let timer;
     try {
       const answer = new Promise((resolve, reject) => {
@@ -2740,7 +3123,7 @@ async function sendPart(msg) {
     } catch (e) {
       // Offline: the part waits for the link (the server keeps a half-sent file ten
       // minutes) instead of failing; tries count only answers missed while online.
-      if (!online && !(e && e.refused)) { if (!(await whenOnline(9 * 60 * 1000))) throw e; tries--; continue; }
+      if (!lineUp() && !(e && e.refused)) { if (!(await whenOnline(9 * 60 * 1000))) throw e; tries--; continue; }
       if ((e && e.refused) || tries >= 7) throw e;
       await new Promise((r) => setTimeout(r, 3000));
     } finally { clearTimeout(timer); delete upWait[msg.id]; }
@@ -2758,7 +3141,7 @@ async function runUpload(up) {
       const bytes = b64bytes(data), last = offset + bytes.length >= up.size;
       const msg = { t: "file_put", id: up.id, seq, data, sum: await sha256hex(bytes), last };
       if (seq === 0) { msg.name = up.name; msg.size = up.size; }
-      const a = await sendPart(msg);
+      const a = await sendPart(msg, () => up.state === "sending");
       if (up.state !== "sending") return;
       offset += bytes.length; up.sent = offset;
       if (a.kind === "file_done") {
@@ -2780,9 +3163,10 @@ async function runUpload(up) {
   uploadsSettled();
 }
 // `panel`: picked on the Files page, for the container alone (not named in the next message).
-async function uploadPath(path, panel) {
+async function uploadPath(path, panel, acct = acctTurn) {
+  if (acct !== acctTurn) return;
   let info;
-  try { info = await invoke("file_stat", { path }); }
+  try { info = await invoke("file_stat", { path }); if (acct !== acctTurn) return; }
   catch (e) { add(el("div", "note err", escHtml(serverText(String(e))))); return; }
   const up = { id: "f" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), path, name: info.name, size: info.size, sent: 0, state: "waiting", panel: !!panel };
   uploads.push(up);
@@ -2798,8 +3182,10 @@ const downloads = {};  // path in the container → { state: getting|done|error,
 const newId = (p) => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 // One request, one answer. A connection that drops loses the answer, not the download:
 // the same request goes again (the server keeps nothing between two of them).
-async function cloudAsk(msg, kind) {
+// `acct`: whose container it is about. What takes several requests gives the one it began with.
+async function cloudAsk(msg, kind, acct = acctTurn) {
   for (let tries = 0; ; tries++) {
+    if (acct !== acctTurn) throw Object.assign(new Error("another account is in use now"), { refused: true });
     let timer;
     try {
       const answer = new Promise((resolve, reject) => {
@@ -2808,18 +3194,19 @@ async function cloudAsk(msg, kind) {
       });
       answer.catch(() => {});
       await invoke("control", { msg });
-      return await answer;
+      const a = await answer;
+      if (acct === acctTurn) return a; // else refused above, at the next turn
     } catch (e) {
       // Offline: the part waits for the link (the server keeps a half-sent file ten
       // minutes) instead of failing; tries count only answers missed while online.
-      if (!online && !(e && e.refused)) { if (!(await whenOnline(9 * 60 * 1000))) throw e; tries--; continue; }
+      if (!lineUp() && !(e && e.refused)) { if (!(await whenOnline(9 * 60 * 1000))) throw e; tries--; continue; }
       if ((e && e.refused) || tries >= 7) throw e;
       await new Promise((r) => setTimeout(r, 3000));
     } finally { clearTimeout(timer); delete fileWait[msg.id]; }
   }
 }
-const cloudList = (path) => cloudAsk({ t: "file_list", id: newId("l"), path }, "file_list");
-const cloudRemove = (path) => cloudAsk({ t: "file_remove", id: newId("r"), path }, "file_removed");
+const cloudList = (path, acct) => cloudAsk({ t: "file_list", id: newId("l"), path }, "file_list", acct);
+const cloudRemove = (path, acct) => cloudAsk({ t: "file_remove", id: newId("r"), path }, "file_removed", acct);
 // The start of a file of the container, for the panel to show: its first part (512 KB at
 // most), checked like a download's, with the whole file's size.
 async function cloudPeek(path) {
@@ -2828,7 +3215,8 @@ async function cloudPeek(path) {
   if (await sha256hex(bytes) !== a.sum) throw new Error("a part arrived damaged; open the file again");
   return { bytes, size: a.size, whole: !!a.last, data: a.data };
 }
-async function downloadCloud(path) {
+async function downloadCloud(path, acct = acctTurn) {
+  if (acct !== acctTurn) return;
   if (downloads[path] && downloads[path].state === "getting") return;
   const d = downloads[path] = { state: "getting", got: 0, size: 0 }, id = newId("d");
   drawDownloads();
@@ -2837,7 +3225,7 @@ async function downloadCloud(path) {
     await invoke("download_begin", { id, name: path.slice(path.lastIndexOf("/") + 1) }); begun = true;
     let size = null, at = null;
     for (let offset = 0; ;) {
-      const a = await cloudAsk({ t: "file_get", id, path, offset }, "file_data");
+      const a = await cloudAsk({ t: "file_get", id, path, offset }, "file_data", acct);
       const bytes = b64bytes(a.data);
       if (await sha256hex(bytes) !== a.sum) throw new Error("a part arrived damaged; download the file again");
       if (size !== null && (a.size !== size || a.at !== at)) throw new Error("the file changed while it was being read; download it again");
@@ -2851,6 +3239,7 @@ async function downloadCloud(path) {
     d.local = await invoke("download_end", { id, ok: true }); d.state = "done";
   } catch (e) {
     if (begun) invoke("download_end", { id, ok: false }).catch(() => {});
+    if (acct !== acctTurn) return;
     d.state = "error"; d.error = serverText(String((e && e.message) || e));
     add(el("div", "note err", escHtml(path.slice(path.lastIndexOf("/") + 1) + ": " + d.error)));
   }
@@ -2859,12 +3248,12 @@ async function downloadCloud(path) {
 const DL_IC = "<svg class='ic' viewBox='0 0 24 24' aria-hidden='true'><path d='M12 4v11M7 11l5 5 5-5M5 20h14'/></svg>";
 // The button that fetches one file of the container; once fetched it shows the file in its folder.
 function dlButton(path) {
-  const b = el("button", "dl", DL_IC + "<span class='st'></span>"); b.type = "button"; b.dataset.dl = path;
+  const b = el("button", "dl", DL_IC + "<span class='st'></span>"), acct = acctTurn; b.type = "button"; b.dataset.dl = path;
   b.addEventListener("click", (ev) => {
     ev.preventDefault(); ev.stopPropagation();
     const d = downloads[path];
     if (d && d.state === "done" && d.local) invoke("download_show", { path: d.local }).catch(() => {});
-    else downloadCloud(path);
+    else downloadCloud(path, acct);
   });
   drawDownload(b);
   return b;
@@ -2880,13 +3269,33 @@ function drawDownloads() { document.querySelectorAll("button.dl[data-dl]").forEa
 
 // A file of this computer, dropped or picked: an image goes with the message; anything
 // else is sent to the cloud container, or (C2 on this computer) named with @ to be read.
-async function takePath(p) {
-  if (/\.(png|jpe?g|gif|webp)$/i.test(p) && pending.length < 6) {
-    try { const a = await invoke("read_attachment", { path: p }); pending.push({ ...a, url: "data:" + a.media_type + ";base64," + a.data }); drawAttachments(); return; }
-    catch (err) { if (!convCloud()) { add(el("div", "note err", escHtml(t("attach.tooBig")))); return; } }
-  } else if (/\.(png|jpe?g|gif|webp)$/i.test(p) && !convCloud()) return;
-  if (convCloud()) { uploadPath(p); return; }
-  const root = shownFolder().replace(/[\\/]+$/, "");
+// What was picked, dropped or pasted and is still being read (a moment, on this computer): until
+// it is in the list nothing is sent, and no conversation opens by itself and takes it along.
+const attaching = new Set();
+async function attach(work) {
+  const one = {}; attaching.add(one);
+  try { await work(); } catch {} finally { attaching.delete(one); }
+}
+let picking = 0; // the window for picking files is open
+function takePaths(paths, acct) { return attach(async () => { for (const p of paths) await takePath(p, acct); }); }
+const PICTURES_MAX = 6;
+function addPicture(p) {
+  if (pending.length >= PICTURES_MAX) { add(el("div", "note err", escHtml(t("attach.tooMany", { n: PICTURES_MAX })))); return; }
+  pending.push(p); drawAttachments();
+}
+/** Whether something is in the box beside its words, or on its way in or out. */
+const boxInUse = () => !!sendWhenDone || sending.size > 0 || attaching.size > 0 || picking > 0 || withFiles();
+async function takePath(p, acct = acctTurn) {
+  if (acct !== acctTurn) return;
+  if (/\.(png|jpe?g|gif|webp)$/i.test(p) && (pending.length < PICTURES_MAX || !convCloud())) {
+    try { const a = await invoke("read_attachment", { path: p }); if (acct !== acctTurn) return; addPicture({ ...a, url: "data:" + a.media_type + ";base64," + a.data }); return; }
+    catch (err) { if (acct !== acctTurn) return; if (!convCloud()) { add(el("div", "note err", escHtml(t("attach.tooBig")))); return; } }
+  }
+  if (convCloud()) return uploadPath(p, false, acct);
+  const talking = newWithoutFolder(), had = await workRoot();
+  if (had === null || acct !== acctTurn) return; // another conversation is open now
+  if (!had && !talking) { noFolderNote(); return; }
+  const root = had.replace(/[\\/]+$/, "");
   const rel = root && (p === root || p.startsWith(root + "/") || p.startsWith(root + "\\")) ? p.slice(root.length + 1).replace(/\\/g, "/") : p;
   const inp = E("input"); const sep = inp.value && !/\s$/.test(inp.value) ? " " : "";
   inp.value += sep + "@" + (rel || ".") + " "; inp.dispatchEvent(new Event("input")); inp.focus();
@@ -2894,14 +3303,16 @@ async function takePath(p) {
 function addImageFile(file) {
   if (!IMAGE_TYPES.includes(file.type)) return;
   if (file.size > 5 * 1024 * 1024) { add(el("div", "note err", escHtml(t("attach.tooBig")))); return; }
-  if (pending.length >= 6) return;
-  const r = new FileReader();
-  r.onload = () => {
-    const url = String(r.result);
-    pending.push({ media_type: file.type, data: url.slice(url.indexOf(",") + 1), url });
-    drawAttachments();
-  };
-  r.readAsDataURL(file);
+  const r = new FileReader(), acct = acctTurn;
+  attach(() => new Promise((ok) => {
+    r.onload = () => {
+      if (acct !== acctTurn) return;
+      const url = String(r.result);
+      addPicture({ media_type: file.type, data: url.slice(url.indexOf(",") + 1), url });
+    };
+    r.onerror = () => { if (acct === acctTurn) add(el("div", "note err", escHtml(t("attach.unread")))); };
+    r.onloadend = ok; r.readAsDataURL(file);
+  }));
 }
 E("input").addEventListener("paste", (ev) => {
   const files = [...(ev.clipboardData?.items || [])].filter((i) => i.kind === "file").map((i) => i.getAsFile()).filter(Boolean);
@@ -2913,7 +3324,10 @@ composer.addEventListener("dragleave", () => composer.classList.remove("drop"));
 composer.addEventListener("drop", (ev) => { ev.preventDefault(); composer.classList.remove("drop"); [...(ev.dataTransfer?.files || [])].forEach(addImageFile); });
 E("attachbtn").addEventListener("click", async () => {
   if (!convCloud()) { E("attachfile").click(); return; }
-  for (const p of await invoke("pick_files")) await takePath(p);
+  const acct = acctTurn;
+  picking++;
+  let paths; try { paths = await invoke("pick_files"); } finally { picking--; }
+  await takePaths(paths, acct);
 });
 E("attachfile").addEventListener("change", () => { [...E("attachfile").files].forEach(addImageFile); E("attachfile").value = ""; });
 
@@ -2943,11 +3357,12 @@ const CLOUD_SKIP = /^(node_modules|target|dist|build|venv|__pycache__|vendor)$/;
 let cloudFiles = null; // { at, list } or the promise of it
 async function crawlCloud() {
   if (cloudFiles && (cloudFiles.then || Date.now() - cloudFiles.at < 30_000)) return (await cloudFiles).list;
+  const acct = acctTurn;
   const job = (async () => {
     const out = []; let queue = [""], asked = 0;
     while (queue.length && out.length < 3000 && asked < 80) {
       const now = queue.splice(0, 4); asked += now.length;
-      const got = await Promise.all(now.map((rel) => cloudList(rel).then((v) => [rel, v.entries], () => [rel, []])));
+      const got = await Promise.all(now.map((rel) => cloudList(rel, acct).then((v) => [rel, v.entries], () => [rel, []])));
       for (const [rel, entries] of got) for (const e of entries) {
         const p = rel ? rel + "/" + e.name : e.name;
         if (!e.dir) out.push(p);
@@ -2957,8 +3372,11 @@ async function crawlCloud() {
     return { at: Date.now(), list: out };
   })();
   cloudFiles = job;
-  try { cloudFiles = await job; } catch { cloudFiles = null; return []; }
-  return cloudFiles.list;
+  let got = null;
+  try { got = await job; } catch {}
+  if (acct !== acctTurn) return []; // the former account's names
+  cloudFiles = got;
+  return got ? got.list : [];
 }
 function closePopup() { if (popup) { popup.remove(); popup = null; } popItems = []; }
 // The word the caret is in, if it starts with / (at the very start) or @.
@@ -2986,7 +3404,9 @@ async function updatePopup() {
     items = prefs.snippets.filter((sn) => sn.n.toLowerCase().includes(q)).slice(0, 12)
       .map((sn) => ({ v: sn.v, n: sn.n, d: sn.v.replace(/\s+/g, " ").slice(0, 60) }));
   } else {
-    const cloud = convCloud(), root = cloud ? "" : shownFolder(); if (!cloud && !root) return closePopup();
+    const cloud = convCloud(), root = cloud ? "" : await workRoot();
+    if (root === null) return;
+    if (!cloud && !root) return closePopup();
     const q = pw.w.slice(1).toLowerCase();
     const files = cloud ? await crawlCloud() : await crawl(root);
     if (popWord()?.w !== pw.w) return; // typed on meanwhile
@@ -3041,9 +3461,9 @@ E("input").addEventListener("keydown", (ev) => {
 }, true);
 // Files dropped on the window (the app gets their paths): see takePath.
 listen("tauri://drag-drop", async (e) => {
-  const paths = (e.payload && e.payload.paths) || [];
+  const paths = (e.payload && e.payload.paths) || [], acct = acctTurn; // one account for the whole lot
   composer.classList.remove("drop");
-  for (const p of paths) await takePath(p);
+  await takePaths(paths, acct);
 });
 listen("tauri://drag-enter", () => composer.classList.add("drop"));
 listen("tauri://drag-leave", () => composer.classList.remove("drop"));
@@ -3052,7 +3472,7 @@ function handleSlash(text) {
   const [cmd, ...rest] = text.split(/\s+/), arg = rest.join(" ").toLowerCase();
   if (cmd === "/clear" || cmd === "/new") { newConversation(); return true; }
   if (cmd === "/handoff") { if (current) startHandoff(); else add(el("div", "note", escHtml(t("handoff.none")))); return true; }
-  if (cmd === "/plan") { planBy[current || ""] = !planOn(); drawPlanChip(); add(el("div", "note", escHtml(t(planOn() ? "plan.chipOn" : "plan.chipOff")))); return true; }
+  if (cmd === "/plan") { planBy[draftKey(current)] = !planOn(); drawPlanChip(); add(el("div", "note", escHtml(t(planOn() ? "plan.chipOn" : "plan.chipOff")))); return true; }
   if (cmd === "/model") {
     const ok = ["", "opus", "sonnet", "haiku", "fable"];
     if (ok.includes(arg) || arg === "default") { prefs.model = arg === "default" ? "" : arg; E("model").value = prefs.model; savePrefs(); }
@@ -3072,53 +3492,401 @@ function handleSlash(text) {
 }
 
 let echoText = null; // the first message of a new conversation, drawn before the server echoes it
-let lastSent = ""; // the last message sent from here, for ↑ and retry
+let boxEdits = 0; // up by one with every change its writer makes in the box
+function boxEdited() { boxEdits++; if (draftFor !== null) draftEdits[draftFor] = boxEdits; }
+E("input").addEventListener("input", boxEdited);
 let rewindSent = false; // the conversation being created is a rewind: its start is not the beginning
-// Unsent drafts, one per conversation (and one for a new one), kept across restarts.
-const DRAFTS_KEY = "c2ly-drafts";
+// Unsent drafts, one per conversation (and one for a new one), kept across restarts. What was not
+// sent and could not go back into its box is kept by the box it was written in, apart from what is
+// written there ({box, text, rewind}), until it is taken up again or thrown away.
+// Both are stored in one piece, what is kept under "~", by its box in few characters (so that a
+// draft put beside another takes hardly more room than it had): a write is done whole or not at all, so a
+// text that goes from one to the other is at every moment in one of them on the disk. (An earlier
+// version stored what is kept by itself, under KEPT_KEY.)
+// Each text has a number while the app runs, from box to box, into one and beside it: what is
+// stored is told by that, and not by its words, which may be another one's as well.
+const DRAFTS_KEY = "c2ly-drafts", KEPT_KEY = "c2ly-unsent";
 let drafts = {}; try { drafts = JSON.parse(localStorage.getItem(DRAFTS_KEY) || "{}") || {}; } catch {}
-let draftFor = "";
+const packKept = (k) => k.reduce((all, x) => { (all[x.box] ||= []).push(x.rewind ? { text: x.text, rewind: x.rewind } : x.text); return all; }, {});
+const unpackKept = (all) => Object.entries(all || {}).flatMap(([box, l]) => l.map((x) => (typeof x === "string" ? { box, text: x, rewind: null } : { box, ...x })));
+let kept = unpackKept(drafts["~"]); delete drafts["~"];
+const keptApart = []; // (those that were stored in the one piece already, before the other went, are there once)
+try { const had = kept.map((x) => x.box + "\n" + x.text); for (const x of JSON.parse(localStorage.getItem(KEPT_KEY) || "[]") || []) { const i = had.indexOf(x.box + "\n" + x.text); if (i < 0) keptApart.push(x); else had.splice(i, 1); } } catch {}
+kept.push(...keptApart);
+let textNo = 0;
+const draftNo = {}; // the number of the draft in each box
+/** All there is to store, by its number. */
+function textsNow() {
+  const all = new Map();
+  for (const box of Object.keys(draftNo)) if (!(box in drafts)) delete draftNo[box];
+  for (const [box, text] of Object.entries(drafts)) all.set((draftNo[box] ||= ++textNo), { box, text });
+  for (const x of kept) all.set((x.no ||= ++textNo), { box: x.box, text: x.text, rewind: x.rewind || null, beside: true });
+  return all;
+}
+let onDisk = textsNow(); // as they are stored
+const draftEdits = {}; // what `boxEdits` was when each was last written in
+let draftFor = null; // (none has been opened yet)
 function keepDraft() {
   const v = E("input").value;
-  if (v.trim()) drafts[draftFor] = v; else delete drafts[draftFor];
-  try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(drafts)); } catch {}
+  if (draftFor === null) { if (!v.trim()) return; draftFor = draftKey(current); }
+  if (v.trim() && !goneBoxes.has(draftFor)) drafts[draftFor] = v; else delete drafts[draftFor];
+  saveDrafts();
+}
+function packed(all) {
+  const d = {}, k = []; for (const x of all.values()) if (x.beside) k.push(x); else d[x.box] = x.text;
+  return JSON.stringify(k.length ? { ...d, "~": packKept(k) } : d);
+}
+function putBoxes(all) {
+  const what = packed(all), put = () => { try { localStorage.setItem(DRAFTS_KEY, what); return true; } catch { return false; } };
+  let ok = put();
+  const apart = localStorage.getItem(KEPT_KEY);
+  if (apart !== null) {
+    localStorage.removeItem(KEPT_KEY); // it is in the one piece now, or its room is needed for that
+    if (!ok && !(ok = put())) try { localStorage.setItem(KEPT_KEY, apart); } catch { for (const x of keptApart) onDisk.delete(x.no); }
+  }
+  if (ok) onDisk = all;
+  return ok;
+}
+/** Stores all of it. Without room for all: each change by itself, those that take least first, and
+ *  the others stay stored as they were, in the box where they were. */
+function storeDrafts() {
+  const now = textsNow(); if (putBoxes(now)) return true;
+  let done = new Set();
+  const was = () => onDisk, same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const mixed = (set, old = was()) => new Map([...now].map(([no, x]) => [no, set.has(no) ? x : old.get(no)]).filter(([, x]) => x));
+  // (A box holds one draft: one that comes into it, only with the one that leaves it.)
+  const withIt = (no) => {
+    const set = new Set(done);
+    for (let n = no; n !== undefined && !set.has(n);) { set.add(n); const x = now.get(n); n = x.beside ? undefined : [...was()].find(([m, y]) => m !== n && now.has(m) && !y.beside && y.box === x.box)?.[0]; }
+    return set;
+  };
+  putBoxes(mixed(done)); // what is gone makes room
+  const each = [...now.keys()].filter((no) => !same(now.get(no), was().get(no))).map(withIt).map((set) => [packed(mixed(set)).length, set]).sort((a, b) => a[0] - b[0]);
+  for (const [, set] of each) { const all = new Set([...done, ...set]); if (all.size > done.size && putBoxes(mixed(all))) done = all; }
+  return false;
+}
+/** Whether the words of that one are stored: as what it is, or still where it was. */
+const isStored = (no, x) => onDisk.get(no)?.text === x.text;
+/** No room for them: said once, and tried again until there is. */
+let draftsWait = 0, draftsTold = false, keptTold = false;
+function saveDrafts() {
+  clearTimeout(draftsWait); draftsWait = 0;
+  if (!storeDrafts()) draftsWait = setTimeout(saveDrafts, 10000);
+  owedDone();
+  const lost = [...textsNow()].filter(([no, x]) => !isStored(no, x)), draft = lost.some(([, x]) => !x.beside), beside = lost.some(([, x]) => x.beside);
+  if (draft && !draftsTold) add(el("div", "note err kept", escHtml(t("kept.draftOnlyNow"))));
+  if (beside && !keptTold) add(el("div", "note err kept", escHtml(t("kept.onlyNow"))));
+  draftsTold = draft; keptTold = beside;
+}
+/** Boxes that have another name from now on ([from, to]). Written down with it (`prefs.owed`) for
+ *  as long as something is stored under the former name: a restart goes on with it. */
+function renameBoxes(pairs, newer = false) {
+  pairs = pairs.filter(([from, to]) => from !== to);
+  const owed = [...(prefs.owed || []).map(([from, to]) => [from, pairs.find((p) => p[0] === to)?.[1] ?? to]), ...pairs].filter(([from, to]) => from !== to);
+  if (owed.length) prefs.owed = owed;
+  for (const [from, to] of pairs) moveDraft(from, to, newer);
+  owedDone();
+}
+function owedDone() {
+  if (!prefs.owed) return;
+  const boxes = new Set([...onDisk.values()].map((x) => x.box)), left = prefs.owed.filter(([from]) => boxes.has(from));
+  if (left.length) prefs.owed = left; else delete prefs.owed;
+  if (savePrefs()) return;
+  // No room to say whose they are, and they are stored under the name that whoever signs in with
+  // this key next goes by at first, who may be another employee: not stored at all, then.
+  const said = (prefsStored().owed || []).map(String), open = left.filter((x) => / \?/.test(x[0]) && !/ \?/.test(x[1]) && !said.includes(String(x))).map(([from]) => from);
+  if (open.length) putBoxes(new Map([...onDisk].filter(([, x]) => !open.includes(x.box))));
+}
+/** A box is a conversation's (or the new one's) and the employee's who writes in it (see
+ *  `connKey`): a conversation of a shared project is open to several. */
+const boxOf = (id, who) => (id || "new") + " " + who;
+const newDraft = (who) => boxOf("", who);
+const draftKey = (id) => boxOf(id, connKey());
+/** What was written in one box is another's from now on. Two texts are never made one: what is on
+ *  the screen, else the newer (`newer`: that of `from`), is the draft there, and the other is kept
+ *  beside it. */
+function moveDraft(from, to, newer = false) {
+  if (from === to) return;
+  const here = draftFor === from || draftFor === to; if (here) keepDraft();
+  textsNow(); // (each has its number)
+  const was = drafts[from], had = drafts[to], shown = here ? drafts[draftFor] : newer ? was || had : had || was;
+  // An empty box that is open takes what is there; not while something else is on its way out of it.
+  const takes = here && !shown && boxFree() && !withFiles() && !sending.size;
+  const draft = shown || (takes ? was || had : ""), two = [[had, draftNo[to]], [was, draftNo[from]]].filter(([x]) => x);
+  // (The same words twice are one: the one that is stored.)
+  const it = draft ? two.filter(([x]) => x === draft).sort((a, b) => isStored(b[1], { text: draft }) - isStored(a[1], { text: draft }))[0] : null;
+  const beside = two.filter(([x]) => x !== draft);
+  if (draftEdits[from] !== undefined) { draftEdits[to] = Math.max(draftEdits[to] || 0, draftEdits[from]); delete draftEdits[from]; }
+  for (const box of [from, to]) { delete drafts[box]; delete draftNo[box]; } if (draft) { drafts[to] = draft; draftNo[to] = it[1]; }
+  if (draftFor === from) draftFor = to;
+  kept = [...kept.map((x) => (x.box === from ? { ...x, box: to } : x)), ...beside.map(([text, no]) => ({ box: to, text, rewind: null, no }))];
+  drawKept(); saveDrafts();
+  if (takes && draft) intoBox(draft, null, false);
 }
 function switchDraft(id) {
+  boxTurn++;
+  if (typeof histLeave === "function") histLeave(); // what is being written, not what was looked at
   keepDraft();
-  draftFor = id || "";
+  draftFor = draftKey(id);
   const i = E("input"); i.value = drafts[draftFor] || ""; i.style.height = "auto";
   if (i.value) i.style.height = Math.min(i.scrollHeight, 240) + "px";
+  drawKept();
 }
+// A conversation that its owner deletes takes along what was written in it and not sent: once the
+// server says which it has deleted for this computer (an older one does not: then it stays). That
+// one is no longer in the list says nothing, the list has the latest ones only.
+const goneBoxes = new Set(); // nothing is kept for these any more, whatever comes late
+function convsGone(ids, who = connKey()) {
+  for (const id of ids) {
+    const box = boxOf(id, who); goneBoxes.add(box);
+    // What is on its way there goes no more, and does not come back.
+    for (const all of [unacked, sentLog]) for (const [no, u] of all) if (u.box === box) { u.back = "gone"; if (unacked.delete(no)) notWaited(no); }
+    if (box !== draftFor) { delete drafts[box]; delete draftNo[box]; delete draftEdits[box]; } // (else as it is left: keepDraft)
+  }
+  saveKept(kept.filter((x) => !goneBoxes.has(x.box)));
+}
+/** One that is in the list is there (put back from a backup under its old name). */
+function convsHere() { for (const c of sessions) goneBoxes.delete(boxOf(c.id, connKey())); }
 // Messages sent and not yet heard of by the server ({msg, typed, at} by id): a link that
 // died without a word takes what is written to it; these go again once connected (the
 // server takes an id once), and the text comes back to the box if they never arrive.
 const unacked = new Map();
+// Not answered at once: the link may be dead without knowing it; check it then.
+function probeSoon(id) { setTimeout(() => { if (unacked.has(id)) invoke("probe_link").catch(() => {}); }, 3000); }
+function messageId() { return "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 const UNACKED_GIVE_UP_MS = 3 * 60 * 1000;
-// Each entry belongs to the account it was written in: only that one sends it again.
-const connKey = () => { const c = activeConn(); return (c.profile || "") + "|" + (c.url || ""); };
+// Each entry belongs to the employee who wrote it (`conn`), and goes again only on a line the
+// server has said is theirs (`lineKnown`: the figures came on it, with the employee's number; the
+// key may be another's by now). One that begins a new conversation goes again only to a server
+// that takes it once, also when it was heard and its conversation not.
+let lineKnown = false;
 function resendUnacked() {
-  const here = connKey();
+  tooLate(); // the computer may have slept: what is over is not sent once more
+  if (!lineKnown) return;
+  const here = connKey(), sure = !!(lastUsage && lastUsage.rewind_ids);
   for (const [id, u] of unacked) {
-    if (u.conn !== here) continue;
+    if (u.conn !== here || (u.begins && !sure)) continue;
+    const s = sentLog.get(id); if (s) s.again = true;
     invoke("control", { msg: u.msg }).catch(() => {});
   }
 }
-setInterval(() => {
+function tooLate() {
   const now = Date.now();
   for (const [id, u] of unacked) {
-    if (now - u.at < UNACKED_GIVE_UP_MS) continue;
-    unacked.delete(id);
-    if (u.conn !== connKey()) continue; // another account's: its text is not put here
-    if (!E("input").value.trim() && u.typed) { E("input").value = u.typed; keepDraft(); }
-    add(el("div", "note err", escHtml(t("chat.notArrived"))));
+    if (now - u.at >= UNACKED_GIVE_UP_MS) giveBack(id);
   }
-}, 5000);
+}
+setInterval(tooLate, 5000);
+// Sent some seconds ago and not heard of yet: said above the box, with the words. Without it they
+// are nowhere to be seen until the server answers or they come back.
+const ON_ITS_WAY_MS = 3000;
+function drawOnItsWay() {
+  const now = Date.now(), here = connKey();
+  const mine = [...unacked.values()].filter((u) => u.box === draftFor && u.conn === here && !u.heard && now - u.at >= ON_ITS_WAY_MS);
+  const old = document.getElementById("onway");
+  if (!mine.length) { if (old) old.remove(); return; }
+  const x = mine[0].typed || "📎", text = t("onway.text", { n: mine.length, text: x.length > 60 ? x.slice(0, 60) + "…" : x });
+  if (old) { if (old.textContent !== text) old.textContent = text; return; }
+  const bar = el("div", "rewind onway", ""); bar.id = "onway"; bar.textContent = text;
+  E("rewind").after(bar);
+}
+setInterval(() => { if (unacked.size || document.getElementById("onway")) drawOnItsWay(); }, 1000);
+/** The new conversation of this message is not coming (or not from here): nothing waits for it.
+ * What a later message waits for is left alone. */
+function notWaited(id) { if (newFor === id && id) { wantNew = false; newFor = null; echoText = null; rewindSent = false; } }
+
+// (Kept by the connection alone before, and once for all of them: given to the employee it is
+// known by, once, and to nobody when it is about to be, or may have become, another's.)
+const surelyOne = (c) => !!knownMe(c) && !c.invite && !c.needInvite && !c.pending && c.prevProfile === undefined && new Set(Object.values(c.me)).size === 1;
+{ const owed = prefs.owed; delete prefs.owed; if (owed) renameBoxes(owed); }
+if (!prefs.byOwner) {
+  // (As they were then: one may have become another's since, and no more be stored of it than that.)
+  const were = prefs.connections.map((c) => c.ex ? { ...c, me: { [idKey(c)]: c.ex } } : c);
+  for (const c of prefs.connections) delete c.ex;
+  const pairs = were.filter(surelyOne).map((c) => ["new " + c.id, newDraft(ownerOf(c))]);
+  if (were.length === 1 && surelyOne(were[0])) {
+    const me = ownerOf(were[0]);
+    pairs.push(["", newDraft(me)]);
+    // (The one history of before: it goes there in cli.js. None: the room is for the rest.)
+    try { if (localStorage.getItem("c2ly-history")) prefs.histFor = me; } catch {}
+    // (A conversation's by its number alone.)
+    for (const id of new Set([...Object.keys(drafts), ...kept.map((x) => x.box)])) if (id && !/ /.test(id)) pairs.push([id, boxOf(id, me)]);
+  }
+  for (const g of prefs.localGone || []) { const c = were.find((x) => x.id === g.conn); if (c) g.conn = surelyOne(c) ? ownerOf(c) : ""; }
+  prefs.localGone = (prefs.localGone || []).filter((g) => g.conn);
+  prefs.byOwner = 1; renameBoxes(pairs); savePrefs(); // (stored with what is still owed of it, or not at all)
+}
+function saveKept(all) { kept = all; drawKept(); saveDrafts(); return kept.every((x) => isStored(x.no, x)); }
+/** Whether its words are stored, as this or still as the draft they were (`from`: it was the draft
+ *  of that box until now, and is it no more). */
+function keepUnsent(box, text, rewind, from = null) {
+  if (goneBoxes.has(box)) return true;
+  const x = { box, text, rewind: rewind ? { session: rewind.session, at: rewind.at, since: rewind.since } : null };
+  if (from !== null && drafts[from]) { textsNow(); x.no = draftNo[from]; delete drafts[from]; delete draftNo[from]; }
+  return saveKept([...kept, x]);
+}
+function drawKept() {
+  document.querySelector("#keptbar")?.remove();
+  const mine = kept.filter((x) => x.box === draftFor); if (!mine.length) return;
+  const x = mine[0], bar = el("div", "rewind", "<span></span>"); bar.id = "keptbar";
+  bar.querySelector("span").textContent = t(x.rewind ? "kept.rewrite" : "kept.message", { n: mine.length, text: x.text.length > 60 ? x.text.slice(0, 60) + "…" : x.text });
+  const button = (k, f) => { const b = el("button", ""); b.type = "button"; b.textContent = t(k); b.addEventListener("click", f); bar.appendChild(b); };
+  button(x.rewind ? "kept.goOn" : "kept.toBox", () => {
+    if (x.box !== draftFor || !boxFree()) { tell(t("kept.full")); return; } // what is being written stays
+    kept = kept.filter((y) => y !== x); draftNo[draftFor] = x.no; intoBox(x.text, x.rewind, true); drawKept(); // (stored once, as the draft it is now)
+  });
+  button("kept.drop", async () => { if (await askConfirm(t("kept.dropAsk", { text: x.text }), t("kept.drop"), true)) saveKept(kept.filter((y) => y !== x)); });
+  E("rewind").after(bar);
+}
+// (A send that waits for its files is to take along what was there when it was pressed.)
+const boxFree = () => !E("input").value.trim() && !rewindFrom && !sendWhenDone;
+/** Words into the open box, to be looked at and sent again: as what they were. */
+function intoBox(text, rewind, focus) {
+  boxEdited();
+  if (rewind) startRewind(rewind.session, rewind.at, text, rewind.since, focus, true);
+  else { const i = E("input"); i.value = text; i.style.height = "auto"; i.style.height = Math.min(i.scrollHeight, 240) + "px"; if (focus) i.focus(); }
+  keepDraft();
+}
+// What was sent, by id ({typed, box, conn, rewind}): an answer that comes later is for that one,
+// whatever was sent since. `box` becomes the new conversation's once it is known.
+const sentLog = new Map();
+let lastHere = null; // the last of them
+function noteSent(id, u) {
+  sentLog.set(id, u); lastHere = u;
+  if (sentLog.size > 200) for (const k of sentLog.keys()) if (k !== id && !unacked.has(k)) { sentLog.delete(k); break; }
+}
+/** Pictures or files are beside the box: old words put there would go along with them. */
+const withFiles = () => pending.length > 0 || attaching.size > 0 || uploads.some((u) => !u.panel);
+/** Whether the box still holds this message as it was sent: not the same words written again. */
+const inBox = (id, u) => !!u && sending.has(id) && u.edits === boxEdits && !sendWhenDone && !rewindFrom && E("input").value.trim() === u.typed;
+/** It was not sent: its words go back to where they were written, whichever conversation or
+ * account is open by now, and are never sent again by themselves. Into the box when that is open
+ * and free, else kept beside it. `why` is said first. */
+function backToBox(id, u, why = "") {
+  const mine = u.conn === connKey(); // (it is of no concern to another employee)
+  const say = (k) => { if (mine) add(el("div", "note err kept", escHtml((why ? why + " " : "") + t(k)))); };
+  if (u.back || goneBoxes.has(u.box)) return; // once
+  u.back = "kept";
+  if (!u.typed) { say("chat.notSentBare"); return; }
+  // (Not into the box while a new conversation is about to open in its place.)
+  // (The box may still hold them, when the answer is quicker than the end of the sending.)
+  if (mine && u.box === draftFor && !newFor && ((boxFree() && !withFiles()) || inBox(id, u))) { u.back = "box"; intoBox(u.typed, u.rewind, false); say("chat.notSentBox"); return; }
+  keepUnsent(u.box, u.typed, u.rewind);
+  say(u.box === draftFor ? "chat.notSentKept" : "chat.notSentThere");
+}
+/** It did not leave this computer (`from`: the box it was in; why, is said apart). Still in its box
+ * as it was, it stays there as what it was; else what was written since stays, and it is kept beside. */
+function notGone(id, from) {
+  const u = sentLog.get(id); unacked.delete(id);
+  if (!u || u.back) return;
+  u.back = "box";
+  if (u.box === draftFor && inBox(id, u)) { if (u.rewind) startRewind(u.rewind.session, u.rewind.at, u.typed, u.rewind.since, false, true); return; }
+  const there = from !== draftFor && draftIs(from, u); // left with it still in there
+  if (there && !u.rewind) return;
+  if (u.typed) keepUnsent(u.box, u.typed, u.rewind, there ? from : null);
+}
+/** Whether that draft is this message as it was sent, and was not written again since. */
+const draftIs = (box, u) => (draftEdits[box] || 0) <= u.edits && (drafts[box] || "").trim() === u.typed;
+/** The server did not take it on after all; why, is said apart (`error`). */
+function refusedMsg(id) {
+  const u = sentLog.get(id) || unacked.get(id);
+  unacked.delete(id); notWaited(id);
+  if (u) backToBox(id, u);
+}
+/** An error in the conversation that is open. After a turn that failed, the last message written
+ * here may be put into the box again: that one, and nothing is sent without its writer. */
+function errorNote(text, live) {
+  const n = add(el("div", "note err", escHtml(serverText(text)))), u = lastHere;
+  if (!live || renderAt || !u || u.back || !u.typed || u.box !== draftFor || u.conn !== connKey() || /^Your message was not sent/.test(text)) return;
+  const b = el("button", "ghost small retry", ""); b.type = "button"; b.textContent = t("msg.again");
+  b.addEventListener("click", () => {
+    if (u.back) { b.remove(); return; } // it has come back by itself
+    if (u.box !== draftFor || !boxFree()) { tell(t("kept.full")); return; }
+    b.remove(); intoBox(u.typed, null, true);
+  });
+  n.appendChild(b);
+}
+/** A message that did not arrive in time. */
+function giveBack(id, why = "") {
+  const u = unacked.get(id); if (!u) return;
+  unacked.delete(id); notWaited(id);
+  if (u.heard) return; // it has come: only its conversation was not heard of
+  backToBox(id, sentLog.get(id) || u, why);
+}
+/** Whose box it is: the account, and the conversation or the new one that is being written. */
+let boxTurn = 0; // up by one with every change of conversation
+// Up by one with every change of account: whatever waited over it belongs to the former one, and
+// does nothing any more. (A connection's name is not enough: one may come back to it.)
+let acctTurn = 0;
+/** Another account comes into use: what the former one had under way or had chosen ends here. */
+function accountLeft() {
+  acctTurn++; boxTurn++;
+  for (const u of uploads) u.state = "cancelled";
+  uploads = []; pending = []; pendingFolder = null; sendWhenDone = null; handoff = null; attaching.clear();
+  for (const k of Object.keys(downloads)) delete downloads[k];
+  cloudFiles = null;
+  if (reportDlg) { reportDlg.remove(); reportDlg = null; }
+  // A copy of the one's conversations or files that is being made, or put back, is not the other's.
+  Object.assign(lb, { busy: false, restoring: false, error: "" });
+  if (imWait) imWait.reject(new Error("another account is in use now")); imWait = null; Object.assign(im, { busy: false, note: "" });
+  if (ex.busy) invoke("download_end", { id: ex.id, ok: false }).catch(() => {}); Object.assign(ex, { busy: false, error: "", path: "", id: "" });
+  if (typeof cloudForget === "function") cloudForget();
+  // What was sent waits under its employee's name; nothing on the next one's page is taken for it.
+  wantNew = false; newFor = null; echoText = null; rewindSent = false; sentImages = []; lastHere = null;
+  if (refining) refineBusy(false);
+  refineUndo = null; E("refineundo").hidden = true;
+  if (typeof shellForget === "function") shellForget();
+  drawAttachments();
+}
+/** The same when part of it may have been said already while the line was down: what is written in
+ * it is read from the server, or it would stand at "starting" for ever. */
+function openMadeLate(session) { echoText = null; if (lastHere && lastHere === sentLog.get(newFor)) sentImages = []; if (openMade(session)) loadHistory(session); }
+/** The new conversation that was waited for is there. It opens by itself, but not over another one
+ * in which something is being written, sent or attached: then it is only said, with the way to it. */
+function openMade(session) {
+  const s = sentLog.get(newFor), own = sending.has(newFor), still = inBox(newFor, s), text = E("input").value.trim();
+  if (s) { s.box = boxOf(session, s.conn); s.rewind = null; }
+  folderCreated(session);
+  const busy = (text && !still) || attaching.size || picking || rewindFrom || [...sending.keys()].some((x) => x !== newFor)
+    || uploads.some((u) => !u.panel) || pending.some((p) => !(own && s && (s.images || []).includes(p)));
+  if (current && busy) {
+    notWaited(newFor); wantNew = false; newFor = null;
+    const n = add(el("div", "note", escHtml(t("chat.newReady")))), b = el("button", "ghost small", ""); b.type = "button"; b.textContent = t("chat.newOpen");
+    b.addEventListener("click", () => openConv(session)); n.appendChild(b);
+    return false;
+  }
+  if (current) boxTurn++;
+  if (still) { E("input").value = ""; pendingFolder = null; }
+  planBy[draftKey(session)] = planBy[draftKey("")]; planBy[draftKey("")] = false; current = session; wantNew = false; newFor = null; resetChat(null); tabsAdd(session);
+  // What is in the box, and is typed from now on, belongs to the new conversation.
+  textsNow(); { const no = draftNo[draftFor]; delete drafts[draftFor]; delete draftNo[draftFor]; draftFor = draftKey(session); if (!drafts[draftFor]) draftNo[draftFor] = no; } keepDraft(); drawKept();
+  // The first message shows at once; Claude's process (and the device's MCP servers)
+  // can take a while to start, so a note says so until the first event arrives.
+  if (lastMark === undefined && !rewindSent) lastMark = null; // a fresh conversation: nothing before its first message
+  rewindSent = false;
+  if (echoText != null) { render("user", echoText); add(el("div", "note starting", escHtml(t("chat.starting")))); }
+  return true;
+}
+const boxNow = () => String(boxTurn);
+const sending = new Map(); // the messages on their way out of the box: id → what it held, and whose draft it was
 async function sendMsg() {
-  const typed = E("input").value.trim();
-  // Files still on their way: the message goes by itself once they are there.
+  // Pressed again while the same words are still on their way out: once is enough.
+  const held = boxNow() + "\n" + boxEdits; if ([...sending.values()].some((s) => s.held === held)) return;
+  const id = messageId(); sending.set(id, { held, draft: draftFor });
+  try {
+    return await sendNow(id);
+  } finally { sending.delete(id); const u = sentLog.get(id); if (u) delete u.images; } // (pictures are large)
+}
+async function sendNow(id) {
+  const from = current; // before anything waits: it is this conversation that is written to
+  const box = boxNow(), acct = acctTurn, at = sending.get(id), images0 = pending.slice();
+  const typed = E("input").value.trim(), edits = boxEdits;
+  // Being read: a moment, and it is pressed again with everything in sight.
+  if (attaching.size) { sendWhenDone = null; add(el("div", "note", escHtml(t("up.reading")))); return; }
+  // Files still on their way: the message goes by itself once they are there (uploadsSettled).
   if (uploads.some((u) => !u.panel && (u.state === "waiting" || u.state === "sending"))) {
     if (!sendWhenDone) add(el("div", "note", escHtml(t("up.wait"))));
-    sendWhenDone = current || "new";
+    sendWhenDone = { box, typed, edits, redo: rewindFrom, images: images0, files: uploads.filter((u) => !u.panel), to: sendTo() };
     return;
   }
   sendWhenDone = null;
@@ -3126,28 +3894,65 @@ async function sendMsg() {
   if (!typed && !pending.length && !ups.length) return;
   closePopup();
   const clear = () => { E("input").value = ""; E("input").style.height = "auto"; drawBang(); keepDraft(); };
-  if (bangOn()) { remember(typed); if (await runBang(typed.slice(1))) clear(); return; }
+  if (bangOn()) {
+    remember(typed);
+    if (!(await runBang(typed.slice(1)))) return;
+    if (box === boxNow()) clear(); else if ((drafts[at.draft] || "").trim() === typed) delete drafts[at.draft];
+    return;
+  }
   if (!pending.length && !ups.length && handleSlash(typed)) { remember(typed); clear(); return; }
+  // Their files are locked: nothing is sent, the words stay in the box, and it is said why.
+  if (typeof vaultHolds === "function" && vaultHolds()) return;
+  // Another one was opened meanwhile, or another account is in use: the draft stays where it was
+  // written, and that is said, or it would be taken for sent.
+  // (A conversation may also have opened by itself, and put away what was to be written anew.)
+  const redo = rewindFrom;
+  const left = () => {
+    if (acct !== acctTurn) return true; // (what another employee wrote is of no concern to this one)
+    if (box === boxNow() && rewindFrom === redo) return false;
+    if (redo) { add(el("div", "note err", escHtml(t("chat.notSentThere")))); return true; }
+    add(el("div", "note err", escHtml(t("chat.leftUnsent", { n: from ? listed().find((c) => c.id === from)?.title || "…" : t("slash.clear") }))));
+    return true;
+  };
+  // The line has just come up, and the server has not said yet whose it is.
+  const ours = async () => {
+    if (!online || lineKnown || (await whenOnline(15000)) || !online) return !left();
+    if (!left()) add(el("div", "note err", escHtml(t("chat.notSent", { err: serverText(NOT_SAID) }))));
+    return false;
+  };
   const own = pending.length || ups.length ? null : await expandCustom(typed);
-  const said = takeShellNotes() + (own ?? typed);
+  if (left() || !(await ours())) return;
+  const said = own ?? typed;
   // Files that went to the cloud container: the message ends with where they are.
   let text = said + (ups.length ? (said ? "\n\n" : "") + FILES_MARK + " " + ups.map((u) => u.remote).join(" | ") : "");
   // A conversation kept on this computer goes back to the server first.
-  if (typeof ensureOnServer === "function" && !(await ensureOnServer(rewindFrom ? rewindFrom.session : current))) return;
+  if (typeof ensureOnServer === "function" && !(await ensureOnServer(rewindFrom ? rewindFrom.session : from))) return;
+  if (left() || !(await ours())) return;
+  const known = !!(lastUsage && lastUsage.rewind_ids);
+  // Where it belongs: the empty page it was begun on may have become its conversation meanwhile.
+  const made = current, home = () => (made ? draftKey(made) : at.draft || draftKey(from));
   try {
-    if (!current) { wantNew = true; echoText = text; }
-    const images = pending.map(({ media_type, data }) => ({ media_type, data }));
-    sentImages = pending.map((a) => a.url);
+    // Files first, as the owner asked; a refusal or a failure stops the send.
+    if (rewindFrom && !E("rwfiles").hidden && E("rwfiles").querySelector("input").checked) {
+      if (!(await restoreSince(rewindFrom.session, rewindFrom.since)) || left()) return;
+    }
+    text = takeShellNotes(at.draft) + text;
+    if (!current) { wantNew = true; newFor = id; newKnown = known; echoText = text; rewindSent = false; }
+    const images = images0.map(({ media_type, data }) => ({ media_type, data }));
+    sentImages = images0.map((a) => a.url);
     const folder = pendingFolder || (!current && !prefs.noFolder ? prefs.lastFolder || activeConn().root || null : null);
     if (rewindFrom) {
       const r = rewindFrom;
-      // Files first, as the owner asked; a refusal or a failure stops the send.
-      if (!E("rwfiles").hidden && E("rwfiles").querySelector("input").checked && !(await restoreSince(r.session, r.since))) return;
       cancelRewind();
-      wantNew = true; echoText = text; rewindSent = true;
-      await invoke("control", { msg: { t: "chat_rewind", session: r.session, at: r.at || undefined, text, model: prefs.model || null, effort: prefs.effort || null, images, plan: planOn() } });
+      wantNew = true; newFor = id; newKnown = known; echoText = text; rewindSent = true;
+      folderSent(null, listed().find((c) => c.id === r.session)?.folder); // the new one works where the old one did
+      // A server that does not know the id would do it twice: there it is not sent again.
+      const msg = { t: "chat_rewind", id: known ? id : undefined, session: r.session, at: r.at || undefined, text, model: prefs.model || null, effort: prefs.effort || null, images, plan: planOn() };
+      noteSent(id, { typed, box: home(), conn: connKey(), rewind: r, images: images0, edits });
+      if (known) unacked.set(id, { msg, typed, at: Date.now(), conn: connKey(), box: home(), begins: true, rewind: r });
+      await invoke("control", { msg }).catch((e) => { folderNotSent(null); notGone(id, at.draft); throw e; });
+      probeSoon(id);
     } else {
-      const id = "m" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
       const agentNew = !current && typeof newAgent !== "undefined" && newAgent !== "claude" ? newAgent : null;
       // Claude's model and effort go to Claude only; another assistant gets its own picks.
       const who = typeof convAgent === "function" ? convAgent() || "claude" : "claude";
@@ -3157,17 +3962,25 @@ async function sendMsg() {
       if (to && !/^\s*[@＠]/.test(text)) text = "@" + agentName(to) + " " + text;
       if (to) { replyTo = null; drawAgentChip(); }
       const msg = { t: "chat_send", session: current, text, model: other ? agentPick("model", other) : prefs.model || null, effort: other ? agentPick("effort", other) : prefs.effort || null, images, folder, plan: planOn(), place: !current && cloudOn() ? (newPlace === "cloud" ? "cloud" : "computer") : null, ask: cloudOn() ? !!prefs.askFirst : null, agent: agentNew, id };
-      unacked.set(id, { msg, typed, at: Date.now(), conn: connKey() });
-      await invoke("control", { msg }).catch((e) => { unacked.delete(id); throw e; });
+      noteSent(id, { typed, box: home(), conn: connKey(), images: images0, edits });
+      unacked.set(id, { msg, typed, at: Date.now(), conn: connKey(), box: home(), begins: !current && known });
+      folderSent(from, folder);
+      await invoke("control", { msg }).catch((e) => { folderNotSent(from); notGone(id, at.draft); throw e; });
       if (!current) { newPlace = "computer"; if (typeof newAgent !== "undefined") newAgent = "claude"; } // the next new conversation starts on this computer, with Claude, again
-      // Not answered at once: the link may be dead without knowing it; check it now.
-      setTimeout(() => { if (unacked.has(id)) invoke("probe_link").catch(() => {}); }, 3000);
+      probeSoon(id);
     }
     follow = true; keepBottom(); // a sent message always brings its answer into view
-    pendingFolder = null;
-    if (typed) { lastSent = typed; remember(typed); }
-    E("input").value = ""; E("input").style.height = "auto"; pending = []; uploads = uploads.filter((u) => u.panel); drawAttachments(); keepDraft(); drawBang();
-  } catch (err) { wantNew = false; add(el("div", "note err", escHtml(t("chat.notSent", { err: serverText(String(err)) })))); }
+    if (typed) remember(typed, sentLog.get(id)?.conn);
+    // What went is taken away, and only that: the box may be another conversation's by now, or
+    // another account's, with words, pictures and a folder of its own.
+    const back = sentLog.get(id)?.back === "box"; // refused already, and its words are in the box again
+    if (box === boxNow()) {
+      pendingFolder = null;
+      if (!back && boxEdits === edits && E("input").value.trim() === typed) { E("input").value = ""; E("input").style.height = "auto"; }
+    }
+    if (!back && at.draft !== draftFor && draftIs(at.draft, { typed, edits })) { delete drafts[at.draft]; saveDrafts(); }
+    pending = pending.filter((p) => !images0.includes(p)); uploads = uploads.filter((u) => !ups.includes(u)); drawAttachments(); keepDraft(); drawBang();
+  } catch (err) { notWaited(id); if (acct === acctTurn) add(el("div", "note err", escHtml(t("chat.notSent", { err: serverText(String(err)) })))); }
 }
 E("send").addEventListener("click", sendMsg);
 
@@ -3177,7 +3990,7 @@ E("send").addEventListener("click", sendMsg);
 // wins and the result is dropped.
 let refining = null;   // the draft sent for refining, while we wait
 let refineUndo = null; // the draft the last result replaced
-function setInput(v) { const i = E("input"); i.value = v; i.style.height = "auto"; i.style.height = Math.min(i.scrollHeight, 240) + "px"; keepDraft(); }
+function setInput(v) { boxEdited(); const i = E("input"); i.value = v; i.style.height = "auto"; i.style.height = Math.min(i.scrollHeight, 240) + "px"; keepDraft(); }
 function refineBusy(on) { refining = on ? E("input").value.trim() : null; E("refine").disabled = on; E("refine").classList.toggle("busy", on); E("refine").querySelector("span").textContent = t(on ? "refine.busy" : "refine.btn"); }
 function refineNote(text, err) { const n = el("div", "note" + (err ? " err" : "") + " refinenote", escHtml(text)); add(n); setTimeout(() => n.remove(), 6000); }
 async function refineDraft() {
@@ -3214,7 +4027,28 @@ document.addEventListener("compositionstart", () => { imeOn = true; }, true);
 document.addEventListener("compositionend", () => { imeOn = false; imeEnd = performance.now(); }, true);
 function imeBusy(ev) { return ev.isComposing || imeOn || ev.keyCode === 229 || performance.now() - imeEnd < 80; }
 E("input").addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey && !imeBusy(ev)) { ev.preventDefault(); sendMsg(); } });
-E("halt").addEventListener("click", () => { if (current) invoke("control", { msg: { t: "chat_stop", session: current } }).catch(() => {}); });
+/** "Do not go on by itself", in the note that says so: for that turn alone, whatever the
+ *  conversation is at when it is pressed (one from before turns had names: "-"). Not reached, it can be pressed again. */
+let resumeTurn = "";
+function resumeOff(s, n, turn) {
+  const b = el("button", "ghost small retry", ""); b.type = "button"; b.textContent = t("resume.cancel");
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { await invoke("control", { msg: { t: "chat_stop", session: s, turn: turn || "-" } }); }
+    catch (e) { b.disabled = false; if (s === current) errorNote(String(e?.message || e)); return; }
+    b.remove(); n.appendChild(el("span", "", " " + escHtml(t("resume.cancelled"))));
+  });
+  return b;
+}
+// Stop ends this computer's part first, line or no line; the server hears of it now, or
+// from the app once it is reached again.
+async function haltTurn(s) {
+  // Said over the line there is at this moment, or not at all: what is there later may be another turn.
+  // (One the server names is told again once it is reached.)
+  const r = await invoke("stop_here", { session: s, all: false }).catch(() => null);
+  if (r && !r.told && s === current) add(el("div", "note", escHtml(t(r.known ? "stop.here" : "stop.onlyHere"))));
+}
+E("halt").addEventListener("click", () => { if (current) haltTurn(current); });
 // Our own drop-downs: the <select> keeps the value (slash commands and the settings
 // read and set it) and stays hidden; a button shows the choice and opens the app's
 // own menu instead of the system's list. `chip` for the composer's chips, else a
@@ -3308,14 +4142,32 @@ listen("c2ly-chat", (e) => {
   if (v.t === "event" && v.kind === "error" && !v.session && typeof agentErr === "function" && agentErr(v.text)) return;
   if (v.t === "event" && v.kind === "share") { onShare(v.session, v.text); return; }
   if (v.t === "event" && v.kind === "shell_done") { if (typeof onShellDone === "function") onShellDone(v.text); return; }
+  if (v.t === "event" && !v.session && (v.kind === "vault" || v.kind === "vault_error")) { if (typeof onVault === "function") onVault(v.kind, v.text); return; }
   // The subscription, invoices and support tickets: they carry secret links, so they go
   // to their own code before anything is copied into the log a problem report carries.
   if (v.t === "event" && !v.session && /^(sub|inv|tk)_/.test(v.kind)) { if (typeof onBilling === "function") onBilling(v.kind, v.text); return; }
   // Terminal companion pairing code is one-time secret: never copy into recent log.
   if (v.t === "event" && !v.session && v.kind === "companion_pair") { showCompanionPair(v.text); return; }
+  // What was searched for and found is of the conversations too: only how much it was is noted.
+  if (v.t === "chat_search_hits") { logRecent(v.t, v.hits.length + " found"); onHits(v); return; }
   if (v.t !== "history" && v.t !== "sessions") logRecent(v.t === "event" ? "event:" + v.kind : v.t, v.t === "event" ? (v.session || "").slice(0, 8) + " " + v.text : JSON.stringify(v));
   if (v.kind === "report_ok") { reportSent(v.text); return; }
-  if (v.kind === "accepted") { unacked.delete(v.text); return; }
+  if (v.kind === "accepted") {
+    // For one that begins a conversation twice: that it has come, and then with the new one.
+    const u = unacked.get(v.text), made = !!v.session && (!u || v.session !== u.msg.session);
+    if (u && u.begins && !made) { u.heard = true; return; }
+    if (!u || !u.begins) leadAccepted(u);
+    unacked.delete(v.text);
+    if (made) {
+      madeFor.set(v.session, v.text);
+      // What it was sent for is in there from now on, also when it is refused only then.
+      const s = sentLog.get(v.text); if (s) { s.box = boxOf(v.session, s.conn); s.rewind = null; }
+    }
+    return;
+  }
+  // Not taken after all (the reason comes apart): nothing is waited for, nor sent again.
+  if (v.kind === "refused") { refusedMsg(v.text); return; }
+  if (leadEvent(v)) return;
   if (v.kind === "acct_button") { try { const b = JSON.parse(v.text); if (account) account.ask_button = b.text || ""; } catch {} if (settingsOpen && (currentTab === "account" || currentTab === "subscription")) renderSettings(); return; }
   if (v.kind === "account_ask_ok") { acctAskBusy = false; acctAskNote = t("acct.askSent"); if (settingsOpen) renderSettings(); return; }
   if (v.kind === "error" && !v.session && acctAskBusy) { acctAskBusy = false; if (settingsOpen) renderSettings(); }
@@ -3337,40 +4189,50 @@ listen("c2ly-chat", (e) => {
   if (v.kind === "shop") { try { shop = JSON.parse(v.text); } catch {} shopBusy = false; if (settingsOpen && currentTab === "account") renderSettings(); return; }
   if (v.t === "sessions") {
     // Finished while another conversation was open: marked done until it is opened.
-    for (const c of v.sessions) if (!c.running && c.id !== current && sessions.some((o) => o.id === c.id && o.running)) doneNew.add(c.id);
-    sessions = v.sessions; drawList(); if (typeof localSync === "function") localSync(); return; }
-  if (v.t === "chat_search_hits") {
-    if (v.q !== filter) return;
-    hits = {}; for (const h of v.hits) hits[h.session] = h.snippet;
-    if (localHits.q === v.q) Object.assign(hits, localHits.map);
-    hitsFor = v.q; drawList(); return;
-  }
+    const steps = (v.lead && v.lead.steps) || {}; // the panel tells of those
+    for (const c of v.sessions) if (!c.running && c.id !== current && !steps[c.id] && sessions.some((o) => o.id === c.id && o.running)) doneNew.add(c.id);
+    sessions = v.sessions; convsHere(); guestNeeds(); cardsListed(); foldersListed(); organizeHeard(v.organize); leadHeard(v.lead); drawList(); if (typeof localSync === "function") localSync(); reportTitles(); tellGone();
+    // The line broke between the word which conversation is the one waited for and the word that
+    // it is there: the list has it.
+    const lost = newFor && [...madeFor].find(([s, id]) => id === newFor && sessions.some((c) => c.id === s));
+    if (lost) { madeFor.delete(lost[0]); openMadeLate(lost[0]); }
+    return; }
+  // (Of whom this line is, is known from its figures on: before that nothing is thrown away.)
+  if (v.t === "deleted") { if (lineKnown) convsGone(v.sessions.filter((id) => !isLocal(id))); return; }
   if (v.t === "history") {
-    if (typeof exportPage === "function" && exportPage(v)) return;
+    if (!v.live && typeof exportPage === "function" && exportPage(v)) return;
     if (v.session !== current) return;
     if (v.before) {
       // An older page: draw it apart, then put it on top, keeping the view where it was.
       msgs.querySelector("button.more")?.remove();
-      const keepTurn = turn; turn = null; lastMark = undefined;
+      const keepTurn = turn, keepAuto = autoNext; turn = null; autoNext = null; lastMark = undefined;
       sink = document.createElement("div");
       for (const r of v.events) { renderAt = r.at; render(r.kind, r.text); }
       renderAt = 0;
       closeTurn();
-      const box = sink; sink = null; turn = keepTurn;
+      const box = sink; sink = null; turn = keepTurn; autoNext = keepAuto;
       const from = msgs.scrollHeight;
       msgs.prepend(...box.childNodes);
       if (v.more) msgs.prepend(moreButton());
       msgs.scrollTop += msgs.scrollHeight - from;
     } else {
+      const put = keepCards(v.session);
       resetChat(v.events.length ? null : "chat.nothing");
       if (!v.more) lastMark = null; // the whole conversation: its start is known
       for (const r of v.events) { renderAt = r.at; render(r.kind, r.text); }
       renderAt = 0;
       closeTurn();
+      echoText = null; // the bubble it was drawn in is gone: the message is in the history, or is still to be heard
+      // The reply being written, as far as it is.
+      const { thinking, text } = v.so_far || {};
+      if (thinking) render("thinking_delta", thinking);
+      if (text) render("delta", text);
       tickLive();
-      if (!sessions.find((c) => c.id === current)?.running) expireCards();
+      put();
+      const known = sessions.find((c) => c.id === current); cardsUnsure = known ? null : current;
+      if (known && !known.running) expireCards();
       if (v.more) msgs.prepend(moreButton());
-      idleNote(v.events);
+      if (!thinking && !text) idleNote(v.events);
       placeLive();
       follow = true; keepBottom();
     }
@@ -3392,15 +4254,9 @@ listen("c2ly-chat", (e) => {
     justJoined = false; if (settingsOpen && (currentTab === "account" || currentTab === "subscription")) renderSettings(); return; }
   if (v.kind === "created") {
     lastTitle = v.text;
-    if (wantNew || !current) {
-      planBy[v.session] = planBy[""]; planBy[""] = false; current = v.session; wantNew = false; resetChat(null); tabsAdd(v.session);
-      keepDraft(); draftFor = v.session; // what is typed from now on belongs to the new conversation
-      // The first message shows at once; Claude's process (and the device's MCP servers)
-      // can take a while to start, so a note says so until the first event arrives.
-      if (lastMark === undefined && !rewindSent) lastMark = null; // a fresh conversation: nothing before its first message
-      rewindSent = false;
-      if (echoText != null) { render("user", echoText); add(el("div", "note starting", escHtml(t("chat.starting")))); }
-    }
+    // Which message it is for, when the server says so: only the one waited for here is opened.
+    const by = madeFor.get(v.session); madeFor.delete(v.session);
+    if (by ? by === newFor : !(newFor && newKnown) && (wantNew || !current)) { if (by && (sentLog.get(by) || {}).again) openMadeLate(v.session); else openMade(v.session); }
     invoke("control", { msg: { t: "chat_list" } }).catch(() => {});
     return;
   }
@@ -3409,7 +4265,7 @@ listen("c2ly-chat", (e) => {
     if (v.kind === "user" && echoText != null && v.text === echoText) { echoText = null; return; }
     if (v.kind === "user") echoText = null;
   }
-  if (v.kind === "plan" && v.text === "off") { planBy[v.session] = false; drawPlanChip(); return; }
+  if (v.kind === "plan" && v.text === "off") { planBy[draftKey(v.session)] = false; drawPlanChip(); return; }
   if ((v.kind === "question" || v.kind === "plan") && v.session) {
     const c = sessions.find((s) => s.id === v.session);
     notify("question", t("ntf.questionBody", { t: (c && c.title) || lastTitle }));
@@ -3419,15 +4275,16 @@ listen("c2ly-chat", (e) => {
     const was = c && c.running;
     if (c) c.running = v.text === "running";
     drawList();
-    if (was && v.text === "idle") chime(false);
-    if (was && v.text === "idle") notify("done", t("ntf.doneBody", { t: (c && c.title) || lastTitle }));
+    const over = was && v.text === "idle" && !leadMainOf(v.session); // a step's end is its task's business
+    if (over) chime(false);
+    if (over) notify("done", t("ntf.doneBody", { t: (c && c.title) || lastTitle }));
     if (v.session === current && v.text === "idle") expireCards();
     return;
   }
   if (v.kind === "deleted_all") {
     const [n, k] = v.text.split(" ").map(Number);
     acctNotice = t("acct.deletedAll", { n }) + (k ? " " + t("acct.deletedKept", { k }) : "");
-    if (current && !sessions.some((s) => s.id === current && s.running)) { current = null; resetChat(null); }
+    if (current && !sessions.some((s) => s.id === current && s.running)) { leaveRewind(); switchDraft(""); current = null; resetChat(null); }
     if (settingsOpen && currentTab === "account") renderSettings();
     return;
   }
@@ -3436,6 +4293,7 @@ listen("c2ly-chat", (e) => {
     return;
   }
   if (v.kind === "error") {
+    if (organizeRefused(v)) return;
     if (v.session && v.session === current) render("error", v.text);
     else if (!v.session && account && account.login_url && /did not accept this code|no sign-in is waiting|sign-in ended without a token|did not show a link|could not read it|sign-in failed|did not finish|does not say it is signed in/.test(v.text)) {
       // The sign-in in the container is over: its link is no good any more. A refused
@@ -3453,7 +4311,7 @@ listen("c2ly-chat", (e) => {
 });
 
 // ---- settings ----------------------------------------------------------------
-const TABS = ["general", "connection", "permissions", "mcp", "notify", "display", "shortcuts", "snippets", "schedules", "claude", "plugins", "instructions", "account", "subscription", "support", "backup", "usage"];
+const TABS = ["general", "connection", "permissions", "mcp", "notify", "display", "shortcuts", "snippets", "schedules", "claude", "plugins", "instructions", "account", "security", "subscription", "support", "backup", "usage"];
 let settingsOpen = false, currentTab = "general", settingsError = "", acctNotice = "";
 let ccValues = null, ccSaving = false, ccTyped = {};
 let instText = null, instNotice = "", instSaving = false, instDraft = null;
@@ -3465,16 +4323,17 @@ let companions = null; // terminal companion devices ([{device_id, label, create
 for (const tab of TABS) {
   const b = el("button", "", "");
   b.type = "button"; b.dataset.tab = tab; b.dataset.i18n = "set." + tab; b.textContent = t("set." + tab);
-  b.addEventListener("click", () => { currentTab = tab; settingsError = ""; renderSettings(); });
+  b.addEventListener("click", () => { if (tab !== currentTab && typeof vaultAway === "function") vaultAway(); currentTab = tab; settingsError = ""; renderSettings(); });
   E("snav").appendChild(b);
 }
 function openSettings(tab) {
+  if (tab && tab !== currentTab && typeof vaultAway === "function") vaultAway();
   settingsOpen = true; if (tab) currentTab = tab;
   E("settingsview").classList.add("show"); E("chatview").classList.add("hide");
   renderSettings();
   drawRail();
 }
-function closeSettings() { settingsOpen = false; E("settingsview").classList.remove("show"); E("chatview").classList.remove("hide"); drawRail(); }
+function closeSettings() { if (typeof vaultAway === "function") vaultAway(); settingsOpen = false; E("settingsview").classList.remove("show"); E("chatview").classList.remove("hide"); drawRail(); }
 E("opensettings").addEventListener("click", () => (settingsOpen ? closeSettings() : openSettings()));
 E("closesettings").addEventListener("click", closeSettings);
 const send = (msg) => invoke("control", { msg }).catch((err) => { settingsError = serverText(String(err)); renderSettings(); });
@@ -3505,7 +4364,7 @@ function renderSettings() {
   const pane = E("spane");
   pane.innerHTML = "";
   if (settingsError) pane.appendChild(el("div", "note err", escHtml(settingsError)));
-  ({ general, connection, permissions, mcp: mcpTab, notify: notifyTab, display, shortcuts, snippets: snippetsTab, schedules: schedulesTab, claude, plugins: pluginsTab, instructions, account: accountTab, subscription: (x) => subscriptionTab(x), support: (x) => supportTab(x), backup: backupTab, usage })[currentTab](pane);
+  ({ general, connection, permissions, mcp: mcpTab, notify: notifyTab, display, shortcuts, snippets: snippetsTab, schedules: schedulesTab, claude, plugins: pluginsTab, instructions, account: accountTab, security: (x) => securityTab(x), subscription: (x) => subscriptionTab(x), support: (x) => supportTab(x), backup: backupTab, usage })[currentTab](pane);
   applyI18n(pane);
 }
 
@@ -3523,6 +4382,7 @@ function general(p) {
   rb.addEventListener("click", reportDialog);
   p.appendChild(row(t("report.title"), t("report.d"), rb));
   p.appendChild(row(t("gen.quota"), t("gen.quota.d"), check(prefs.quotaNearComposer, (v) => { prefs.quotaNearComposer = v; savePrefs(); drawQuota(); })));
+  if (leadOn()) p.appendChild(row(t("tasks.auto"), t("tasks.auto.d"), check(lead.auto, leadAuto)));
   p.appendChild(row(t("gen.autoUpdate"), t("gen.autoUpdate.d"), check(prefs.autoUpdate, (v) => { prefs.autoUpdate = v; savePrefs(); })));
 }
 
@@ -3557,15 +4417,18 @@ function connection(p) {
     const r = el("div", "connrow" + (c.id === prefs.active ? " cur" : ""), "<span class='n'></span>");
     r.querySelector(".n").textContent = c.name + (c.id === prefs.active ? "（" + t("conn.current") + "）" : "");
     const use = el("button", "ghost small"); use.type = "button"; use.textContent = t("conn.use"); use.disabled = c.id === prefs.active;
-    use.addEventListener("click", async () => { const was = running; if (was) await disconnect(); prefs.active = c.id; savePrefs(); if (was) connect(); renderSettings(); });
+    use.addEventListener("click", async () => { const was = running; if (was) await disconnect(); useAccount(c.id); if (was) connect(); openSettings("connection"); });
     const ren = el("button", "ghost small"); ren.type = "button"; ren.textContent = t("conn.rename");
     ren.addEventListener("click", async () => { const n = await askText(t("conn.renameAsk"), c.name); if (n && n.trim()) { c.name = n.trim(); savePrefs(); renderSettings(); drawAccount(); } });
     const del = el("button", "danger small"); del.type = "button"; del.textContent = t("conn.delete");
     del.addEventListener("click", async () => {
       if (prefs.connections.length < 2) { tell(t("conn.needOne")); return; }
       if (!(await askConfirm(t("conn.deleteAsk", { n: c.name }), t("conv.deleteBtn"), true))) return;
+      if (!(await vaultLeaves(c))) return;
+      const inUse = prefs.active === c.id, was = inUse && running;
+      if (was) await disconnect();
       prefs.connections = prefs.connections.filter((x) => x !== c);
-      if (prefs.active === c.id) prefs.active = prefs.connections[0].id;
+      if (inUse) { useAccount(prefs.connections[0].id); if (was) connect(); openSettings("connection"); return; }
       savePrefs(); renderSettings();
     });
     r.append(use, ren, del);
@@ -3581,12 +4444,7 @@ function connection(p) {
   const c = activeConn();
   p.appendChild(heading("conn.current"));
   const g = el("div", "grid");
-  const field = (box, label, ph, prop) => {
-    const l = el("label"); l.textContent = t(label);
-    const i = el("input"); i.type = "text"; i.value = c[prop] || ""; if (ph) i.placeholder = t(ph); i.spellcheck = false;
-    i.addEventListener("change", () => { c[prop] = i.value.trim(); savePrefs(); syncFolders(); drawFolder(); });
-    box.append(l, i);
-  };
+  const field = (box, label, ph, prop) => connField(c, box, label, ph, prop);
   field(g, "conn.name", null, "name");
   // The invite carries the server's address and fingerprint: pasting it is all an
   // employee does; those stay out of sight under "advanced".
@@ -3656,7 +4514,7 @@ function connection(p) {
   p.appendChild(row(t("conn.wait"), t("conn.wait.d"), w));
   // A company network that lets nothing out but through its proxy.
   const px = el("input"); px.placeholder = "http://proxy.example.com:8080"; px.value = prefs.proxy || ""; px.style.width = "260px";
-  px.addEventListener("change", () => { prefs.proxy = px.value.trim(); savePrefs(); line(t("conn.proxySaved")); });
+  px.addEventListener("change", () => { prefs.proxy = px.value.trim(); delete prefs.proxyAt; savePrefs(); line(t("conn.proxySaved")); });
   p.appendChild(row(t("conn.proxy"), t("conn.proxy.d"), px));
   p.appendChild(heading("conn.log"));
   const log = el("section", "log"); log.id = "connlog"; log.textContent = logLines.join("\n");
@@ -3820,11 +4678,13 @@ function display(p) {
   }
   p.appendChild(heading("look.title"));
   p.appendChild(looks);
+  // The palette: all the grounds and the buttons at once (palettes.js).
+  if (prefs.look !== "starry") { p.appendChild(heading("pal.title")); p.appendChild(palettePicker()); }
   // The theme color: a few, or any.
   const sw = el("div", "swatches", "");
   for (const c of ["", ...ACCENTS]) {
     const b = el("button", "sw" + ((prefs.accent || "") === c ? " cur" : ""), ""); b.type = "button";
-    b.style.background = c || "conic-gradient(#e5702a 0 50%, #f0823a 0)"; b.title = c || t("disp.accentDefault");
+    b.style.background = c || paletteNow()?.accent || "conic-gradient(#e5702a 0 50%, #f0823a 0)"; b.title = c || t("disp.accentDefault");
     b.addEventListener("click", () => { prefs.accent = c; savePrefs(); applyAccent(); renderSettings(); });
     sw.appendChild(b);
   }
@@ -3909,15 +4769,18 @@ function scheduleDue(sc, now) {
   return now >= due && now - due < 2 * 3600 * 1000;
 }
 function runSchedule(sc) {
+  if (boxInUse()) { add(el("div", "note", escHtml(t("sched.boxInUse")))); return; } // pictures and files would go along
   sc.last = dayKey(new Date()); savePrefs();
   newConversation();
+  // What was begun for a new one is kept beside it.
+  if (E("input").value.trim()) { keepDraft(); keepUnsent(draftFor, E("input").value.trim(), null, draftFor); }
   if (sc.folder) useFolder(sc.folder);
   E("input").value = sc.v; E("input").dispatchEvent(new Event("input"));
   sendMsg();
   if (prefs.notify.enabled && !document.hasFocus()) invoke("notify", { title: "C2 Cloud", body: t("sched.started", { n: sc.n }), sound: !!prefs.notify.sound }).catch(() => {});
 }
 function scheduleTick() {
-  if (!online || sessions.some((c) => c.running) || E("input").value.trim() || rewindFrom) return;
+  if (!online || sessions.some((c) => c.running) || E("input").value.trim() || rewindFrom || boxInUse()) return;
   const sc = prefs.schedules.find((x) => scheduleDue(x, new Date()));
   if (sc) runSchedule(sc);
 }
@@ -4331,7 +5194,7 @@ function accountTab(p) {
   if (companions === null) { companions = []; send({ t: "companion_list" }); }
   p.appendChild(heading("comp.title"));
   const addComp = el("button", "ghost"); addComp.type = "button"; addComp.textContent = t("comp.add");
-  addComp.addEventListener("click", () => send({ t: "companion_pair_start" }));
+  addComp.addEventListener("click", () => { pairAt = lineAt; send({ t: "companion_pair_start" }); });
   const refComp = el("button", "ghost"); refComp.type = "button"; refComp.textContent = t("comp.refresh");
   refComp.addEventListener("click", () => send({ t: "companion_list" }));
   p.appendChild(el("div", "row")); p.lastChild.append(addComp, refComp);
@@ -4355,6 +5218,8 @@ function accountTab(p) {
       box.appendChild(r);
     }
     p.appendChild(box);
+    const how = el("div"); p.appendChild(how);
+    clientCommand().then(({ cmd: me }) => { if (me) how.replaceChildren(el("p", "hint", escHtml(t("comp.open"))), commandLine(me + " term")); });
   }
   p.appendChild(el("p", "hint", escHtml(t("comp.hint"))));
   // The employee's own data: every conversation of theirs goes on request (usage and
@@ -4387,19 +5252,24 @@ function usage(p) {
 
 // ---- start ----------------------------------------------------------------
 drawList(); drawBar(); drawFolder();
+// What was begun for a new conversation before the app was closed is in the box again: from the
+// first moment on the box is somebody's, and nothing is written over a draft that is not shown.
+switchDraft("");
 // The device loop outlives a reload of this page: ask whether it is running before
 // starting one, so Disconnect and switching connections act on it.
-// Nothing connects before the privacy notice is accepted (declining quits).
-privacyGate(prefs.lang, (chosen) => {
+// Nothing connects before the privacy notice is accepted (declining quits). Not before the scripts
+// after this one are there: what a line in use needs (`lineGoesOn`) is in them.
+const whenLoaded = (f) => (document.readyState === "loading" ? document.addEventListener("DOMContentLoaded", f, { once: true }) : f());
+whenLoaded(() => privacyGate(prefs.lang, (chosen) => {
   // The language picked while reading the notice is the app's from now on.
   if (chosen && chosen !== prefs.lang && typeof setLanguage === "function") setLanguage(chosen);
   invoke("is_running").catch(() => false).then((on) => {
     // The page was reloaded under a running loop: its state (online, the employee's
     // name, usage) is asked again, or the corner would say "offline" while it works.
-    if (on) { running = true; invoke("replay_state").catch(() => {}); if (settingsOpen) renderSettings(); }
+    if (on) { running = true; lineGoesOn(); invoke("replay_state").catch(() => {}); if (settingsOpen) renderSettings(); }
     else if (prefs.autoConnect && prefs.connected) connect();
     // Never joined yet: the activation key from the purchase email, asked at once.
     else if (!joined(activeConn()) && typeof firstKey === "function") firstKey();
     else openSettings("connection");
   });
-});
+}));

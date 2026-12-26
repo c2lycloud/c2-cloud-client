@@ -295,6 +295,8 @@ if hashlib.sha256(der).hexdigest() != pin:
   - `code` 为一次性短码（如 `TERM-XXXXX-XXXXX`），有效期 10 分钟；服务器只存其 SHA-256 哈希，不存明文。
   - `text`（配置了 `C2LY_PUBLIC_URL` 时）为完整 `c2ly1.` 邀请串，内含地址与证书指纹。
   - 命令行运行 `c2ly-client pair <code-or-invite>`，以独立 Ed25519 密钥完成 `Hello`（`invite` 填配对码）→ `Challenge` → `Proof` → `Welcome`，登记为该账号的终端设备。
+- **命令从哪里来**：安装包自带 `c2ly-client`，放在 App 程序旁边（macOS：`C2 Cloud.app/Contents/MacOS/`；Windows：安装目录；Linux .deb：`/usr/bin`；AppImage：第一次添加终端设备时放到 App 数据目录的 `bin/`，App 更新后跟着更新）。App 显示的就是本机可以直接粘贴的整行命令（Windows 的写法给 PowerShell 用）。自己编译的客户端用 `cargo build --release -p c2ly-client`。
+- **Windows**：控制台切到逐键输入和虚拟终端模式，需要 Windows 10 1809 以上；窗口大小每半秒看一次，退出时恢复原来的模式。
 - **并发与名额**：终端设备**不占**两台电脑的名额（不受 `keep_two` / 换电脑影响），**可以与 App 同时在线**，不触发第二台电脑接手或拉黑。
 - **权限白名单（服务端强制）**：终端设备登录后仅允许发送 `hello`、`echo`、`term_open`、`term_input`、`term_resize`、`term_close`、`term_list`；其他一切消息（聊天、文件、导出、备份、登录码、续费、工单、端口转发、设置、设备管理等）均在服务端拒绝并返回 `{"t": "error", "message": "terminal devices may only use terminal commands"}`。
 - **列表与撤销**：桌面端可发 `{"t": "companion_list"}`（回 `kind: "companion_list"`，`{companions: [{device_id, label, created_at, last_seen, online}]}`）和 `{"t": "companion_revoke", "device_id": "..."}`（撤销后立即断开该终端设备并拒绝再次登录）。账号停用、暂停或到期时，终端设备同样被拒。

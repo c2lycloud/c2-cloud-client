@@ -57,6 +57,8 @@
 
 mod companion;
 mod term_filter;
+#[cfg(windows)]
+mod wincon;
 
 use anyhow::Result;
 use base64::Engine;
@@ -67,6 +69,23 @@ use std::path::PathBuf;
 const SEED_PNG_B64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR42mPQiDrx//9/BiAGsgA6sAiPIvzgsAAAAABJRU5ErkJggg==";
 
+/// One of this program's settings, by its name (Windows does not tell `c2ly_url` from it).
+fn told(name: &str, windows: bool) -> bool {
+    if windows { name.to_ascii_uppercase().starts_with("C2LY_") } else { name.starts_with("C2LY_") }
+}
+
+fn usage() -> String {
+    format!(
+        "C2 Cloud in your own terminal. Run it as {}, followed by:\n\n  \
+         pair <code>   pair this terminal (the app gives the code: Settings > Account > Add terminal device)\n  \
+         term          open Claude Code in your cloud workspace\n  \
+         term --list   the terminals that are running\n  \
+         term <id>     go back to one of them, or open a conversation\n\n\
+         Ctrl-] then d leaves the terminal running and comes back to your shell.",
+        companion::me()
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -74,19 +93,34 @@ async fn main() -> Result<()> {
         Some("release") => return release(&args[1..]),
         Some("pair") => return companion::cmd_pair(&args[1..]).await,
         Some("term") => return companion::cmd_term(&args[1..]).await,
-        _ => {}
+        Some("-V" | "--version" | "version") => {
+            println!("c2ly-client {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("-h" | "--help" | "help") => {
+            println!("{}", usage());
+            return Ok(());
+        }
+        Some(other) => anyhow::bail!("unknown command: {other}\n\n{}", usage()),
+        // It comes with the app: started by hand with nothing said, it explains itself. As a
+        // headless client it is told by the environment what to do.
+        None if !std::env::vars_os().any(|(k, _)| told(&k.to_string_lossy(), cfg!(windows))) => {
+            println!("{}", usage());
+            return Ok(());
+        }
+        None => {}
     }
 
     let invite = std::env::var("C2LY_INVITE").ok().filter(|s| !s.is_empty());
     // A whole invite brings the server's address and fingerprint along.
     let from_invite = invite.as_deref().and_then(c2ly_core::invite_parts);
-    if let Some((_, pin, _)) = &from_invite {
-        c2ly_core::tls::set_pin(pin.clone());
+    if let Some(i) = &from_invite {
+        c2ly_core::tls::set_pin(i.pin.clone());
     }
-    c2ly_core::set_alt(std::env::var("C2LY_ALT_URL").ok());
+    c2ly_core::set_alt(std::env::var("C2LY_ALT_URL").ok().filter(|a| !a.is_empty()).or_else(|| from_invite.as_ref().and_then(|i| i.alt.clone())));
     let url = std::env::var("C2LY_URL")
         .ok()
-        .or_else(|| from_invite.as_ref().map(|(u, _, _)| u.clone()))
+        .or_else(|| from_invite.as_ref().map(|i| i.url.clone()))
         .unwrap_or_else(|| "ws://127.0.0.1:8799".to_string());
 
     let root = std::env::var("C2LY_ROOT")
@@ -171,9 +205,17 @@ fn chat_terminal() -> Current {
             let msg = match line.split_once(' ').unwrap_or((line.as_str(), "")) {
                 ("", _) => continue,
                 ("/new", text) => ClientMsg::ChatSend { session: None, text: text.to_string(), model: model(), effort: None, images: vec![], folder: None, plan: None, place: place(), ask: None, agent: agent(), id: None },
-                ("/stop", _) => ClientMsg::ChatStop { session: session.unwrap_or_default() },
+                ("/stop", _) => {
+                    // Here first, whatever the line; then the server, or later when it is reached.
+                    let session = session.unwrap_or_default();
+                    let (here, told) = c2ly_core::stop_now(&session, false);
+                    if !told {
+                        eprintln!("{}", if here.is_some() { "[stopped on this computer; the server is told once it is reached]" } else { "[not sent: not connected to the server]" });
+                    }
+                    continue;
+                }
                 ("/list", _) => ClientMsg::ChatList,
-                ("/history", _) => ClientMsg::ChatHistory { session: session.unwrap_or_default(), before: None },
+                ("/history", _) => ClientMsg::ChatHistory { session: session.unwrap_or_default(), before: None, live: true },
                 // Any request as the protocol's JSON, for testing: /raw {"t":"settings_get"}
                 ("/raw", json) => match serde_json::from_str::<ClientMsg>(json) {
                     Ok(m) => m,
@@ -700,6 +742,8 @@ fn chat_print(current: &Current, line: String) {
                 }
             }
         }
+        // Between the app and the server: a message's number.
+        ("event", "accepted" | "refused") => {}
         ("event", kind) => println!("[{kind}] {}", s("text")),
         ("sessions", _) => {
             for c in v["sessions"].as_array().into_iter().flatten() {
@@ -793,4 +837,13 @@ fn write_private(path: &str, contents: &str) -> Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_setting_of_this_program_is_known_by_its_name() {
+        assert!(super::told("C2LY_URL", false) && super::told("c2ly_url", true));
+        assert!(!super::told("c2ly_url", false) && !super::told("PATH", true));
+    }
 }

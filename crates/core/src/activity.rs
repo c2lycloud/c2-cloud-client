@@ -19,6 +19,9 @@ pub struct Before {
     /// The file was there but too large (or unreadable) to keep: no undo for this one,
     /// else undoing would take it for a new file and remove it.
     unkept: bool,
+    /// The folder the call works in. The record keeps it: the device's own root may be another
+    /// by the time the change is opened or put back.
+    root: PathBuf,
 }
 
 /// The tool a request calls, if it is one the panel shows.
@@ -38,12 +41,12 @@ fn root_of(req: &RpcRequest) -> &str {
 pub fn before(req: &RpcRequest, default_root: &std::path::Path) -> Before {
     let mut old = None;
     let mut unkept = false;
+    let root = match root_of(req) {
+        "" => default_root.to_path_buf(),
+        r => PathBuf::from(r),
+    };
     if shown_tool(req) == Some("fs_write") {
         if let Some(rel) = req.params["arguments"]["path"].as_str() {
-            let root = match root_of(req) {
-                "" => default_root.to_path_buf(),
-                r => PathBuf::from(r),
-            };
             let path = root.join(rel); // an absolute path replaces the root
             if let Ok(m) = std::fs::metadata(&path) {
                 if m.is_file() && m.len() <= BEFORE_MAX {
@@ -53,7 +56,7 @@ pub fn before(req: &RpcRequest, default_root: &std::path::Path) -> Before {
             }
         }
     }
-    Before { old, unkept }
+    Before { old, unkept, root }
 }
 
 /// Cut a text to the field limit on a character boundary.
@@ -76,9 +79,13 @@ pub fn after(req: &RpcRequest, before: Before, resp: &RpcResponse) -> Option<Val
     let r = resp.result.as_ref().unwrap_or(&Value::Null);
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     let mut v = json!({
-        "id": req.id, "at": at, "root": root_of(req), "tool": tool,
+        "id": req.id, "at": at, "root": before.root.to_string_lossy(), "tool": tool,
         "ok": resp.error.is_none(),
     });
+    // Whose it is, for a record that comes while the window shows another conversation.
+    if let Some(of) = req.params["of"].as_str().filter(|of| !of.is_empty()) {
+        v["of"] = json!(of);
+    }
     if let Some(e) = &resp.error {
         v["error"] = cap(&e.message);
     }
@@ -151,22 +158,23 @@ mod tests {
 
     #[test]
     fn a_rewrite_keeps_the_file_as_it_was() {
-        let dir = std::env::temp_dir().join(format!("c2ly-activity-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_tmp::TestDir::new("c2ly-activity");
         std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
         let req = call("fs_write", json!({ "path": "a.txt", "text": "one\nthree\n" }));
         let b = before(&req, &dir);
         let v = after(&req, b, &ok(json!({ "written": 10 }))).unwrap();
         assert_eq!(v["old"], "one\ntwo\n");
         assert_eq!(v["new"], "one\nthree\n");
-        assert_eq!(v["root"], "");
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(v["root"], dir.to_string_lossy().as_ref(), "where it was written, by its name");
+        let mut named = call("exec", json!({ "command": "ls" }));
+        named.params["root"] = json!("/work/its-own");
+        let b = before(&named, &dir);
+        assert_eq!(after(&named, b, &ok(json!({}))).unwrap()["root"], "/work/its-own");
     }
 
     #[test]
     fn a_rewrite_of_a_file_too_large_to_keep_cannot_be_undone() {
-        let dir = std::env::temp_dir().join(format!("c2ly-activity-big-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_tmp::TestDir::new("c2ly-activity-big");
         std::fs::write(dir.join("big.bin"), vec![b'x'; BEFORE_MAX as usize + 1]).unwrap();
         let req = call("fs_write", json!({ "path": "big.bin", "text": "small" }));
         let v = after(&req, before(&req, &dir), &ok(json!({ "written": 5 }))).unwrap();
@@ -175,7 +183,6 @@ mod tests {
         let req = call("fs_write", json!({ "path": "new.txt", "text": "hi" }));
         let v = after(&req, before(&req, &dir), &ok(json!({ "written": 2 }))).unwrap();
         assert!(v["cut"].is_null() && v["old"].is_null());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

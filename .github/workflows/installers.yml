@@ -30,9 +30,17 @@ jobs:
         run: cargo test --locked -p c2ly-core -p c2ly-protocol
       - name: Tauri CLI
         run: npm install -g @tauri-apps/cli@2.12.3
+      - name: c2ly-client (comes with the app)
+        shell: bash
+        run: apps/desktop/client-bin.sh
       - name: Build AppImage and .deb
         working-directory: apps/desktop
-        run: tauri build --bundles appimage,deb
+        run: tauri build --bundles appimage,deb --config src-tauri/tauri.bundle.conf.json
+      - name: c2ly-client is in both
+        run: |
+          deb=$(ls target/release/bundle/deb/*.deb); image=$(realpath target/release/bundle/appimage/*.AppImage)
+          dpkg -c "$deb" | grep -q ' ./usr/bin/c2ly-client$'
+          cd "$RUNNER_TEMP" && "$image" --appimage-extract >/dev/null && squashfs-root/usr/bin/c2ly-client --version
       - name: Keep the installers in a draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -61,9 +69,12 @@ jobs:
       - name: Icons (Windows needs an .ico)
         working-directory: apps/desktop
         run: tauri icon src-tauri/icons/icon.png
+      - name: c2ly-client (comes with the app)
+        shell: bash
+        run: apps/desktop/client-bin.sh
       - name: Build installer
         working-directory: apps/desktop
-        run: tauri build --bundles nsis
+        run: tauri build --bundles nsis --config src-tauri/tauri.bundle.conf.json
       # The join page names the installer C2_setup_<code>.exe; installed, the code must
       # reach the app's settings folder for its first start.
       - name: Installer keeps the join code
@@ -76,6 +87,31 @@ jobs:
           $f = Join-Path $env:APPDATA "com.c2ly.cloud\installer-name.txt"
           if (-not (Test-Path $f)) { throw "installer-name.txt was not written" }
           if ((Get-Content $f -Raw) -notmatch "K7QM3XPA") { throw "the code is not in installer-name.txt" }
+      - name: c2ly-client is installed, also over a running one
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem target/release/bundle/nsis/*.exe | Select-Object -First 1).FullName
+          $dir = Join-Path $env:LOCALAPPDATA "C2 Cloud"
+          $cmd = Join-Path $dir "c2ly-client.exe"
+          & $cmd --version
+          if ($LASTEXITCODE -ne 0) { throw "c2ly-client does not start" }
+          (Get-Item $cmd).LastWriteTime = "2020-01-01"
+          # Kept running, for 15 seconds, by a server that never answers.
+          $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $l.Start()
+          $env:C2LY_URL = "ws://127.0.0.1:$($l.LocalEndpoint.Port)"; $env:C2LY_KEY_FILE = Join-Path $env:RUNNER_TEMP "key"
+          $p = Start-Process -FilePath $cmd -ArgumentList "term" -PassThru -WindowStyle Hidden
+          Start-Sleep 2
+          if ($p.HasExited) { throw "it was to be running" }
+          $s = Start-Process -FilePath $setup -ArgumentList "/S" -Wait -PassThru
+          if ($s.ExitCode -ne 0) { throw "the installer stopped: $($s.ExitCode)" }
+          if ((Get-Item $cmd).LastWriteTime.Year -eq 2020) { throw "the running one was not replaced" }
+          if (-not (Get-ChildItem $dir -Filter "c2ly-client.old*")) { throw "it was not running any more: this proved nothing" }
+          Stop-Process $p -ErrorAction SilentlyContinue; $l.Stop(); Start-Sleep 1
+          $s = Start-Process -FilePath $setup -ArgumentList "/S" -Wait -PassThru
+          if ($s.ExitCode -ne 0) { throw "the second time the installer stopped: $($s.ExitCode)" }
+          & $cmd --version
+          if ($LASTEXITCODE -ne 0) { throw "c2ly-client does not start any more" }
+          if (Get-ChildItem $dir -Filter "c2ly-client.old*") { throw "an old one was left" }
       - name: Keep the installer in a draft release
         shell: bash
         env:

@@ -293,7 +293,8 @@ pub async fn call(name: &str, tool: Option<&str>, arguments: Value) -> Result<Va
     let c = match up {
         Some(c) if c.alive().await => c,
         _ => {
-            connect(s).await;
+            // On its own: a call that is stopped meanwhile does not leave it half started.
+            let _ = tokio::spawn(connect(s)).await;
             match clients().lock().await.get(server).cloned() {
                 Some(c) => c,
                 None => {
@@ -540,17 +541,29 @@ impl Client {
         Ok(())
     }
 
+    /// A `tools/call` goes out only while the server that asked for it is there (see
+    /// `kept::begin`): its turn may come long after it was asked for.
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let acts = method == "tools/call";
+        if acts {
+            crate::kept::begin().await;
+        }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let reply = match &self.transport {
             Transport::Stdio { stdin, waiting, .. } => {
                 let (tx, rx) = oneshot::channel();
                 waiting.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
-                {
+                loop {
                     let mut s = stdin.lock().await;
+                    if acts && !crate::kept::on_line() {
+                        drop(s); // others may use the server while this one waits
+                        crate::kept::begin().await;
+                        continue;
+                    }
                     s.write_all(format!("{msg}\n").as_bytes()).await?;
                     s.flush().await?;
+                    break;
                 }
                 tokio::time::timeout(CALL_TIMEOUT, rx)
                     .await
@@ -574,9 +587,16 @@ impl Client {
         let rest = url.strip_prefix("http://").unwrap_or(url);
         let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
         let addr = if host.contains(':') && !host.ends_with(']') { host.to_string() } else { format!("{host}:80") };
-        let mut stream = tokio::net::TcpStream::connect(&addr).await.with_context(|| format!("connecting to {url}"))?;
+        let (mut stream, sid) = loop {
+            let stream = tokio::net::TcpStream::connect(&addr).await.with_context(|| format!("connecting to {url}"))?;
+            let sid = session.lock().await.clone();
+            if msg["method"] != "tools/call" || crate::kept::on_line() {
+                break (stream, sid);
+            }
+            drop(stream); // it would be closed for idleness
+            crate::kept::begin().await;
+        };
         let body = msg.to_string();
-        let sid = session.lock().await.clone();
         let mut req = format!(
             "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\nConnection: close\r\n",
             body.len()
@@ -686,8 +706,7 @@ mod tests {
         if std::process::Command::new(py).arg("--version").output().is_err() {
             return; // no Python here
         }
-        let dir = std::env::temp_dir().join(format!("c2ly-mcp-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_tmp::TestDir::new("c2ly-mcp");
         let script = dir.join("srv.py");
         std::fs::write(
             &script,
@@ -709,7 +728,6 @@ for line in sys.stdin:
         let r = call("unity__echo", Some("echo"), json!({ "x": "hi" })).await.unwrap();
         assert_eq!(r["content"][0]["text"], "got hi");
         configure(vec![]).await;
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -728,6 +746,155 @@ for line in sys.stdin:
         assert!(call("ghost__x", None, json!({})).await.is_err());
         configure(vec![]).await;
         assert_eq!(status().as_array().unwrap().len(), 0);
+    }
+
+    /// An MCP server over stdio. It notes each `tools/call`, and answers `initialize` once
+    /// the file `ready` is there.
+    const NOTING: &str = r#"import sys, json, os, time
+at = sys.argv[1]
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    r = {}
+    if m["method"] == "initialize":
+        while not os.path.exists(at + "/ready"): time.sleep(0.02)
+        r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "t"}}
+    elif m["method"] == "tools/list": r = {"tools": []}
+    elif m["method"] == "tools/call": open(at + "/calls", "a").write(m["params"]["arguments"]["x"] + "\n")
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+
+    /// The same over HTTP; gives its address.
+    async fn noting_over_http(dir: std::path::PathBuf) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                let dir = dir.clone();
+                tokio::spawn(async move {
+                    let (mut s, mut len) = (BufReader::new(s), 0);
+                    loop {
+                        let mut h = String::new();
+                        if s.read_line(&mut h).await.unwrap() == 0 {
+                            return;
+                        }
+                        if let Some(n) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = n.trim().parse().unwrap();
+                        }
+                        if h == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    s.read_exact(&mut body).await.unwrap();
+                    let m: Value = serde_json::from_slice(&body).unwrap();
+                    while m["method"] == "initialize" && !dir.join("ready").exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    if m["method"] == "tools/call" {
+                        use std::io::Write;
+                        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("calls")).unwrap();
+                        writeln!(f, "{}", m["params"]["arguments"]["x"].as_str().unwrap()).unwrap();
+                    }
+                    let r = json!({ "jsonrpc": "2.0", "id": m["id"], "result": {} }).to_string();
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{r}", r.len()).as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    /// The line drops before the call is looked at, while its server starts, or while it
+    /// queues for the server: nothing is handed over until the call is wanted again, and
+    /// it is in nobody's way meanwhile.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_call_is_handed_over_only_while_somebody_waits_for_it() {
+        let _turn = TURN.lock().await;
+        let pause = |ms| tokio::time::sleep(Duration::from_millis(ms));
+        for (over, dropped, then) in ["stdio", "http"].into_iter().flat_map(|over| {
+            ["at once", "starting", "queued"].into_iter().flat_map(move |d| ["stopped", "left", "wanted"].map(move |t| (over, d, t)))
+        }) {
+            let how = format!("{over}, {dropped}, {then}");
+            let dir = crate::test_tmp::TestDir::new("c2ly-mcp-line");
+            let handed = |x: &str| std::fs::read_to_string(dir.join("calls")).unwrap_or_default().lines().filter(|l| *l == x).count();
+            std::fs::write(dir.join("srv.py"), NOTING).unwrap();
+            let mut config = ServerConfig { name: "unity".into(), ..Default::default() };
+            match over {
+                "stdio" => config.command = Some(format!("python3 \"{0}/srv.py\" \"{0}\"", dir.display())),
+                _ => config.url = Some(noting_over_http(dir.to_path_buf()).await),
+            }
+            let ready = || std::fs::write(dir.join("ready"), "").unwrap();
+            ready();
+            configure(vec![config]).await;
+            list().await; // it is up
+
+            let kept = Arc::new(crate::kept::Kept::default());
+            let host = Arc::new(crate::device::DeviceHost::new(dir.to_path_buf()));
+            let req = c2ly_protocol::RpcRequest {
+                id: 1,
+                method: "mcp/call".into(),
+                params: json!({ "name": "unity__do", "tool": "do", "arguments": { "x": "A" }, "call": "a", "tag": "a", "of": "s", "turn": "t" }),
+            };
+            match dropped {
+                "at once" => {
+                    kept.start(&host, req.clone());
+                    kept.line_lost(); // before its task ran at all
+                }
+                "starting" => {
+                    // It went away, and is slow to come back.
+                    std::fs::remove_file(dir.join("ready")).unwrap();
+                    clients().lock().await.remove("unity");
+                    kept.start(&host, req.clone());
+                    pause(300).await;
+                    kept.line_lost();
+                    ready();
+                }
+                _ => {
+                    let c = clients().lock().await["unity"].clone();
+                    match &c.transport {
+                        Transport::Stdio { stdin, .. } => {
+                            let _busy = stdin.lock().await;
+                            kept.start(&host, req.clone());
+                            pause(300).await;
+                            kept.line_lost();
+                        }
+                        Transport::Http { session, .. } => {
+                            let _busy = session.lock().await;
+                            kept.start(&host, req.clone());
+                            pause(300).await;
+                            kept.line_lost();
+                        }
+                    }
+                }
+            }
+            pause(300).await;
+            let other = tokio::time::timeout(Duration::from_secs(8), call("unity__do", None, json!({ "x": "B" }))).await;
+            other.unwrap_or_else(|_| panic!("{how}: another call was held up")).unwrap();
+            pause(200).await;
+            assert_eq!((handed("A"), handed("B")), (0, 1), "{how}: without a line");
+
+            let sweep = tokio::spawn({
+                let kept = kept.clone();
+                async move { kept.sweep().await }
+            });
+            kept.line_up();
+            match then {
+                "stopped" => kept.stop(&["a"]),
+                "left" => pause(crate::kept::UNASKED.as_millis() as u64 + 1000).await,
+                _ => kept.start(&host, req),
+            }
+            let (answer, _) = kept.answer("a", 2).await;
+            pause(300).await;
+            match then {
+                "stopped" => assert_eq!(answer.error.as_ref().map(|e| e.code), Some(-2), "{how}: {:?}", answer.error),
+                "left" => assert_eq!(answer.error.map(|e| e.code), Some(c2ly_protocol::CALL_NOT_KEPT), "{how}"),
+                _ => assert!(answer.error.is_none(), "{how}: {:?}", answer.error),
+            }
+            assert_eq!(handed("A"), usize::from(then == "wanted"), "{how}");
+            sweep.abort();
+            configure(vec![]).await;
+        }
     }
 
     #[tokio::test]

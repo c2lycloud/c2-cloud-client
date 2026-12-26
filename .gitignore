@@ -3,3 +3,4 @@
 .DS_Store
 /apps/desktop/src-tauri/gen
 .env
+/apps/desktop/src-tauri/binaries

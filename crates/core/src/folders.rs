@@ -31,9 +31,9 @@ pub fn allowed(root: &str) -> Result<PathBuf> {
     }
 }
 
-/// A path inside one of the owner's folders, for the app to show: `rel` is relative,
+/// A path inside one of the owner's folders, for the app to show or open: `rel` is relative,
 /// with no `..`, and after links are followed it is still inside the folder.
-fn inside(root: &str, rel: &str) -> Result<PathBuf> {
+pub fn inside(root: &str, rel: &str) -> Result<PathBuf> {
     let base = allowed(root)?;
     let rel = std::path::Path::new(rel);
     if rel.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
@@ -68,8 +68,9 @@ pub fn list(root: &str, rel: &str) -> Result<Vec<(String, bool)>> {
 /// Where a path the answer named is in the folder: itself when it exists there, else
 /// every file deeper in the tree whose path ends with it (`room.json` finds
 /// `Assets/Data/room.json`), vendored and build directories skipped, at most a few.
-/// Empty: nowhere.
-pub fn find(root: &str, rel: &str) -> Result<Vec<String>> {
+/// Empty: nowhere. `exact`: it names one file (a link's whole path, one on the screen already), and
+/// only that one is it, however alike another is.
+pub fn find(root: &str, rel: &str, exact: bool) -> Result<Vec<String>> {
     const SKIP: &[&str] = &[".git", "node_modules", "target", ".venv", "__pycache__", "Library", "obj", "bin", "dist", "build", "vendor"];
     const DEPTH: usize = 10;
     const VISIT_MAX: usize = 50_000;
@@ -82,6 +83,9 @@ pub fn find(root: &str, rel: &str) -> Result<Vec<String>> {
     }
     if base.join(&rel).is_file() {
         return Ok(vec![rel]);
+    }
+    if exact {
+        return Ok(vec![]);
     }
     let mut hits = Vec::new();
     let mut seen = 0usize;
@@ -215,8 +219,7 @@ mod tests {
     #[test]
     fn a_change_is_undone_only_while_the_file_still_shows_it() {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        let a = std::env::temp_dir().join(format!("c2ly-undo-{}", std::process::id()));
-        std::fs::create_dir_all(&a).unwrap();
+        let a = crate::test_tmp::TestDir::new("c2ly-undo");
         let s = a.to_string_lossy().to_string();
         set(std::slice::from_ref(&s));
         std::fs::write(a.join("f.txt"), "a\nb\nc\n").unwrap();
@@ -235,13 +238,12 @@ mod tests {
         assert!(undo(&s, "g.txt", Some("before"), "after", false, false).is_err());
         assert_eq!(std::fs::read_to_string(a.join("g.txt")).unwrap(), "later");
         set(&[]);
-        std::fs::remove_dir_all(&a).unwrap();
     }
 
     #[test]
     fn a_bare_name_is_found_in_the_tree_and_an_ambiguous_one_lists_every_place() {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        let a = std::env::temp_dir().join(format!("c2ly-find-{}", std::process::id()));
+        let a = crate::test_tmp::TestDir::new("c2ly-find");
         std::fs::create_dir_all(a.join("Assets/Data")).unwrap();
         std::fs::create_dir_all(a.join("Library/x")).unwrap();
         std::fs::create_dir_all(a.join("src/ui")).unwrap();
@@ -252,15 +254,19 @@ mod tests {
         std::fs::write(a.join("Library/x/room.json"), "{}").unwrap(); // vendored: skipped
         std::fs::write(a.join("src/app.js"), "").unwrap();
         std::fs::write(a.join("src/ui/app.js"), "").unwrap();
-        assert_eq!(find(&s, "top.json").unwrap(), vec!["top.json"]);
-        assert_eq!(find(&s, "room.json").unwrap(), vec!["Assets/Data/room.json"]);
-        assert_eq!(find(&s, "Data/room.json").unwrap(), vec!["Assets/Data/room.json"]);
-        assert_eq!(find(&s, "app.js").unwrap(), vec!["src/app.js", "src/ui/app.js"]);
-        assert_eq!(find(&s, "ui/app.js").unwrap(), vec!["src/ui/app.js"]);
-        assert!(find(&s, "nothing.json").unwrap().is_empty());
-        assert!(find(&s, "../room.json").is_err());
+        assert_eq!(find(&s, "top.json", false).unwrap(), vec!["top.json"]);
+        assert_eq!(find(&s, "room.json", false).unwrap(), vec!["Assets/Data/room.json"]);
+        assert_eq!(find(&s, "Data/room.json", false).unwrap(), vec!["Assets/Data/room.json"]);
+        assert_eq!(find(&s, "app.js", false).unwrap(), vec!["src/app.js", "src/ui/app.js"]);
+        assert_eq!(find(&s, "ui/app.js", false).unwrap(), vec!["src/ui/app.js"]);
+        assert!(find(&s, "nothing.json", false).unwrap().is_empty());
+        // One that is named whole is that one or none.
+        assert_eq!(find(&s, "ui/app.js", true).unwrap(), Vec::<String>::new());
+        assert_eq!(find(&s, "room.json", true).unwrap(), Vec::<String>::new());
+        assert_eq!(find(&s, "src/ui/app.js", true).unwrap(), vec!["src/ui/app.js"]);
+        assert!(find(&s, "../room.json", true).is_err());
+        assert!(find(&s, "../room.json", false).is_err());
         set(&[]);
-        std::fs::remove_dir_all(&a).unwrap();
     }
 
     // The list is global: tests that set it take turns.
@@ -269,7 +275,7 @@ mod tests {
     #[test]
     fn the_panel_sees_only_inside_added_folders() {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        let a = std::env::temp_dir().join(format!("c2ly-browse-{}", std::process::id()));
+        let a = crate::test_tmp::TestDir::new("c2ly-browse");
         std::fs::create_dir_all(a.join("src")).unwrap();
         std::fs::create_dir_all(a.join(".git")).unwrap();
         std::fs::write(a.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -281,27 +287,24 @@ mod tests {
         assert!(read(&s, "/etc/hosts").is_err());
         set(&[]);
         assert!(list(&s, "").is_err());
-        std::fs::remove_dir_all(&a).unwrap();
     }
 
     #[test]
     fn only_added_folders_are_accepted() {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        let a = std::env::temp_dir().join(format!("c2ly-folders-{}", std::process::id()));
-        std::fs::create_dir_all(&a).unwrap();
+        let a = crate::test_tmp::TestDir::new("c2ly-folders");
         let s = a.to_string_lossy().to_string();
         set(&[]);
         assert!(allowed(&s).is_err());
         set(std::slice::from_ref(&s));
         assert!(allowed(&s).is_ok());
         assert!(allowed("/definitely/not/here").is_err());
-        std::fs::remove_dir_all(&a).unwrap();
     }
 
     #[test]
     fn a_worktree_is_made_beside_the_repository() {
         let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        let base = std::env::temp_dir().join(format!("c2ly-wt-{}", std::process::id()));
+        let base = crate::test_tmp::TestDir::new("c2ly-wt");
         let repo = base.join("proj");
         std::fs::create_dir_all(&repo).unwrap();
         let r = repo.to_string_lossy().to_string();
@@ -326,6 +329,5 @@ mod tests {
         set(&[p.clone()]);
         assert!(new_worktree(&p).unwrap_err().to_string().contains("not in a Git repository"));
         set(&[]);
-        std::fs::remove_dir_all(&base).ok();
     }
 }

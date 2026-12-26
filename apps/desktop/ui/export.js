@@ -22,9 +22,10 @@ async function exportConv(id) {
   const fmt = await dialog(t("export.fmt"), el("div", "note", escHtml(t(local ? "export.helpLocal" : "export.help"))), kinds);
   if (!fmt) return;
   if (isLocal(id)) {
-    let events;
+    let events; const turn = acctTurn;
     try { events = (await invoke("conv_events", { account: localAccount(), id })).map(([at, kind, text]) => ({ at, kind, text })); }
     catch (err) { add(el("div", "note err", escHtml(t("export.failed", { err: String(err) })))); return; }
+    if (turn !== acctTurn) return; // another account is in use now
     exportDone(fmt, localConvs.find((c) => c.id === id) || {}, events);
     return;
   }
@@ -92,9 +93,9 @@ function toMarkdown(title, conv, events) {
     who = w;
     out.push("## " + t(w === "user" ? "export.you" : "export.claude") + (at ? " · " + when(at) : ""), "");
   };
-  for (const r of events) {
+  for (const r of withAuto(events)) {
     switch (r.kind) {
-      case "user": head("user", r.at); who = "user"; out.push(r.text, ""); break;
+      case "user": if (r.auto) { out.push("_" + t("auto." + r.auto) + "_", "", "> " + r.text.split("\n").join("\n> "), ""); who = null; break; } head("user", r.at); who = "user"; out.push(r.text, ""); break;
       case "attach": head("user", r.at); out.push("_" + t("attach.note", { n: r.text }) + "_", ""); break;
       case "text": head("claude", r.at); out.push(r.text, ""); break;
       case "tool_call": head("claude", r.at); out.push("- 🔧 " + code(toolLine(r.text)), ""); break;
@@ -144,10 +145,10 @@ function toHtml(title, conv, events) {
   const bubble = (cls, html) => out.push(`<div class="m ${cls}">${html}</div>`);
   const steps = []; // tool calls in a row form one list
   const flush = () => { if (steps.length) { out.push("<ul class='steps'>" + steps.join("") + "</ul>"); steps.length = 0; } };
-  for (const r of events) {
+  for (const r of withAuto(events)) {
     if (r.kind !== "tool_call" && r.kind !== "tool_error") flush();
     switch (r.kind) {
-      case "user": bubble("user", escHtml(r.text) + `<time>${escHtml(when(r.at))}</time>`); break;
+      case "user": if (r.auto) { bubble("user note", escHtml(t("auto." + r.auto)) + "<br>" + escHtml(r.text)); break; } bubble("user", escHtml(r.text) + `<time>${escHtml(when(r.at))}</time>`); break;
       case "attach": bubble("user note", escHtml(t("attach.note", { n: r.text }))); break;
       case "text": bubble("ai", md(r.text)); break;
       case "tool_call": steps.push("<li>🔧 <code>" + escHtml(toolLine(r.text)) + "</code></li>"); break;
@@ -256,4 +257,9 @@ function fullMarkdown(title, conv, jsonl) {
     }
   }
   return out.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+}
+/** Each message the server wrote by itself knows it (`auto`: why), from the event before it. */
+function withAuto(events) {
+  let why = null;
+  return events.map((r) => { const a = r.kind === "user" && why ? { ...r, auto: why } : r; why = r.kind === "auto" && AUTO.includes(r.text) ? r.text : null; return a; });
 }

@@ -283,9 +283,8 @@ mod tests {
         assert!(e.contains("may have changed"), "{e}");
     }
 
-    fn project(name: &str) -> std::path::PathBuf {
-        let a = std::env::temp_dir().join(format!("c2ly-find-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&a);
+    fn project(name: &str) -> crate::test_tmp::TestDir {
+        let a = crate::test_tmp::TestDir::new(&format!("c2ly-find-{name}"));
         std::fs::create_dir_all(a.join("src/ui")).unwrap();
         std::fs::create_dir_all(a.join("node_modules/x")).unwrap();
         std::fs::create_dir_all(a.join("gen")).unwrap();
@@ -330,7 +329,6 @@ mod tests {
         let r = search(&a, &a, &SearchOpts { max: Some(1), ..opts("hello") }).unwrap();
         assert_eq!(r["truncated"], true);
         assert!(search(&a, &a, &opts("(")).is_err());
-        std::fs::remove_dir_all(&a).unwrap();
     }
 
     #[test]
@@ -344,7 +342,6 @@ mod tests {
         assert_eq!(r["files"].as_array().unwrap().len(), 2);
         let r = glob(&a, &a, "*.md", Some(1)).unwrap();
         assert_eq!(r["files"], json!(["README.md"]));
-        std::fs::remove_dir_all(&a).unwrap();
     }
 
     #[test]
@@ -355,7 +352,6 @@ mod tests {
         let r = tree(&a, 3, 500).unwrap();
         let e: Vec<&str> = r["entries"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
         assert!(e.contains(&"src/ui/app.js") && e.contains(&"node_modules/") && !e.iter().any(|x| x.starts_with("node_modules/x")) && !e.contains(&"gen/"));
-        std::fs::remove_dir_all(&a).unwrap();
     }
 
     #[test]

@@ -20,16 +20,25 @@
 |---|---|---|
 | `chat_list` | — | `chat_sessions` |
 | `chat_send` | `session?, text, id?, model?, effort?, images?, plan?, ask?, place?, folder?, agent?` | `accepted`、`created`、对话事件 |
-| `chat_stop` | `session` | 这一轮结束时的 `status: idle` |
+| `chat_stop` | `session, turn?, ids?` | 这一轮结束时的 `status: idle`；带了 `turn` 或 `ids` 时还有 `chat_stopped`。见 [chat.md](chat.md) 第 5 节 |
 | `chat_answer` | `session, id, answer` | `answer` 事件 |
-| `chat_rewind` | `session, at?, text, model?, effort?, images?, plan?` | 新对话的 `created` 和事件 |
-| `chat_history` | `session, before?` | `chat_history` |
+| `chat_rewind` | `session, at?, text, id?, model?, effort?, images?, plan?` | `accepted`、新对话的 `created` 和事件 |
+| `chat_history` | `session, before?, live?` | `chat_history`，`live` 见 [chat.md](chat.md) |
 | `chat_export` | `session` | 多条 `chat_history` |
 | `chat_transcript` | `session` | 多条 `chat_transcript` |
 | `chat_rename` | `session, title` | 新的 `chat_sessions` |
 | `chat_archive` | `session, archived` | 新的 `chat_sessions` |
-| `chat_delete` | `session` | 新的 `chat_sessions` |
-| `chat_delete_all` | — | `deleted_all` |
+| `chat_delete` | `session` | `chat_deleted`，新的 `chat_sessions` |
+| `category_new` | `name, session?` | 新的 `chat_sessions` |
+| `category_rename` | `id, name` | 新的 `chat_sessions` |
+| `category_delete` | `id` | 新的 `chat_sessions` |
+| `chat_categorize` | `session, category?` | 新的 `chat_sessions` |
+| `chat_local_titles` | `chats:[{id, title, auto?, archived, updated_at}]` | 见 [chat.md](chat.md) 第 6 节 |
+| `chat_local_gone` | `session, size` | 同上 |
+| `lead_tasks_get` | `session, watch?` | `lead_tasks` 或 `lead_tasks_error`，见 [chat.md](chat.md) 第 6 节 |
+| `lead_task_stop` | `session, job_id` | 同上 |
+| `lead_auto_set` | `on` | 新的 `chat_sessions` |
+| `chat_delete_all` | — | `chat_deleted`（可能几条）、`deleted_all` |
 | `chat_search` | `q` | `chat_search_hits` |
 | `chat_share` | `session, on` | `share` |
 | `chat_refine` | `session?, text` | `refined` |
@@ -113,16 +122,19 @@
 | t | 字段 | 说明 |
 |---|---|---|
 | `challenge` | `nonce, cert?, proof?` | 登录挑战 |
-| `welcome` | `proto, server, session_id, member?, zip?, cert?, proof?` | 登录成功（`cert`、`proof` 只在地址带 `early=1` 时有，见 protocol.md 4.0） |
+| `welcome` | `proto, server, session_id, member?, zip?, cert?, proof?, stops?` | 登录成功（`stops`：认得 `chat_stop` 的 `turn` 和 `ids`，见 chat.md 第 5 节；`cert`、`proof` 只在地址带 `early=1` 时有，见 protocol.md 4.0） |
 | `error` | `message` | 登录失败（随后断开），或登录后的一般错误 |
 | `usage` | 见下 | 用量和账号状态 |
 | `policy` | `network` | 本机命令是否允许联网（设备通道用） |
 | `endpoint` | `url, pin?, alt?` | 以后该连的地址和证书指纹 |
 | `release` | `manifest, signature` | 官方客户端的新版本通知，第三方可忽略 |
-| `chat_event` | `session, kind, text` | 对话事件和大多数请求的回复 |
-| `chat_sessions` | `sessions` | 对话列表 |
+| `chat_event` | `session, kind, text, turn?` | 对话事件和大多数请求的回复。`turn` 只在 `status: running` 时有：正在工作的是哪一轮 |
+| `chat_turn` | `session, turn` | 对话现在在哪一轮：收下一条消息时，以及刚连上时（先一条两项都为空的，表示服务器认识轮次；再是正在工作的每个对话一条） |
+| `chat_stopped` | `session, turn?, ids?` | 带 `turn` 或 `ids` 的 `chat_stop` 已处理（停了，或早已结束），内容和你发的一样。没收到就断线了，重连后原样再发一次 |
+| `chat_sessions` | `sessions, organize?, lead?` | 对话列表 |
 | `chat_history` | `session, events, more, before?` | 记录的一页 |
 | `chat_transcript` | `session, text, done` | 原始 JSONL 的一段 |
+| `chat_deleted` | `sessions` | 这台设备要求删除的对话里，真正删掉的那些；可以清掉它们没发出去的草稿。旧服务器不发 |
 | `chat_search_hits` | `q, hits` | 搜索结果 |
 | `card_result` | `ok, message, expires_at?` | 卡密 / 积分结果 |
 | `settings` / `instructions` / `account` / `cloud` / `plugins` / `memory` / `agents` | 见上 | 对应请求的回复（`agents` 在登录完成或过期时也会主动推送） |
@@ -143,7 +155,7 @@
  "auto_renew": true,
  "label": "S1-07",
  "cloud": true,
- "move_min": 0,
+ "move_min": 0, "rewind_ids": true,
  "me": "m-884c98ea7dc5",
  "former": ["m-1a2b3c4d5e6f"],
  "locked": null,
@@ -174,6 +186,7 @@
 | `running` | 正在运行一轮 |
 | `waiting` | `question` / `plan` / `approve` / 无 |
 | `archived` | 已归档 |
+| `category` | 所属分类的 ID（没有就不发） |
 | `on_computer` | 在用户电脑上运行（不是云端） |
 | `agent` | 用的助手不是 Claude 时才有，例如 `codex`（见 [chat.md](chat.md) 第 8 节） |
 | `folder` | 本机项目文件夹 |

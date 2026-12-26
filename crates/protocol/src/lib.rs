@@ -23,8 +23,54 @@ pub const PLANE_DEVICE: u8 = 1;
 
 // ---- Control plane -------------------------------------------------------------
 
-fn is_zero(n: &u32) -> bool {
-    *n == 0
+fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
+    *n == T::default()
+}
+
+fn is_none_or_empty(v: &Option<String>) -> bool {
+    v.as_deref().is_none_or(str::is_empty)
+}
+
+fn de_opt_nonempty_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let opt = Option::<String>::deserialize(d)?;
+    Ok(opt.filter(|s| !s.is_empty()))
+}
+
+/// See `ClientMsg::Vault`. The keys are derived in the app from the customer's own, which
+/// never leaves it; `version` is that of the recovery code they are derived for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum VaultAsk {
+    Get,
+    /// Encrypt all there is, with a first recovery code (version 1).
+    Encrypt { disk: vault::Secret, backup: vault::Secret },
+    /// `older`: which backup a disk that was lost may be made again from, when it is not sure
+    /// that there was none newer; the customer was asked. As the server named it.
+    Unlock {
+        version: u32,
+        disk: vault::Secret,
+        backup: vault::Secret,
+        #[serde(default)]
+        older: String,
+        /// Asked by the app, not by the customer: only for this lock (`gen`), and only when it is
+        /// not one that somebody asked for.
+        #[serde(default)]
+        auto: Option<i64>,
+    },
+    /// Unlocked already: this computer has the key too, and the server may need it again.
+    Prove { version: u32, disk: vault::Secret, backup: vault::Secret },
+    Lock {
+        #[serde(default)]
+        without_backup: bool,
+    },
+    /// A new recovery code: kept beside the old one, looked at by the app, then the only one.
+    CodeBegin { version: u32, ring: String, disk_old: vault::Secret, disk: vault::Secret, backup: vault::Secret },
+    CodeCommit { version: u32 },
+    CodeCancel,
+    /// Not encrypted any more, with the key once again.
+    Off { disk: vault::Secret },
+    /// Let a phone or a terminal in, or shut any other device out.
+    Allow { id: String, yes: bool },
 }
 
 /// Control-plane frames the client sends. M4 login is a challenge/response:
@@ -123,6 +169,9 @@ pub enum ClientMsg {
         images: Vec<Attachment>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan: Option<bool>,
+        /// The app's own id for this message, as in `ChatSend`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     /// The owner's answer to a question card or a plan Claude is waiting on (`id` from
     /// the `question` / `plan` event): `{"answers": {question: answer}}` for questions,
@@ -133,8 +182,19 @@ pub enum ClientMsg {
     /// Turn one of the account's points into the next calendar month (answered with
     /// `CardResult`). One at a time: only once the current month has ended.
     RedeemMonth,
-    /// Interrupt the running turn of a conversation.
-    ChatStop { session: String },
+    /// Interrupt the running turn of a conversation. `turn`: the one that is meant (as the
+    /// calls and `ChatEvent` named it), for a stop that could not be said at once; any other
+    /// turn is left alone, and the server answers with `ChatStopped`. None: the present one.
+    ChatStop {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
+        /// The messages this computer sent to the conversation before the stop (`ChatSend::id`),
+        /// the latest ones: what became of each only the server knows. It ends the turn they went
+        /// into, takes back those that still wait, and does not take one that comes later.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<String>,
+    },
     /// Restate the draft of a message so that Claude does it right the first time:
     /// a quick model, with the conversation's recent turns for context, fills in the
     /// goal, the scope and the wanted output, and nothing the owner did not say.
@@ -159,6 +219,30 @@ pub enum ClientMsg {
     ChatRename { session: String, title: String },
     /// Delete one of the owner's conversations and its transcript (not while it runs).
     ChatDelete { session: String },
+    /// Make a category of the customer's own; with `session`, that conversation goes into
+    /// it. Like the messages below, only for a server whose `ChatSessions` carries
+    /// `organize`: an older one does not know them.
+    CategoryNew {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
+    CategoryRename { id: String, name: String },
+    /// The category goes; the conversations in it stay, in no category.
+    CategoryDelete { id: String },
+    /// Put one of the owner's conversations, on the server or moved to a computer, into
+    /// one of their categories, or into none.
+    ChatCategorize {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+    },
+    /// What this computer calls the conversations that moved to it, so that the owner's
+    /// phone can list them. Kept in the server's memory only.
+    ChatLocalTitles { chats: Vec<LocalTitle> },
+    /// The copy of `size` bytes on this computer was deleted by its owner: what the server
+    /// kept for it (a new title, its category) goes too.
+    ChatLocalGone { session: String, size: u64 },
     /// Move this account to a new computer (answered with a `ChatEvent` of kind
     /// `transfer_code`: JSON {code, text}); this computer is disabled once the new one
     /// signs in with it.
@@ -167,6 +251,14 @@ pub enum ClientMsg {
     /// with a `ChatEvent` of kind `login_code`: JSON {code, text}): the account's older
     /// codes stop working at once; this computer stays signed in.
     LoginCodeNew,
+    /// The customer's own encryption of what they have on the server:
+    /// answered with a `ChatEvent` of kind `vault` (JSON: how it stands) or `vault_error`
+    /// {id, error}. `id`: the same when it is asked again after a lost answer.
+    Vault {
+        #[serde(default)]
+        id: String,
+        ask: VaultAsk,
+    },
     /// The shop's plans and this employee's latest orders (answered with a `ChatEvent` of
     /// kind `shop`: JSON {plans, orders}).
     ShopGet,
@@ -232,6 +324,10 @@ pub enum ClientMsg {
         session: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<i64>,
+        /// A page to show (echoed), never one of an export going on (`ChatExport`). The most
+        /// recent one comes in its place among the conversation's events.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        live: bool,
     },
     /// The whole stored transcript of a conversation for an export: answered with every
     /// `ChatHistory` page at once, newest page first, without waiting to be asked for
@@ -432,6 +528,26 @@ pub enum ClientMsg {
     /// Revoke one of this account's terminal companion devices immediately (disconnects it
     /// and prevents further logins). Answered with updated `companion_list`.
     CompanionRevoke { device_id: String },
+    /// The tasks a main conversation handed out, for its task panel. Answered with a
+    /// `ChatEvent` of kind `lead_tasks` (JSON) or `lead_tasks_error` on `session`, and sent
+    /// again whenever they change, until `watch` is false or the computer goes away. Only for
+    /// a server whose `ChatSessions` carries `lead`.
+    LeadTasksGet {
+        session: String,
+        #[serde(default = "lead_watch_default")]
+        watch: bool,
+    },
+    /// Stop one task a main conversation handed out; the others and the main conversation
+    /// go on. (`ChatStop` on the main conversation stops them all.) Answered as `LeadTasksGet`.
+    LeadTaskStop {
+        session: String,
+        job_id: String,
+    },
+    /// Whether the member's main conversations carry on by themselves when a task ends.
+    /// The new list (`ChatSessions`) goes to all the member's devices.
+    LeadAutoSet {
+        on: bool,
+    },
     /// C2 Cloud: one connection to a port of the account's own container (what the
     /// customer started there, listening on its loopback), for the app's listener on
     /// 127.0.0.1 of the customer's computer. Answered with `port_opened` {id, stream,
@@ -492,6 +608,10 @@ pub enum ServerMsg {
         cert: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proof: Option<String>,
+        /// This server reads what a `ChatStop` is for (its turn and messages) and answers it. One
+        /// that does not say so would end whatever is there: a stop of before is not told it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stops: bool,
     },
     Echo { text: String },
     Error { message: String },
@@ -551,6 +671,10 @@ pub enum ServerMsg {
         /// here: conversations the app keeps under one of them are theirs here now.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         former: Vec<String>,
+        /// This server takes the id of a `ChatRewind`, and the same one only once: the app may
+        /// send it again when it heard nothing. Not said by one that would do it twice.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rewind_ids: bool,
     },
     /// The answer to `RedeemCard`: whether it worked, why not, and the account's new end.
     CardResult {
@@ -567,8 +691,43 @@ pub enum ServerMsg {
     /// `delta` (streamed reply text, not stored), `text` (a finished reply block),
     /// `tool_call`, `tool_result`, `tool_error`, `compaction`, `status` (`running` /
     /// `idle` in `text`), `created` (a new conversation's id) or `error`.
-    ChatEvent { session: String, kind: String, text: String },
-    ChatSessions { sessions: Vec<ChatSessionInfo> },
+    ChatEvent {
+        session: String,
+        kind: String,
+        text: String,
+        /// With `status` `running`: which turn it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
+    },
+    /// The stop of that very turn was dealt with (it was stopped, or is over): it need not be
+    /// said again. Only to a `ChatStop` that named a turn or messages, with the same.
+    ChatStopped {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<String>,
+    },
+    /// The turn a conversation is at from now on: when a message of any of the owner's devices
+    /// is taken, before the assistant gets to it, and for each at work when a computer comes on.
+    /// An older app does not read it.
+    ChatTurn { session: String, turn: String },
+    ChatSessions {
+        sessions: Vec<ChatSessionInfo>,
+        /// The customer's categories, and what they changed of conversations that moved to
+        /// a computer. Its being there says that this server knows the messages for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        organize: Option<Organize>,
+        /// Which conversations are steps of a task, and whether main conversations carry on
+        /// by themselves. Its being there says that this server hands out tasks and knows
+        /// the messages for them (`LeadTasksGet`, `LeadTaskStop`, `LeadAutoSet`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lead: Option<Lead>,
+    },
+    /// These conversations of the owner's were deleted, as asked over this line: what was written in
+    /// them there and not sent goes too. Said before anything else that answers. An older app does
+    /// not read it.
+    ChatDeleted { sessions: Vec<String> },
     /// The answer to `ChatSearch`: for each matching conversation, a snippet around the
     /// latest match.
     ChatSearchHits { q: String, hits: Vec<ChatHit> },
@@ -610,6 +769,14 @@ pub enum ServerMsg {
         more: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<i64>,
+        /// Echoes the request. The most recent page (`before`: none) has in it every event of the
+        /// conversation that came before it, and none of those that come after it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        live: bool,
+        /// With the most recent page: what was streamed of the block being written, which is not
+        /// stored yet. What follows of it comes as `delta`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        so_far: Option<SoFar>,
     },
     /// One part of a conversation's full record (`ChatTranscript`): the parts, joined in
     /// the order they come, are the JSONL; `done` marks the last.
@@ -646,6 +813,74 @@ pub struct QuotaWindow {
 pub struct Attachment {
     pub media_type: String,
     pub data: String,
+}
+
+fn lead_watch_default() -> bool {
+    true
+}
+
+/// The tasks main conversations handed out, as the list of conversations needs them (part of
+/// `ChatSessions`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Lead {
+    /// Main conversations carry on by themselves when a task ends.
+    pub auto: bool,
+    /// The conversation of a step -> the main conversation that handed its task out.
+    #[serde(default)]
+    pub steps: std::collections::BTreeMap<String, String>,
+}
+
+/// How the customer sorts their conversations (part of `ChatSessions`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Organize {
+    #[serde(default)]
+    pub categories: Vec<Category>,
+    /// Conversations on a computer of the customer. A computer is told of those with a
+    /// change it has to show; the phone also of those the computers named.
+    #[serde(default)]
+    pub moved: Vec<MovedChat>,
+    /// This computer has not said yet what its conversations are called (`ChatLocalTitles`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_titles: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Category {
+    pub id: String,
+    pub name: String,
+}
+
+/// A conversation that moved to the customer's computer, as the server knows it. Its
+/// package never changes: what was changed since is laid over it when it is shown, and
+/// applied when it comes back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MovedChat {
+    pub id: String,
+    /// The title given since it moved; empty: the title made from its first message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Archived or restored since it moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// What its computer says of it (phone only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalTitle>,
+    pub moved_at: i64,
+}
+
+/// A conversation on the customer's computer, as its package names it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LocalTitle {
+    pub id: String,
+    pub title: String,
+    /// The title made from its first message, when the package has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    pub updated_at: i64,
 }
 
 /// A conversation in the device's list.
@@ -687,6 +922,9 @@ pub struct ChatSessionInfo {
     /// C2 Cloud: the assistant it runs with when that is not Claude Code (`codex`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The category its owner put it in; told to nobody else in a shared project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 /// One stored transcript entry (same kinds as `ChatEvent`, without the live ones).
@@ -697,6 +935,15 @@ pub struct ChatRecord {
     pub at: i64,
     pub kind: String,
     pub text: String,
+}
+
+/// The beginning of a reply and of its thinking, while they are being written.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SoFar {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
 }
 
 /// Token and cost totals over a span of model requests. `cost_usd` is an estimate from
@@ -746,6 +993,10 @@ pub struct RpcRequest {
     pub params: Value,
 }
 
+/// The code of the answer to `call/result` when the computer does not have the call asked
+/// for: it never arrived, or was ended there.
+pub const CALL_NOT_KEPT: i64 = -3;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: i64,
@@ -763,6 +1014,8 @@ pub struct RpcResponse {
 }
 
 // ---- Transport multiplexer -----------------------------------------------------
+
+pub mod vault;
 
 pub mod transport {
     //! Splits one WebSocket into two plane channels. Each WS binary frame is
@@ -783,7 +1036,8 @@ pub mod transport {
     //! at `MAX_FRAME`, so a small frame cannot unpack into memory without end.
     //!
     //! Probe: `MuxSender::probe` (the network has just changed) pings at once and gives
-    //! the peer `PROBE` to answer, instead of the heartbeat's whole timeout.
+    //! the peer `PROBE` to answer, instead of the heartbeat's whole timeout. An app gives more
+    //! while much of what it sent may still be on its way on a slow line (`Activity::on_its_way`).
 
     use super::{PLANE_CONTROL, PLANE_DEVICE};
     use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -804,6 +1058,10 @@ pub mod transport {
     pub const MAX_FRAME: u64 = 64 * 1024 * 1024;
     /// How long a probed peer has to answer.
     pub const PROBE: Duration = Duration::from_secs(6);
+    /// A slow line an app still has to work on (bytes a second).
+    const SLOW_LINE: u64 = 64 * 1024;
+    /// After this much an app's ping asks how far it got: its answer says that all before it did.
+    const MARK_EVERY: u64 = 256 * 1024;
     /// The largest frame a peer that has not logged in yet may send (a Hello with its
     /// invite and name is under 2 KB).
     pub const PRE_LOGIN_FRAME: usize = 64 * 1024;
@@ -864,10 +1122,13 @@ pub mod transport {
         }
     }
 
+    /// Something let go once the frame it goes with has left.
+    pub type Held = Option<Box<dyn std::any::Any + Send>>;
+
     /// Clonable handle for sending on any plane.
     #[derive(Clone)]
     pub struct MuxSender {
-        out: mpsc::Sender<(u8, Vec<u8>)>,
+        out: mpsc::Sender<(u8, Vec<u8>, Held)>,
         bulk: mpsc::Sender<(u8, Vec<u8>)>,
         zip: Arc<AtomicBool>,
         probe: Arc<Notify>,
@@ -896,8 +1157,14 @@ pub mod transport {
         }
 
         pub async fn send(&self, plane: u8, payload: Vec<u8>) -> anyhow::Result<()> {
+            self.send_held(plane, payload, None).await
+        }
+
+        /// `send`, and `held` is let go once the frame was written, or the link has ended: for
+        /// who bounds how much of it may wait here.
+        pub async fn send_held(&self, plane: u8, payload: Vec<u8>, held: Held) -> anyhow::Result<()> {
             self.out
-                .send((plane, payload))
+                .send((plane, payload, held))
                 .await
                 .map_err(|_| anyhow::anyhow!("mux writer closed"))
         }
@@ -932,6 +1199,10 @@ pub mod transport {
     pub struct Activity {
         base: tokio::time::Instant,
         last_ms: Arc<std::sync::atomic::AtomicU64>,
+        /// How many times bytes came in: which came first is told by this, not by the clock.
+        reads: Arc<std::sync::atomic::AtomicU64>,
+        /// What the socket took, and how far it got: it may wait on the way for a good while.
+        sent: Arc<std::sync::Mutex<Sent>>,
         /// Whether the link has logged in (the mux's `set_authed`); until then the bytes
         /// read count against `pre_cap` (`watched_capped`), so a stranger cannot make the
         /// server take in one huge message before the frame checks can see it.
@@ -940,12 +1211,88 @@ pub mod transport {
         pre_cap: u64,
     }
 
+    /// What a socket took.
+    #[derive(Default)]
+    struct Sent {
+        /// When it last took any (none yet).
+        at: Option<tokio::time::Instant>,
+        /// How long what is on its way needs on a line of `SLOW_LINE`, counted from `at`.
+        needs: Duration,
+        /// All the bytes it ever took, and how many of them are known to have arrived.
+        total: u64,
+        arrived: u64,
+        /// The pings that are out: each one's number, and all that had been taken before it.
+        marks: std::collections::VecDeque<(u64, u64)>,
+        /// The last one's number, and what had been taken before it.
+        last: (u64, u64),
+    }
+
     impl Activity {
-        fn mark(&self) {
-            self.last_ms.store(self.base.elapsed().as_millis() as u64, Ordering::Relaxed);
+        fn sent(&self) -> std::sync::MutexGuard<'_, Sent> {
+            self.sent.lock().unwrap_or_else(|e| e.into_inner())
         }
-        fn last(&self) -> tokio::time::Instant {
-            self.base + Duration::from_millis(self.last_ms.load(Ordering::Relaxed))
+        fn mark(&self) {
+            self.last_ms.store(self.base.elapsed().as_millis() as u64, Ordering::SeqCst);
+            self.reads.fetch_add(1, Ordering::SeqCst);
+        }
+        fn reads(&self) -> u64 {
+            self.reads.load(Ordering::SeqCst)
+        }
+        /// When bytes last came in.
+        pub fn last(&self) -> tokio::time::Instant {
+            self.base + Duration::from_millis(self.last_ms.load(Ordering::SeqCst))
+        }
+        /// How long so many bytes need on a slow line.
+        fn slowly(n: u64) -> Duration {
+            Duration::from_micros(n.saturating_mul(1_000_000) / SLOW_LINE)
+        }
+        fn wrote(&self, n: usize) {
+            let mut s = self.sent();
+            let left = s.at.map_or(Duration::ZERO, |at| s.needs.saturating_sub(at.elapsed()));
+            s.at = Some(tokio::time::Instant::now());
+            s.needs = left + Self::slowly(n as u64);
+            s.total += n as u64;
+        }
+        /// The words of the next ping. Every peer sends them back, once it has read all before it.
+        fn ping(&self) -> Vec<u8> {
+            let mut s = self.sent();
+            s.last = (s.last.0 + 1, s.total);
+            let mark = s.last;
+            s.marks.push_back(mark);
+            if s.marks.len() > 64 {
+                s.marks.pop_front();
+            }
+            mark.0.to_string().into_bytes()
+        }
+        /// Whether much went out since the last one.
+        fn ping_due(&self) -> bool {
+            let s = self.sent();
+            s.total - s.last.1 >= MARK_EVERY
+        }
+        /// A ping was answered: what went out before it is not on its way any more.
+        fn answered(&self, words: &[u8]) {
+            let Some(no) = std::str::from_utf8(words).ok().and_then(|w| w.parse::<u64>().ok()) else { return };
+            let mut s = self.sent();
+            let Some(&(_, before)) = s.marks.iter().find(|m| m.0 == no) else { return };
+            s.marks.retain(|m| m.0 > no);
+            s.arrived = s.arrived.max(before);
+            if let Some(at) = s.at {
+                s.needs = s.needs.min(at.elapsed() + Self::slowly(s.total - s.arrived));
+            }
+        }
+        /// Until when the socket may take nothing more of a frame before the link counts as dead:
+        /// what lies between here and the peer (a proxy may take a megabyte at a time) has to be
+        /// carried on first. That long only while something still comes in; what comes in alone
+        /// does not make it longer; and never longer than a silent link has.
+        fn stuck_after(&self, hb: Heartbeat) -> Option<tokio::time::Instant> {
+            let s = self.sent();
+            let (at, heard) = (s.at?, self.last() + hb.interval + PROBE);
+            Some((at + (s.needs + PROBE).min(hb.timeout)).min(heard.max(at + s.needs.min(hb.interval) + PROBE)))
+        }
+        /// How long what was sent may still need to get to the peer on a slow line.
+        fn on_its_way(&self) -> Duration {
+            let s = self.sent();
+            s.at.map_or(Duration::ZERO, |at| s.needs.saturating_sub(at.elapsed()))
         }
     }
 
@@ -966,6 +1313,8 @@ pub mod transport {
         let act = Activity {
             base: tokio::time::Instant::now(),
             last_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            sent: Default::default(),
             open: Arc::new(AtomicBool::new(false)),
             pre_read: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pre_cap,
@@ -992,7 +1341,11 @@ pub mod transport {
 
     impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Watched<S> {
         fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
-            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+            let r = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let std::task::Poll::Ready(Ok(n @ 1..)) = r {
+                self.act.wrote(n);
+            }
+            r
         }
         fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
             std::pin::Pin::new(&mut self.inner).poll_flush(cx)
@@ -1109,7 +1462,7 @@ pub mod transport {
     where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
     {
-        mux_inner(ws, Heartbeat::default(), false, None)
+        mux_inner(ws, Heartbeat::default(), false, None, false)
     }
 
     /// `mux_guarded`, counting the peer alive by the bytes its socket gives (`watched`).
@@ -1117,15 +1470,16 @@ pub mod transport {
     where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
     {
-        mux_inner(ws, Heartbeat::default(), false, Some(act))
+        mux_inner(ws, Heartbeat::default(), false, Some(act), false)
     }
 
-    /// `mux`, counting the peer alive by the bytes its socket gives (`watched`).
+    /// `mux` for an app: the peer counts as alive by the bytes its socket gives (`watched`), and a
+    /// probed line is given the time that what was sent on it may need.
     pub fn mux_watched<S>(ws: S, act: Activity) -> (MuxSender, PlaneRx, PlaneRx)
     where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
     {
-        mux_inner(ws, Heartbeat::default(), true, Some(act))
+        mux_inner(ws, Heartbeat::default(), true, Some(act), true)
     }
 
     /// `mux` with an explicit heartbeat.
@@ -1133,15 +1487,18 @@ pub mod transport {
     where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
     {
-        mux_inner(ws, hb, true, None)
+        mux_inner(ws, hb, true, None, false)
     }
 
-    fn mux_inner<S>(ws: S, hb: Heartbeat, authed: bool, activity: Option<Activity>) -> (MuxSender, PlaneRx, PlaneRx)
+    /// `patient`: a large frame on a slow line is not taken for a dead one when probed. For the
+    /// apps; the server wants to know soon whether a computer's earlier link is still there
+    /// (its `settle` waits two probes' time).
+    fn mux_inner<S>(ws: S, hb: Heartbeat, authed: bool, activity: Option<Activity>, patient: bool) -> (MuxSender, PlaneRx, PlaneRx)
     where
         S: Stream<Item = Result<Message, WsError>> + Sink<Message> + Unpin + Send + 'static,
     {
         let (mut sink, mut stream) = ws.split();
-        let (out_tx, mut out_rx) = mpsc::channel::<(u8, Vec<u8>)>(64);
+        let (out_tx, mut out_rx) = mpsc::channel::<(u8, Vec<u8>, Held)>(64);
         let (bulk_tx, mut bulk_rx) = mpsc::channel::<(u8, Vec<u8>)>(BULK_QUEUE);
         let (ctl_tx, ctl_rx) = mpsc::channel::<Vec<u8>>(16);
         let (dev_tx, dev_rx) = mpsc::channel::<Vec<u8>>(32);
@@ -1163,52 +1520,85 @@ pub mod transport {
         // And the other way: a writer that gave up (it could not send) ends the reader, so
         // the link is over at once at both ends.
         let gone = Arc::new(Notify::new());
-        // When the last probe went out, and when anything last came in (ms since `base`):
-        // an answer that came before the reader heard of the probe still counts.
-        let base = tokio::time::Instant::now();
-        let probe_sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let last_in = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // How many messages have come in; and how many, and how many reads of the socket
+        // (`Activity::reads`), before the last probe that went out: an answer that came before the
+        // reader heard of the probe still counts. Counted, not timed: what came in the same
+        // millisecond, but before it, is not an answer.
+        let came_in = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let probed_at = Arc::new(std::sync::Mutex::new((0u64, 0u64)));
 
         // Writer: queues -> socket, plus a ping every interval (and one per probe).
         // Interactive frames first; a bulk frame only when none is waiting.
-        let (wzip, wprobe, wprobing, wdead, wgone, wsent) = (zip.clone(), probe.clone(), probing.clone(), dead.clone(), gone.clone(), probe_sent.clone());
+        let (wzip, wprobe, wprobing, wdead, wgone, wprobed_at) = (zip.clone(), probe.clone(), probing.clone(), dead.clone(), gone.clone(), probed_at.clone());
+        let (wcame_in, wactivity) = (came_in.clone(), activity.clone());
+        let slow = activity.clone().filter(|_| patient);
+        let wslow = slow.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(hb.interval);
             tick.tick().await; // the first tick is immediate; start pinging one interval in
             let mut bulk_open = true;
+            // An app's pings also tell how much of what went out has arrived (`Activity::ping`).
+            let ping = |words: &[u8]| Message::Ping(wslow.as_ref().map_or_else(|| words.to_vec(), |a| a.ping()));
             loop {
                 // A probe goes before anything queued: it asks whether the link is alive now.
+                let mut _held: Held = None;
                 let (msg, probing_now) = tokio::select! {
                     biased;
                     _ = wdead.notified() => break,
-                    _ = wprobe.notified() => (Message::Ping(b"probe".to_vec()), true),
+                    _ = wprobe.notified() => (ping(b"probe"), true),
+                    _ = std::future::ready(()), if wslow.as_ref().is_some_and(|a| a.ping_due()) => (ping(b""), false),
                     next = out_rx.recv() => match next {
-                        Some((plane, payload)) => (Message::Binary(frame(plane, &payload, wzip.load(Ordering::SeqCst))), false),
+                        Some((plane, payload, held)) => {
+                            _held = held;
+                            (Message::Binary(frame(plane, &payload, wzip.load(Ordering::SeqCst))), false)
+                        }
                         None => break,
                     },
-                    _ = tick.tick() => (Message::Ping(Vec::new()), false),
+                    _ = tick.tick() => (ping(b""), false),
                     next = bulk_rx.recv(), if bulk_open => match next {
                         Some((plane, payload)) => (Message::Binary(frame(plane, &payload, wzip.load(Ordering::SeqCst))), false),
                         None => { bulk_open = false; continue }
                     },
                 };
-                if probing_now {
-                    wsent.store(base.elapsed().as_millis() as u64, Ordering::SeqCst);
-                }
+                let before = (wcame_in.load(Ordering::SeqCst), wactivity.as_ref().map_or(0, Activity::reads));
                 let send = sink.send(msg);
                 tokio::pin!(send);
-                let sent = tokio::select! {
-                    r = &mut send => r.is_ok(),
-                    _ = wdead.notified() => false,
-                    // Asked to probe while a frame will not go out: a link that cannot
-                    // take a frame within a probe's time is as good as dead.
-                    _ = async { wprobe.notified().await; tokio::time::sleep(PROBE).await } => false,
+                // Probed while a frame will not go out: a link that cannot take a frame within a
+                // probe's time is as good as dead. With `patient` that goes for the probe's own
+                // ping too, and it is one that takes nothing more of the frame for longer than a
+                // slow line may need (`stuck_after`).
+                let mut due = (probing_now && wslow.is_some()).then(|| tokio::time::Instant::now() + PROBE);
+                let mut asked = false;
+                let sent = loop {
+                    tokio::select! {
+                        r = &mut send => break r.is_ok(),
+                        _ = wdead.notified() => break false,
+                        _ = wprobe.notified(), if !asked => {
+                            asked = true;
+                            due = due.or(Some(tokio::time::Instant::now() + PROBE));
+                        }
+                        _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
+                            // Looked at again every second: word of what has arrived makes it shorter.
+                            let now = tokio::time::Instant::now();
+                            match wslow.as_ref().and_then(|a| a.stuck_after(hb)) {
+                                Some(more) if more > now => due = Some(more.min(now + Duration::from_secs(1))),
+                                _ => break false,
+                            }
+                        }
+                    }
                 };
+                // It went out after all: that says nothing of the link yet, so the probe follows,
+                // also after a probe's own ping: what came in before it was asked for again does
+                // not answer it.
+                if asked {
+                    wprobe.notify_one();
+                }
                 if !sent {
                     break;
                 }
                 // The answer is due from when the probe went out, not from when it was asked.
                 if probing_now {
+                    *wprobed_at.lock().unwrap_or_else(|e| e.into_inner()) = before;
                     wprobing.notify_one();
                 }
             }
@@ -1221,11 +1611,10 @@ pub mod transport {
 
         // Reader: socket -> per-plane channel, until the socket ends or goes silent.
         let rauthed = authed.clone();
-        let rprobe_sent = probe_sent.clone();
         tokio::spawn(async move {
             let mut deadline = tokio::time::Instant::now() + hb.timeout;
-            // While a probe waits for its answer: when it went out.
-            let mut probing_since: Option<tokio::time::Instant> = None;
+            // While a probe waits for its answer: how many reads there were before it went out.
+            let mut unanswered: Option<u64> = None;
             loop {
                 let msg = tokio::select! {
                     m = stream.next() => match m {
@@ -1237,8 +1626,8 @@ pub mod transport {
                         // (one large frame, slowly) — counted on the socket itself.
                         if let Some(a) = &activity {
                             let last = a.last();
-                            match probing_since {
-                                Some(p) if last > p => { probing_since = None; deadline = last + hb.timeout; continue; }
+                            match unanswered {
+                                Some(before) if a.reads() > before => { unanswered = None; deadline = last + hb.timeout; continue; }
                                 Some(_) => break,
                                 None if last + hb.timeout > tokio::time::Instant::now() => { deadline = last + hb.timeout; continue; }
                                 None => {}
@@ -1249,17 +1638,25 @@ pub mod transport {
                     _ = gone.notified() => break, // the writer could not send: the link is over
                     _ = probing.notified() => {
                         // Already answered (something came after the probe went out): alive.
-                        let sent = rprobe_sent.load(Ordering::SeqCst);
-                        if last_in.load(Ordering::SeqCst) < sent {
-                            deadline = deadline.min(tokio::time::Instant::now() + PROBE);
-                            probing_since = Some(base + Duration::from_millis(sent));
+                        let (messages, reads) = *probed_at.lock().unwrap_or_else(|e| e.into_inner());
+                        if came_in.load(Ordering::SeqCst) == messages {
+                            // Not longer than until the peer's own next ping is due too.
+                            let more = slow.as_ref().map_or(Duration::ZERO, |a| a.on_its_way().min(hb.interval));
+                            // Bytes since the last probe answered that one: its time is over.
+                            if let (Some(before), Some(a)) = (unanswered, &activity) {
+                                if a.reads() > before {
+                                    deadline = a.last() + hb.timeout;
+                                }
+                            }
+                            deadline = deadline.min(tokio::time::Instant::now() + PROBE + more);
+                            unanswered = Some(reads);
                         }
                         continue;
                     }
                 };
                 deadline = tokio::time::Instant::now() + hb.timeout;
-                probing_since = None;
-                last_in.store(base.elapsed().as_millis() as u64, Ordering::SeqCst);
+                unanswered = None;
+                came_in.fetch_add(1, Ordering::SeqCst);
                 match msg {
                     Message::Binary(buf) if !buf.is_empty() => {
                         // Before login: small, plain, control-plane frames only.
@@ -1277,7 +1674,12 @@ pub mod transport {
                         }
                     }
                     Message::Close(_) => break,
-                    _ => {} // ping/pong/text: arriving at all is what keeps the link alive
+                    Message::Pong(words) => {
+                        if let Some(a) = &slow {
+                            a.answered(&words);
+                        }
+                    }
+                    _ => {} // ping/text: arriving at all is what keeps the link alive
                 }
             }
             dead.notify_one();
@@ -1357,6 +1759,29 @@ pub mod transport {
             assert_eq!(cdev.recv().await.unwrap(), big);
         }
 
+        /// What goes with a frame is let go when that has left, not when it is only queued; and
+        /// when the link ends first.
+        #[tokio::test]
+        async fn what_a_frame_holds_is_let_go_once_it_has_left() {
+            let (a, b) = tokio::io::duplex(16 * 1024);
+            let (srv, cli) = tokio::join!(accept_async(a), client_async("ws://t/", b));
+            let (stx, _sctl, _sdev) = mux(srv.unwrap());
+            let mut slow = cli.unwrap().0; // reads when it is told to
+            let count = Arc::new(());
+            let held = || Some(Box::new(Arc::clone(&count)) as Box<dyn std::any::Any + Send>);
+            for _ in 0..2 {
+                stx.send_held(PLANE_CONTROL, vec![b'x'; 300_000], held()).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(Arc::strong_count(&count), 3, "both still wait here");
+            slow.next().await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(Arc::strong_count(&count), 2, "the first one has left");
+            drop(slow);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(Arc::strong_count(&count), 1, "nothing is held for a link that is gone");
+        }
+
         #[tokio::test]
         async fn a_probe_drops_a_dead_link_long_before_the_timeout() {
             let slow = Heartbeat { interval: Duration::from_secs(60), timeout: Duration::from_secs(120) };
@@ -1376,6 +1801,488 @@ pub mod transport {
             let (_ctx, _cctl, _cdev) = mux_with(cli.unwrap().0, slow);
             stx.probe();
             assert!(tokio::time::timeout(PROBE + Duration::from_secs(1), sctl.recv()).await.is_err(), "a live link was dropped");
+        }
+
+        /// Asked for at any moment, also at once and in the middle of a frame, a probe goes out.
+        #[tokio::test]
+        async fn a_probe_is_never_lost() {
+            use tokio::io::AsyncReadExt;
+            let slow = Heartbeat { interval: Duration::from_secs(60), timeout: Duration::from_secs(120) };
+            let mut ends = Vec::new();
+            // In the very first millisecond of a link, when nothing has come in yet.
+            for _ in 0..40 {
+                let (a, b) = tokio::io::duplex(64 * 1024);
+                let (srv, cli) = tokio::join!(accept_async(a), client_async("ws://t/", b));
+                let (stx, mut sctl, _sdev) = mux_with(srv.unwrap(), slow);
+                stx.probe();
+                ends.push(tokio::spawn(async move {
+                    let _held = cli.unwrap().0;
+                    let gone = tokio::time::timeout(PROBE + Duration::from_secs(30), sctl.recv()).await;
+                    drop(stx);
+                    gone
+                }));
+            }
+            // While a frame is going out, which then does: the peer takes the bytes, no more.
+            for wait in [0u64, 5, 50] {
+                let (a, b) = tokio::io::duplex(4 * 1024);
+                let (srv, cli) = tokio::join!(accept_async(a), client_async("ws://t/", b));
+                let (stx, mut sctl, _sdev) = mux_with(srv.unwrap(), slow);
+                let mut raw = cli.unwrap().0;
+                stx.send(PLANE_DEVICE, (0..200_000u32).map(|i| (i * 7919 >> 3) as u8).collect()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                stx.probe();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ends.push(tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let read = async { while raw.get_mut().read(&mut buf).await.is_ok_and(|n| n > 0) {} std::future::pending::<()>().await };
+                    let gone = tokio::select! { g = tokio::time::timeout(PROBE + Duration::from_secs(30), sctl.recv()) => g, _ = read => unreachable!() };
+                    drop(stx);
+                    gone
+                }));
+            }
+            for (i, e) in ends.into_iter().enumerate() {
+                assert_eq!(e.await.unwrap(), Ok(None), "link {i}: the probe was lost");
+            }
+        }
+
+        /// A line that carries `per_sec` bytes a second each way, with room for `room` on its way.
+        fn slow_line(per_sec: usize, room: usize) -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let ((a, a2), (b, b2)) = (tokio::io::duplex(room), tokio::io::duplex(1024));
+            let ((mut ar, mut aw), (mut br, mut bw)) = (tokio::io::split(a2), tokio::io::split(b2));
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; per_sec / 20];
+                while let Ok(n @ 1..) = ar.read(&mut buf).await {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if bw.write_all(&buf[..n]).await.is_err() { return }
+                }
+            });
+            tokio::spawn(async move { let _ = tokio::io::copy(&mut br, &mut aw).await; });
+            (a, b)
+        }
+
+        /// A large message on a slow line, and the app asks whether the line is alive meanwhile
+        /// (it does 3 s after every message that is not answered).
+        #[tokio::test]
+        async fn a_large_message_on_a_slow_line_goes_through_though_it_is_probed() {
+            for room in [16 * 1024, 1 << 20] {
+                let (a, b) = slow_line(64 * 1024, room);
+                let ((a, act), (b, bact)) = (watched(a), watched(b));
+                let (cli, srv) = tokio::join!(client_async("ws://t/", a), accept_async(b));
+                let (ctx, mut cctl, _cdev) = mux_watched(cli.unwrap().0, act);
+                let (_stx, mut sctl, _sdev) = mux_watched(srv.unwrap(), bact);
+                let big: Vec<u8> = (0..900_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect(); // 14 s of it
+                ctx.send(PLANE_CONTROL, big.clone()).await.unwrap();
+                for _ in 0..4 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    ctx.probe();
+                }
+                let got = tokio::select! { g = tokio::time::timeout(Duration::from_secs(40), sctl.recv()) => g, _ = cctl.recv() => panic!("room {room}: the line was given up while the message was on its way") };
+                assert!(got.unwrap() == Some(big), "room {room}");
+            }
+        }
+
+        /// The same through something that takes a lot at once and carries all of that on before
+        /// it takes more: this computer can write nothing for many seconds, and all is well.
+        #[tokio::test(start_paused = true)]
+        async fn a_large_message_goes_through_a_proxy_that_takes_it_in_large_pieces() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for (piece, probe_at) in [(8, 3), (8, 10), (704, 3), (704, 10), (1024, 3), (1024, 10), (2048, 3), (2048, 10)] {
+                let ((a, a2), (b, b2)) = (tokio::io::duplex(1 << 20), tokio::io::duplex(64 * 1024));
+                let ((mut ar, mut aw), (mut br, mut bw)) = (tokio::io::split(a2), tokio::io::split(b2));
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; piece * 1024];
+                    loop {
+                        let mut n = 0;
+                        // All there is, up to its size.
+                        while n < buf.len() {
+                            match tokio::time::timeout(Duration::from_millis(1), ar.read(&mut buf[n..])).await {
+                                Ok(Ok(0)) | Ok(Err(_)) => return,
+                                Ok(Ok(k)) => n += k,
+                                Err(_) if n > 0 => break,
+                                Err(_) => {}
+                            }
+                        }
+                        for part in buf[..n].chunks(8 * 1024) {
+                            tokio::time::sleep(Duration::from_millis(125)).await;
+                            if bw.write_all(part).await.is_err() { return }
+                        }
+                    }
+                });
+                tokio::spawn(async move { let _ = tokio::io::copy(&mut br, &mut aw).await; });
+                let ((a, act), (b, bact)) = (watched(a), watched(b));
+                let (cli, srv) = tokio::join!(client_async("ws://t/", a), accept_async(b));
+                let (ctx, mut cctl, _cdev) = mux_watched(cli.unwrap().0, act);
+                let (stx, mut sctl, _sdev) = mux_guarded_watched(srv.unwrap(), bact);
+                stx.set_authed();
+                let big = vec![b'x'; 5_000_000]; // 76 s of it
+                ctx.send(PLANE_CONTROL, big.clone()).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(probe_at)).await;
+                // Asked there, and again and again.
+                let mut again = tokio::time::interval(Duration::from_secs(15));
+                let end = tokio::time::Instant::now() + Duration::from_secs(90);
+                let got = loop {
+                    tokio::select! {
+                        g = tokio::time::timeout_at(end, sctl.recv()) => break g,
+                        _ = cctl.recv() => panic!("{piece} KiB at a time, asked after {probe_at} s: the line was given up"),
+                        _ = again.tick() => ctx.probe(),
+                    }
+                };
+                assert!(got.unwrap() == Some(big), "{piece} {probe_at}");
+            }
+        }
+
+        /// The peer still sends, and takes nothing: given up as well, though not at once.
+        #[tokio::test(start_paused = true)]
+        async fn a_line_that_only_works_one_way_is_given_up() {
+            for room in [16 * 1024, 1 << 20] {
+                let (a, b) = tokio::io::duplex(room);
+                let (a, act) = watched(a);
+                let (cli, srv) = tokio::join!(client_async("ws://t/", a), accept_async(b));
+                let (ctx, mut cctl, _cdev) = mux_watched(cli.unwrap().0, act);
+                let (mut talks, _reads) = srv.unwrap().split();
+                tokio::spawn(async move {
+                    while talks.send(Message::Ping(Vec::new())).await.is_ok() {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
+                });
+                ctx.send(PLANE_CONTROL, vec![b'x'; 3_000_000]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                ctx.probe();
+                let t = tokio::time::Instant::now();
+                assert_eq!(tokio::time::timeout(Duration::from_secs(120), cctl.recv()).await, Ok(None));
+                let most = PROBE + Duration::from_millis(room as u64 * 1000 / SLOW_LINE) + Duration::from_secs(1);
+                assert!(t.elapsed() < most, "room {room}: {:?}", t.elapsed());
+            }
+        }
+
+        /// What has arrived is not on its way any more: a line that stops after a lot of traffic
+        /// is given up as soon as one that stops at once. Here the peer still sends, and takes
+        /// nothing.
+        #[tokio::test(start_paused = true)]
+        async fn a_line_that_stops_after_much_traffic_is_given_up_as_soon() {
+            // `told`: the peer has also read the ping after the last of it, and so said that all
+            // had come; else the last MiB may still be on its way, and no more than that.
+            for (mib, every, told) in [(0, 15, true), (2, 15, true), (8, 3, true), (64, 3, true), (2, 15, false), (8, 3, false), (64, 3, false)] {
+                let (a, b) = tokio::io::duplex(16 * 1024);
+                let (a, act) = watched(a);
+                let (cli, srv) = tokio::join!(client_async("ws://t/", a), accept_async(b));
+                let (ctx, mut cctl, _cdev) = mux_watched(cli.unwrap().0, act);
+                let mut srv = srv.unwrap();
+                for _ in 0..mib {
+                    ctx.send(PLANE_CONTROL, vec![b'x'; 1 << 20]).await.unwrap();
+                    while !srv.next().await.unwrap().unwrap().is_binary() {}
+                    srv.send(Message::Binary(vec![PLANE_CONTROL, b'k'])).await.unwrap();
+                    assert_eq!(cctl.recv().await.unwrap(), b"k");
+                    if told {
+                        while !srv.next().await.unwrap().unwrap().is_ping() {}
+                        srv.flush().await.unwrap();
+                    }
+                }
+                let (mut talks, _reads) = srv.split();
+                tokio::spawn(async move {
+                    while talks.send(Message::Ping(Vec::new())).await.is_ok() {
+                        tokio::time::sleep(Duration::from_secs(every)).await;
+                    }
+                });
+                let t = tokio::time::Instant::now();
+                ctx.send(PLANE_CONTROL, vec![b'x'; 3_000_000]).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                ctx.probe();
+                assert_eq!(tokio::time::timeout(Duration::from_secs(600), cctl.recv()).await, Ok(None));
+                let most = if told { 14 } else { 14 + 16 };
+                assert!(t.elapsed() < Duration::from_secs(most), "{mib} MiB before, a ping every {every} s: {:?}", t.elapsed());
+            }
+        }
+
+        /// However much is out and not known to have arrived: a line that takes nothing more has
+        /// no longer than a silent one.
+        #[tokio::test(start_paused = true)]
+        async fn a_line_that_takes_nothing_more_has_an_end() {
+            use tokio::io::AsyncReadExt;
+            let ((a, a2), (b, b2)) = (tokio::io::duplex(16 * 1024), tokio::io::duplex(16 * 1024));
+            let ((ar, mut aw), (mut br, mut bw)) = (tokio::io::split(a2), tokio::io::split(b2));
+            tokio::spawn(async move { let _ = tokio::io::copy(&mut br, &mut aw).await; });
+            tokio::spawn(async move {
+                // 10 MiB get through, of one message: there is no word on how far they got.
+                let mut some = ar.take(10 << 20);
+                let _ = tokio::io::copy(&mut some, &mut bw).await;
+                std::future::pending::<()>().await;
+            });
+            let (a, act) = watched(a);
+            let (cli, srv) = tokio::join!(client_async("ws://t/", a), accept_async(b));
+            let (ctx, mut cctl, _cdev) = mux_watched(cli.unwrap().0, act);
+            let (mut talks, mut reads) = srv.unwrap().split();
+            tokio::spawn(async move { while reads.next().await.is_some() {} });
+            tokio::spawn(async move {
+                while talks.send(Message::Ping(Vec::new())).await.is_ok() {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            });
+            ctx.send(PLANE_CONTROL, vec![b'x'; 14 << 20]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            ctx.probe();
+            let t = tokio::time::Instant::now();
+            assert_eq!(tokio::time::timeout(Duration::from_secs(1200), cctl.recv()).await, Ok(None));
+            assert!(t.elapsed() < Heartbeat::default().timeout + Duration::from_secs(1), "{:?}", t.elapsed());
+        }
+
+        /// The probe itself does not go out, for there is no room left, or not enough for all of
+        /// it: that is known as soon as when it is not answered.
+        #[tokio::test(start_paused = true)]
+        async fn a_probe_that_cannot_go_out_is_not_waited_for_for_ever() {
+            for talks_from in [None, Some(12)] {
+                for left in [0usize, 1, 5, 7, 10, 64] {
+                    let (a, b) = tokio::io::duplex(16 * 1024);
+                    let (a, act) = watched(a);
+                    let (cli, srv) = tokio::join!(client_async("ws://t/", a), accept_async(b));
+                    let (ctx, mut cctl, _cdev) = mux_watched(cli.unwrap().0, act);
+                    let (mut talks, _reads) = srv.unwrap().split(); // it reads nothing from here on
+                    // The plane, the frame's head (8 bytes with the mask) and `left` make it full.
+                    ctx.send(PLANE_CONTROL, vec![b'x'; 16 * 1024 - 9 - left]).await.unwrap();
+                    let t = tokio::time::Instant::now();
+                    if let Some(from) = talks_from.filter(|_| left < 7) {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(from)).await;
+                            while talks.send(Message::Ping(Vec::new())).await.is_ok() {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                            }
+                        });
+                    }
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    ctx.probe();
+                    assert_eq!(tokio::time::timeout(Duration::from_secs(300), cctl.recv()).await, Ok(None), "{left} left");
+                    assert!(t.elapsed() < Duration::from_secs(18), "{left} left: {:?}", t.elapsed());
+                }
+            }
+        }
+
+        /// Asked for again while the first ping cannot go out: what came in before that is no
+        /// answer to it; what comes after is.
+        #[tokio::test(start_paused = true)]
+        async fn a_probe_asked_for_again_is_not_answered_by_what_came_before() {
+            use tokio::io::AsyncReadExt;
+            for (app, room) in [(true, 9), (false, 5)] {
+                for alive in [false, true] {
+                    let (a, b) = tokio::io::duplex(16 * 1024);
+                    let (a, act) = watched(a);
+                    let (one, mut two) = if app {
+                        let (cli, srv) = tokio::join!(client_async("ws://t/", a), accept_async(b));
+                        (mux_watched(cli.unwrap().0, act), srv.unwrap())
+                    } else {
+                        let (srv, cli) = tokio::join!(accept_async(a), client_async("ws://t/", b));
+                        let m = mux_guarded_watched(srv.unwrap(), act);
+                        m.0.set_authed();
+                        (m, cli.unwrap().0)
+                    };
+                    let (tx, mut ctl, _dev) = one;
+                    tx.send(PLANE_CONTROL, vec![b'x'; 16 * 1024 - room]).await.unwrap(); // no room left
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    let t = tokio::time::Instant::now();
+                    tx.probe();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    two.send(Message::Binary(vec![PLANE_CONTROL, b'k'])).await.unwrap();
+                    assert_eq!(ctl.recv().await.unwrap(), b"k");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tx.probe();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if alive {
+                        // Reads on, and so answers.
+                        tokio::spawn(async move { while two.next().await.is_some_and(|m| m.is_ok()) { let _ = two.flush().await; } });
+                        assert!(tokio::time::timeout(Duration::from_secs(60), ctl.recv()).await.is_err(), "app {app}: a live link was dropped");
+                        continue;
+                    }
+                    let mut buf = vec![0u8; 8192];
+                    let read = async { while two.get_mut().read(&mut buf).await.is_ok_and(|n| n > 0) {} std::future::pending::<()>().await };
+                    let gone = tokio::select! { g = tokio::time::timeout(Duration::from_secs(300), ctl.recv()) => g, _ = read => unreachable!() };
+                    assert_eq!(gone, Ok(None));
+                    assert!(t.elapsed() < Duration::from_secs(10), "app {app}: {:?}", t.elapsed());
+                }
+            }
+        }
+
+        /// Which came first, the last bytes or the probe, is not told by two clocks that began at
+        /// different fractions of a millisecond: what came just before is no answer, what comes
+        /// just after is.
+        #[tokio::test(start_paused = true)]
+        async fn what_came_just_before_a_probe_is_not_taken_for_its_answer() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let us = |n| tokio::time::advance(Duration::from_micros(n));
+            for (app, room) in [(true, 9), (false, 5)] {
+                for apart in [0, 600] {
+                    for gap in [100, 1100] {
+                        // `held`: the first ping cannot go out, and the bytes come before the second.
+                        for (held, answers) in [(true, false), (false, false), (true, true), (false, true)] {
+                            let case = format!("app {app}, {apart} apart, {gap} after, held {held}, answers {answers}");
+                            let (a, b) = tokio::io::duplex(16 * 1024);
+                            let (a, act) = watched(a);
+                            let (one, mut two) = if app {
+                                let (cli, srv) = tokio::join!(client_async("ws://t/", a), accept_async(b));
+                                us(apart).await;
+                                (mux_watched(cli.unwrap().0, act), srv.unwrap())
+                            } else {
+                                let (srv, cli) = tokio::join!(accept_async(a), client_async("ws://t/", b));
+                                us(apart).await;
+                                let m = mux_guarded_watched(srv.unwrap(), act);
+                                m.0.set_authed();
+                                (m, cli.unwrap().0)
+                            };
+                            let (tx, mut ctl, _dev) = one;
+                            if held {
+                                tx.send(PLANE_CONTROL, vec![b'x'; 16 * 1024 - room]).await.unwrap();
+                                for _ in 0..20 { tokio::task::yield_now().await }
+                                us(10_000 - apart).await;
+                                tx.probe();
+                                for _ in 0..20 { tokio::task::yield_now().await }
+                                us(1_000_100).await;
+                            } else {
+                                us(1_010_100 - apart).await;
+                            }
+                            two.send(Message::Binary(vec![PLANE_CONTROL, b'k'])).await.unwrap();
+                            assert_eq!(ctl.recv().await.unwrap(), b"k");
+                            us(gap).await;
+                            let t = tokio::time::Instant::now();
+                            tx.probe();
+                            for _ in 0..20 { tokio::task::yield_now().await }
+                            // All that is there is read, and both pings; no pong.
+                            let mut buf = vec![0u8; 8192];
+                            while tokio::time::timeout(Duration::ZERO, two.get_mut().read(&mut buf)).await.is_ok_and(|n| n.is_ok_and(|n| n > 0)) {
+                                for _ in 0..20 { tokio::task::yield_now().await }
+                            }
+                            if answers {
+                                // The head of a frame: no message yet, but bytes, in the same millisecond.
+                                two.get_mut().write_all(&[0x82, 126]).await.unwrap();
+                            }
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            if !held {
+                                tx.probe();
+                            }
+                            assert_eq!(tokio::time::timeout(Duration::from_secs(300), ctl.recv()).await, Ok(None));
+                            let took = t.elapsed();
+                            // Answered: as long as a silent link has, or the second probe, asked after 5 s.
+                            let (from, to) = match (answers, held) { (false, _) => (5, 8), (true, true) => (40, 46), (true, false) => (10, 12) };
+                            assert!(took > Duration::from_secs(from) && took < Duration::from_secs(to), "{case}: {took:?}");
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The server's own ping that cannot go out for a while: a computer that reads on after
+        /// seven seconds keeps its link, one that never does loses it as a silent one does.
+        #[tokio::test(start_paused = true)]
+        async fn the_server_does_not_give_up_a_link_for_its_own_ping_being_held_up() {
+            for back in [true, false] {
+                let (a, b) = tokio::io::duplex(16 * 1024);
+                let (a, act) = watched(a);
+                let (srv, cli) = tokio::join!(accept_async(a), client_async("ws://t/", b));
+                let (tx, mut ctl, _dev) = mux_guarded_watched(srv.unwrap(), act);
+                tx.set_authed();
+                let mut cli = cli.unwrap().0;
+                tx.send(PLANE_CONTROL, vec![b'x'; 16 * 1024 - 5]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let t = tokio::time::Instant::now();
+                tx.probe();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                cli.send(Message::Ping(Vec::new())).await.unwrap();
+                assert!(tokio::time::timeout(Duration::from_secs(5), ctl.recv()).await.is_err(), "given up while it was held up");
+                if back {
+                    tokio::spawn(async move { while cli.next().await.is_some_and(|m| m.is_ok()) { let _ = cli.flush().await; } });
+                    assert!(tokio::time::timeout(Duration::from_secs(90), ctl.recv()).await.is_err(), "a link that came back was dropped");
+                } else {
+                    assert_eq!(tokio::time::timeout(Duration::from_secs(300), ctl.recv()).await, Ok(None));
+                    assert!(t.elapsed() < Duration::from_secs(48), "{:?}", t.elapsed());
+                }
+            }
+        }
+
+        /// One large message comes in, slowly, and the link is asked about again and again: its
+        /// bytes answer each time, though they came before the last time it was asked.
+        #[tokio::test(start_paused = true)]
+        async fn bytes_that_came_after_one_probe_are_not_lost_to_the_next() {
+            use tokio::io::AsyncWriteExt;
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let (a, act) = watched(a);
+            let (cli, srv) = tokio::join!(client_async("ws://t/", a), accept_async(b));
+            let (ctx, mut cctl, _cdev) = mux_watched(cli.unwrap().0, act);
+            let mut srv = srv.unwrap();
+            // The head of a frame of 1000 bytes, whose bytes come one every four seconds.
+            srv.get_mut().write_all(&[0x82, 126, 3, 232, PLANE_CONTROL]).await.unwrap();
+            for n in 0..20 {
+                ctx.probe();
+                tokio::time::sleep(Duration::from_millis(3900)).await;
+                srv.get_mut().write_all(b"x").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(tokio::time::timeout(Duration::from_millis(1), cctl.recv()).await.is_err(), "given up at byte {n}");
+            }
+        }
+
+        /// Word that all the earlier traffic had arrived comes late, while the line is already
+        /// being waited for: the wait is made shorter by it then too.
+        #[tokio::test(start_paused = true)]
+        async fn late_word_of_what_has_arrived_still_shortens_the_wait() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let ((a, a2), (b, b2)) = (tokio::io::duplex(16 * 1024), tokio::io::duplex(16 * 1024));
+            let ((mut ar, mut aw), (mut br, mut bw)) = (tokio::io::split(a2), tokio::io::split(b2));
+            let (stop, held) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (stopped, holds) = (stop.clone(), held.clone());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = ar.read(&mut buf).await {
+                    if stopped.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    let _ = bw.write_all(&buf[..n]).await;
+                }
+            });
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = br.read(&mut buf).await {
+                    while holds.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    let _ = aw.write_all(&buf[..n]).await;
+                }
+            });
+            let (a, act) = watched(a);
+            let (cli, srv) = tokio::join!(client_async("ws://t/", a), accept_async(b));
+            let (ctx, mut cctl, _cdev) = mux_watched(cli.unwrap().0, act);
+            let (_stx, mut sctl, _sdev) = mux_with(srv.unwrap(), Heartbeat { interval: Duration::from_secs(3), timeout: Duration::from_secs(600) });
+            held.store(true, Ordering::SeqCst);
+            for _ in 0..20 {
+                ctx.send(PLANE_CONTROL, vec![b'x'; 1 << 20]).await.unwrap();
+                sctl.recv().await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            stop.store(true, Ordering::SeqCst);
+            let t = tokio::time::Instant::now();
+            ctx.send(PLANE_CONTROL, vec![b'x'; 3_000_000]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            ctx.probe();
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            held.store(false, Ordering::SeqCst);
+            assert_eq!(tokio::time::timeout(Duration::from_secs(300), cctl.recv()).await, Ok(None));
+            assert!(t.elapsed() < Duration::from_secs(18), "{:?}", t.elapsed());
+        }
+
+        /// And when the line is dead: in the middle of the message, or with all of it taken by
+        /// this computer and none by the peer, the probe ends it, though not at once.
+        #[tokio::test]
+        async fn a_dead_line_under_a_large_message_is_still_given_up() {
+            for room in [16 * 1024, 2 << 20] {
+                let (a, b) = tokio::io::duplex(room);
+                let (a, act) = watched(a);
+                let (cli, srv) = tokio::join!(client_async("ws://t/", a), accept_async(b));
+                let (ctx, mut cctl, _cdev) = mux_watched(cli.unwrap().0, act);
+                let _held = srv.unwrap(); // never read
+                ctx.send(PLANE_CONTROL, vec![b'x'; 900_000]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                ctx.probe();
+                let t = tokio::time::Instant::now();
+                assert_eq!(tokio::time::timeout(Duration::from_secs(40), cctl.recv()).await, Ok(None));
+                let most = PROBE + if room < 900_000 { Duration::from_secs(1) } else { Heartbeat::default().interval + Duration::from_secs(1) };
+                assert!(t.elapsed() < most, "room {room}: {:?}", t.elapsed());
+            }
         }
 
         #[tokio::test]
@@ -1674,6 +2581,33 @@ pub mod crypto {
         fn device_id_is_public_key_fingerprint() {
             let k = DeviceKey::generate();
             assert_eq!(Some(k.device_id()), device_id_from_public_b64(&k.public_b64()));
+        }
+
+        /// A computer and a server of different ages: neither end trips over the turn's name.
+        #[test]
+        fn a_stop_with_and_without_a_turn_is_read_by_old_and_new() {
+            /// The messages as they were before turns had names.
+            #[derive(serde::Deserialize)]
+            #[serde(tag = "t", rename_all = "snake_case")]
+            enum Before {
+                ChatStop { session: String },
+                ChatEvent { session: String, kind: String, text: String },
+            }
+            let old: crate::ClientMsg = serde_json::from_str(r#"{"t":"chat_stop","session":"s"}"#).unwrap();
+            assert!(matches!(&old, crate::ClientMsg::ChatStop { session, turn: None, ids } if session == "s" && ids.is_empty()), "an older app stops the present turn");
+            assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"t":"chat_stop","session":"s"}"#);
+            let stop = serde_json::to_string(&crate::ClientMsg::ChatStop { session: "s".into(), turn: Some("t".into()), ids: vec!["m".into()] }).unwrap();
+            assert!(matches!(serde_json::from_str(&stop).unwrap(), Before::ChatStop { session } if session == "s"), "{stop}");
+
+            let old: crate::ServerMsg = serde_json::from_str(r#"{"t":"chat_event","session":"s","kind":"status","text":"running"}"#).unwrap();
+            assert!(matches!(old, crate::ServerMsg::ChatEvent { turn: None, .. }));
+            let event = crate::ServerMsg::ChatEvent { session: "s".into(), kind: "status".into(), text: "running".into(), turn: Some("t".into()) };
+            let event = serde_json::to_string(&event).unwrap();
+            assert!(matches!(serde_json::from_str(&event).unwrap(), Before::ChatEvent { session, kind, text } if (&*session, &*kind, &*text) == ("s", "status", "running")), "{event}");
+            // A word an older app does not know is left unread, like any other.
+            let turn = serde_json::to_string(&crate::ServerMsg::ChatTurn { session: "s".into(), turn: "t".into() }).unwrap();
+            assert_eq!(turn, r#"{"t":"chat_turn","session":"s","turn":"t"}"#);
+            assert!(serde_json::from_str::<Before>(&turn).is_err());
         }
     }
 }

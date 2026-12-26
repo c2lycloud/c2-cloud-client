@@ -18,6 +18,10 @@ pub mod mcp;
 pub mod chat;
 pub mod forward;
 pub mod identity;
+mod kept;
+pub use kept::{stop_here, stop_now, Stopped};
+mod keystore;
+pub mod ownkey;
 pub mod sandbox;
 pub mod supervisor;
 pub mod textfile;
@@ -27,7 +31,7 @@ pub mod update;
 use anyhow::{anyhow, bail, Result};
 use c2ly_protocol::transport::recv_json;
 use c2ly_protocol::{
-    ClientMsg, RpcRequest, RpcResponse, ServerMsg, PLANE_CONTROL, PLANE_DEVICE, PROTOCOL_VERSION,
+    ClientMsg, RpcRequest, ServerMsg, PLANE_CONTROL, PLANE_DEVICE, PROTOCOL_VERSION,
 };
 use consent::Consent;
 use std::path::PathBuf;
@@ -68,6 +72,48 @@ pub fn join_code_in_name(name: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod proxy_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A proxy that gives `answer` to the first who asks, and what it was asked.
+    async fn proxy(answer: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        (at, tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut asked = vec![0u8; 4096];
+            let n = s.read(&mut asked).await.unwrap();
+            s.write_all(answer.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&asked[..n]).into_owned()
+        }))
+    }
+
+    /// The window goes by the address alone, so it is in every word on a proxy, and who signs in
+    /// to it in none.
+    #[tokio::test]
+    async fn what_is_said_of_a_proxy_names_it_and_never_who_signs_in_to_it() {
+        let (at, asked) = proxy("HTTP/1.1 200 OK\r\n\r\n").await;
+        let (_link, said) = super::through_proxy(&format!("http://me:not-a-real-word@{at}"), "example.com", 443).await.unwrap();
+        assert_eq!(said, at);
+        assert!(asked.await.unwrap().contains("Proxy-Authorization: Basic "));
+        for (answer, end) in [
+            ("HTTP/1.1  407   Proxy Authentication Required\r\n\r\n", " refused the connection: HTTP/1.1 407 Proxy Authentication Required"),
+            ("HTTP/1.1 502 Bad Gateway\r\n\r\n", " refused the connection: HTTP/1.1 502 Bad Gateway"),
+            ("", " closed the connection"),
+        ] {
+            let (at, _asked) = proxy(answer).await;
+            let why = super::through_proxy(&format!("me:not-a-real-word@{at}"), "example.com", 443).await.unwrap_err().to_string();
+            assert_eq!(why, format!("the proxy {at}{end}"));
+        }
+        let nobody = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().to_string() };
+        let why = super::through_proxy(&format!("http://me:not-a-real-word@{nobody}/"), "example.com", 443).await.unwrap_err().to_string();
+        assert!(why.starts_with(&format!("the proxy {nobody} could not be reached: ")) && !why.contains("not-a-real-word"), "{why}");
+        let why = super::through_proxy("http://me:not-a-real-word@host:80o", "example.com", 443).await.unwrap_err().to_string();
+        assert_eq!(why, "the proxy's port is not a number");
+    }
+}
+
+#[cfg(test)]
 mod join_code_tests {
     use super::join_code_in_name as code;
 
@@ -103,14 +149,56 @@ pub fn plain_path(p: std::path::PathBuf) -> std::path::PathBuf {
     }
 }
 
+/// A program as it is typed to run it: in quotes when its path needs them (on Windows for
+/// PowerShell, which runs a quoted path only after `&`).
+pub fn typed(program: &str, windows: bool) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "/._-+~".contains(c) || (windows && "\\:".contains(c));
+    if program.is_empty() {
+        "c2ly-client".into()
+    } else if program.chars().all(plain) {
+        program.into()
+    } else if windows {
+        // (PowerShell takes the curly ones for quotes too.)
+        format!("& '{}'", program.chars().flat_map(|c| std::iter::repeat_n(c, if "'‘’‚‛".contains(c) { 2 } else { 1 })).collect::<String>())
+    } else {
+        format!("'{}'", program.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::typed;
+
+    #[test]
+    fn the_command_to_run_again_can_be_typed_as_it_is() {
+        assert_eq!(typed("c2ly-client", false), "c2ly-client");
+        assert_eq!(typed("", true), "c2ly-client");
+        assert_eq!(typed("/Applications/C2 Cloud.app/Contents/MacOS/c2ly-client", false), "'/Applications/C2 Cloud.app/Contents/MacOS/c2ly-client'");
+        assert_eq!(typed("/home/d'arc/x", false), r"'/home/d'\''arc/x'");
+        assert_eq!(typed(r"C:\Users\a\c2ly-client.exe", true), r"C:\Users\a\c2ly-client.exe");
+        assert_eq!(typed(r"C:\Users\d'arc\C2 Cloud\c2ly-client.exe", true), r"& 'C:\Users\d''arc\C2 Cloud\c2ly-client.exe'");
+        assert_eq!(typed(r"C:\Users\d’arc\x.exe", true), r"& 'C:\Users\d’’arc\x.exe'");
+    }
+}
+
 /// The parts of an invite as the administrator sends it, `c2ly1.` + base64url(JSON
-/// {u: server URL, p: certificate fingerprint, c: code}): (url, fingerprint, code).
-pub fn invite_parts(text: &str) -> Option<(String, Option<String>, String)> {
+/// {u: server URL, p: certificate fingerprint, c: code, a: second way in}).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Invite {
+    pub url: String,
+    pub pin: Option<String>,
+    pub code: String,
+    pub alt: Option<String>,
+}
+
+pub fn invite_parts(text: &str) -> Option<Invite> {
     use base64::Engine;
     let body = text.trim().strip_prefix("c2ly1.")?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body.trim_end_matches('=')).ok()?;
     let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    Some((v["u"].as_str()?.to_string(), v["p"].as_str().map(str::to_string), v["c"].as_str()?.to_string()))
+    let part = |k: &str| v[k].as_str().map(str::to_string);
+    // (A second way that `set_alt` would not take is none.)
+    Some(Invite { url: part("u")?, pin: part("p"), code: part("c")?, alt: part("a").filter(|a| alt_ok(a)) })
 }
 
 /// The second way in (wss://name/link on port 443), as the server last said or the app
@@ -119,7 +207,11 @@ static ALT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static ALT_WORKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_alt(alt: Option<String>) {
-    *ALT.lock().unwrap_or_else(|e| e.into_inner()) = alt.filter(|a| a.starts_with("wss://") || loopback_ws(a));
+    *ALT.lock().unwrap_or_else(|e| e.into_inner()) = alt.filter(|a| alt_ok(a));
+}
+
+fn alt_ok(url: &str) -> bool {
+    url.starts_with("wss://") || loopback_ws(url)
 }
 
 /// ws:// to this machine itself: a local test of the second way, with
@@ -152,6 +244,9 @@ impl<T> WsLink for T where
 {
 }
 type Ws = std::pin::Pin<Box<dyn WsLink>>;
+/// An opened link: its WebSocket, when it was last heard, and the proxy it goes through (its
+/// address), if any.
+type Opened = (Ws, c2ly_protocol::transport::Activity, Option<String>);
 type RawWs = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<c2ly_protocol::transport::Watched<tokio::net::TcpStream>>>;
 
 /// An HTTP proxy the owner set (Settings → Connection), else HTTPS_PROXY / ALL_PROXY
@@ -178,11 +273,8 @@ fn no_proxy(host: &str) -> bool {
     })
 }
 
-/// A tunnel through an HTTP proxy (CONNECT): what goes through it is the link's own TLS,
-/// which the proxy cannot read.
-async fn through_proxy(proxy: &str, host: &str, port: u16) -> Result<tokio::net::TcpStream> {
-    use base64::Engine as _;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+/// What `http://[user:password@]host:port` says: who signs in to it, its host and its port.
+fn proxy_parts(proxy: &str) -> Result<(Option<String>, String, u16)> {
     let rest = proxy.strip_prefix("http://").unwrap_or(proxy).trim_end_matches('/');
     let (auth, at) = match rest.rsplit_once('@') {
         Some((a, h)) => (Some(a.to_string()), h),
@@ -192,37 +284,52 @@ async fn through_proxy(proxy: &str, host: &str, port: u16) -> Result<tokio::net:
         Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| anyhow!("the proxy's port is not a number"))?),
         None => (at.to_string(), 8080),
     };
-    let target = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
-    let ph = ph.trim_start_matches('[').trim_end_matches(']').to_string();
-    let mut s = tokio::net::TcpStream::connect((ph.as_str(), pp)).await.map_err(|e| anyhow!("the proxy {ph}:{pp} could not be reached: {e}"))?;
+    Ok((auth, ph.trim_start_matches('[').trim_end_matches(']').to_string(), pp))
+}
+
+fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// A tunnel through an HTTP proxy (CONNECT): what goes through it is the link's own TLS,
+/// which the proxy cannot read. With the proxy's address, without who signs in to it: the
+/// window tells by it whether this very proxy has worked before (every refusal here names it too).
+async fn through_proxy(proxy: &str, host: &str, port: u16) -> Result<(tokio::net::TcpStream, String)> {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (auth, ph, pp) = proxy_parts(proxy)?;
+    let (target, at) = (host_port(host, port), host_port(&ph, pp));
+    let mut s = tokio::net::TcpStream::connect((ph.as_str(), pp)).await.map_err(|e| anyhow!("the proxy {at} could not be reached: {e}"))?;
+    let closed = |why: String| anyhow!("the proxy {at} closed the connection{why}");
     let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(a) = auth {
         req.push_str(&format!("Proxy-Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(a)));
     }
     req.push_str("\r\n");
-    s.write_all(req.as_bytes()).await?;
+    s.write_all(req.as_bytes()).await.map_err(|e| closed(format!(": {e}")))?;
     // The proxy's answer, up to the blank line (no more: what follows is the link's).
     let mut head = Vec::new();
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        if head.len() > 8192 || s.read(&mut b).await? == 0 {
-            return Err(anyhow!("the proxy closed the connection"));
+        if head.len() > 8192 || s.read(&mut b).await.map_err(|e| closed(format!(": {e}")))? == 0 {
+            return Err(closed(String::new()));
         }
         head.push(b[0]);
     }
-    let first = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
-    if first.split_whitespace().nth(1) != Some("200") {
-        return Err(anyhow!("the proxy refused the connection: {first}"));
+    let head = String::from_utf8_lossy(&head);
+    let first: Vec<&str> = head.lines().next().unwrap_or("").split_whitespace().collect();
+    if first.get(1) != Some(&"200") {
+        return Err(anyhow!("the proxy {at} refused the connection: {}", first.join(" ")));
     }
-    Ok(s)
+    Ok((s, at))
 }
 
 /// The socket to `url`'s host and port (no delay on small frames), its reads watched
 /// (a large frame arriving slowly still shows the server alive), then the WebSocket over
 /// it, with TLS by `connector` (None: the public certificates, as a browser).
-async fn open_ws(url: &str, connector: Option<tokio_tungstenite::Connector>, login: Option<String>) -> Result<(Ws, c2ly_protocol::transport::Activity)> {
-    let (ws, act) = open_raw(&early(url), connector, login).await?;
-    Ok((Box::pin(ws), act))
+async fn open_ws(url: &str, connector: Option<tokio_tungstenite::Connector>, login: Option<String>) -> Result<Opened> {
+    let (ws, act, via) = open_raw(&early(url), connector, login).await?;
+    Ok((Box::pin(ws), act, via))
 }
 
 /// The second way (443): the WebSocket to `alt` with the name's public certificate, and
@@ -230,13 +337,13 @@ async fn open_ws(url: &str, connector: Option<tokio_tungstenite::Connector>, log
 /// Whoever ends the outer TLS (Caddy; or anyone holding a public certificate for the
 /// name and sitting in the way) carries only the inner TLS and can neither read nor
 /// change the link. Without a pin (a test setup) the outer WebSocket is the link.
-async fn open_tunnel(alt: &str, login: Option<String>) -> Result<(Ws, c2ly_protocol::transport::Activity)> {
+async fn open_tunnel(alt: &str, login: Option<String>) -> Result<Opened> {
     let Some(pin) = tls::pin().filter(|p| !p.trim().is_empty()) else {
         return open_ws(alt, None, None).await;
     };
     let url = format!("{alt}{}tls=1", if alt.contains('?') { '&' } else { '?' });
     // The quick login goes on the inner upgrade only, never where Caddy reads it.
-    let (outer, act) = open_raw(&url, None, None).await?;
+    let (outer, act, via) = open_raw(&url, None, None).await?;
     let connector = tokio_rustls::TlsConnector::from(tls::pinned_config(&pin)?);
     let name = rustls::pki_types::ServerName::try_from("link.c2ly").map_err(|e| anyhow!("{e}"))?.to_owned();
     let inner = connector
@@ -244,7 +351,7 @@ async fn open_tunnel(alt: &str, login: Option<String>) -> Result<(Ws, c2ly_proto
         .await
         .map_err(|e| anyhow!("the server's own TLS through port 443 failed: {e}"))?;
     let (ws, _) = tokio_tungstenite::client_async(with_login(&early("ws://link.c2ly/link"), login)?, inner).await?;
-    Ok((Box::pin(ws), act))
+    Ok((Box::pin(ws), act, via))
 }
 
 /// Ask for the login challenge right behind the WebSocket's answer (`early=1`): the
@@ -266,25 +373,25 @@ fn with_login(url: &str, login: Option<String>) -> Result<tokio_tungstenite::tun
     Ok(req)
 }
 
-async fn open_raw(url: &str, connector: Option<tokio_tungstenite::Connector>, login: Option<String>) -> Result<(RawWs, c2ly_protocol::transport::Activity)> {
+async fn open_raw(url: &str, connector: Option<tokio_tungstenite::Connector>, login: Option<String>) -> Result<(RawWs, c2ly_protocol::transport::Activity, Option<String>)> {
     let uri: tokio_tungstenite::tungstenite::http::Uri = url.parse().map_err(|_| anyhow!("not an address: {url}"))?;
     let host = uri.host().ok_or_else(|| anyhow!("no host in {url}"))?.trim_start_matches('[').trim_end_matches(']').to_string();
     let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
-    let tcp = match proxy().filter(|_| !no_proxy(&host)) {
-        Some(p) => through_proxy(&p, &host, port).await?,
-        None => tokio::net::TcpStream::connect((host.as_str(), port)).await?,
+    let (tcp, via) = match proxy().filter(|_| !no_proxy(&host)) {
+        Some(p) => through_proxy(&p, &host, port).await.map(|(tcp, at)| (tcp, Some(at)))?,
+        None => (tokio::net::TcpStream::connect((host.as_str(), port)).await?, None),
     };
     let _ = tcp.set_nodelay(true);
     let (tcp, act) = c2ly_protocol::transport::watched(tcp);
     let (ws, _) = tokio_tungstenite::client_async_tls_with_config(with_login(url, login)?, tcp, None, connector).await?;
-    Ok((ws, act))
+    Ok((ws, act, via))
 }
 
 /// Open the WebSocket: the server's own way (8443, its pinned certificate), and when that
 /// does not answer within a few seconds or is refused, the second way through 443 (the
 /// name's public certificate, like a browser). Whichever worked is tried first next
 /// time, until the network changes. The device proves who it is the same way on both.
-async fn dial(url: &str, login: Option<String>) -> Result<((Ws, c2ly_protocol::transport::Activity), bool)> {
+async fn dial(url: &str, login: Option<String>) -> Result<(Opened, bool)> {
     let alt = ALT.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let first = |url: String| {
         let login = login.clone();
@@ -388,7 +495,7 @@ pub async fn connect_control(
     device_name: Option<String>,
 ) -> Result<ControlSession> {
     let key = identity::load_or_create()?;
-    let invite = invite.map(|i| invite_parts(&i).map(|(_, _, c)| c).unwrap_or(i));
+    let invite = invite.map(|i| invite_parts(&i).map(|i| i.code).unwrap_or(i));
     let server_nonce = c2ly_protocol::crypto::random_nonce();
     let name = device_name
         .map(|s| s.trim().to_string())
@@ -416,7 +523,7 @@ pub async fn connect_control(
         c2ly_protocol::QuickLogin { hello: hello.clone(), nonce, at, signature }.to_header()
     });
 
-    let ((ws, act), _via_alt) = dial(url, quick).await?;
+    let ((ws, act, _), _via_alt) = dial(url, quick).await?;
     let (tx, mut control, _device) = c2ly_protocol::transport::mux_watched(ws, act);
     tx.send_json(PLANE_CONTROL, &hello).await?;
 
@@ -472,11 +579,23 @@ pub async fn run_m2_logged(
     consent: Arc<Consent>,
     log: &(dyn Fn(String) + Send + Sync),
 ) -> Result<u64> {
+    run_line(url, invite, root, consent, log, &kept::Kept::default()).await
+}
+
+/// One connection of a device loop, whose calls (`kept`) outlast it.
+pub(crate) async fn run_line(
+    url: &str,
+    invite: Option<String>,
+    root: PathBuf,
+    consent: Arc<Consent>,
+    log: &(dyn Fn(String) + Send + Sync),
+    kept: &kept::Kept,
+) -> Result<u64> {
     let key = identity::load_or_create()?;
 
     // Hello: identity + optional invite (the code out of a whole `c2ly1.` invite, or a
     // seat card's key, with the name a new employee goes by).
-    let invite = invite.map(|i| invite_parts(&i).map(|(_, _, c)| c).unwrap_or(i));
+    let invite = invite.map(|i| invite_parts(&i).map(|i| i.code).unwrap_or(i));
     let member_name = MEMBER_NAME.lock().unwrap_or_else(|e| e.into_inner()).take();
     // The server proves who it is by signing this (see `ServerMsg::Challenge`).
     let server_nonce = c2ly_protocol::crypto::random_nonce();
@@ -504,7 +623,8 @@ pub async fn run_m2_logged(
 
     // wss:// uses a pinned self-signed server cert (C2LY_CERT_SHA256); ws:// is plain;
     // the second way (443) when the first does not answer.
-    let ((ws, act), _via_alt) = dial(url, quick).await?;
+    let ((ws, act, through), _via_alt) = dial(url, quick).await?;
+    let line = act.clone();
     let (tx, mut control, mut device) = c2ly_protocol::transport::mux_watched(ws, act);
     tx.send_json(PLANE_CONTROL, &hello).await?;
 
@@ -530,7 +650,7 @@ pub async fn run_m2_logged(
 
     // Welcome (or rejection: bad signature / single-session / unknown device).
     match reply {
-        ServerMsg::Welcome { proto, server, session_id, member, zip, cert, proof } => {
+        ServerMsg::Welcome { proto, server, session_id, member, zip, cert, proof, stops } => {
             // The challenge came early or not at all: the server's proof comes here.
             if let (Some(pin), Some(cert), Some(proof)) = (pin.as_deref(), cert, proof) {
                 tls::check_server_proof(pin, &cert, &proof, &c2ly_protocol::server_proof_message(&server_nonce, &key.device_id()))
@@ -538,34 +658,59 @@ pub async fn run_m2_logged(
             }
             // The server compresses large frames to us; we do the same to it.
             tx.set_zip(zip);
+            kept.server_reads_stops(stops);
             log(format!("control: logged in to {server} (proto {proto}); session {session_id}"));
             if let Some(m) = member {
                 log(format!("member:{}", serde_json::json!({ "name": m })));
             }
         }
-        ServerMsg::Error { message } => bail!("server rejected the device: {message}"),
+        ServerMsg::Error { message } => {
+            // Blocked, moved, locked: nothing goes on running for this server.
+            kept.end_all();
+            bail!("server rejected the device: {message}")
+        }
         other => return Err(anyhow!("expected a challenge or welcome, got {other:?}")),
     }
 
-    let host = device::DeviceHost::with_consent(root, consent);
+    let host = Arc::new(device::DeviceHost::with_consent(root, consent));
     log(format!("device: serving tools under {}", host.root().display()));
 
+    let reads_stops = kept.reads_stops();
     let mut chat_rx = chat::connect();
     // Online once what the window sends reaches this link (messages it kept are sent
     // again on this word).
+    // Before it, the proxy this link goes through, if any.
+    log(format!("proxy:{}", through.unwrap_or_default()));
     log("status:online".to_string());
+    for note in kept.line_up() {
+        log(format!("activity:{note}"));
+    }
+    let _line = kept::Line(kept);
+    // Stops made here that the server may not know of: before anything else it hears. (None for
+    // an older server, which would stop what is there now.)
+    for (session, what) in kept.owed() {
+        tx.send_json(PLANE_CONTROL, &ClientMsg::ChatStop { session, turn: what.turn, ids: what.ids }).await?;
+    }
     let mut served = 0u64;
     // Calls run beside the loop, so a long command does not hold up the window's
-    // messages (a Stop among them); `cancel` drops them, which kills their commands.
+    // messages (a Stop among them); `kept` has them, and ends them on a `cancel`.
     let mut running = futures_util::stream::FuturesUnordered::new();
     let mut running_ids = std::collections::BTreeSet::new();
     let nudge = supervisor::nudges();
+    let mut quiet = Quiet::default();
     loop {
         tokio::select! {
+            // A command runs here for the server, or a port is in use: a new line would cut it
+            // off, so the old one has all its time to come back by itself.
+            _ = quiet.due(&line, || !running_ids.is_empty() || forward::busy()) => tx.probe(),
             // The network has just changed: make sure this link still answers.
             _ = nudge.notified() => tx.probe(),
             msg = chat_rx.recv() => {
                 let Some(msg) = msg else { break }; // a newer loop took over the window
+                // The last look: as this very line's server said.
+                if chat::names_what(&msg) && !reads_stops {
+                    continue;
+                }
                 tx.send_json(PLANE_CONTROL, &msg).await?;
             }
             buf = device.recv() => {
@@ -575,55 +720,75 @@ pub async fn run_m2_logged(
                 let req: RpcRequest = c2ly_protocol::decode(&buf)?;
                 log(format!("device: <- {} (id {})", req.method, req.id));
                 if req.method == "cancel" {
-                    // A notification (no answer of its own): every call still running
-                    // is answered as stopped, so the server's link goes on.
-                    running.clear();
-                    for id in std::mem::take(&mut running_ids) {
-                        let resp = RpcResponse {
-                            id,
-                            result: None,
-                            error: Some(c2ly_protocol::RpcError { code: -2, message: "stopped by the user".into() }),
-                        };
-                        tx.send_json(PLANE_DEVICE, &resp).await?;
+                    // A notification (no answer of its own): these calls, or (an older
+                    // server) all of them. Each is answered as stopped, so the server's
+                    // link goes on.
+                    match req.params["calls"].as_array() {
+                        Some(calls) => kept.stop(&calls.iter().filter_map(|c| c.as_str()).collect::<Vec<_>>()),
+                        None => kept.stop_all(),
                     }
                     continue;
                 }
+                let (key, _) = kept::key_of(&req);
+                if req.method == "call/keep" {
+                    // A notification: the server will ask for this call's answer, once
+                    // what it has asked before is answered.
+                    kept.ask(&key);
+                    continue;
+                }
+                kept.arrived();
                 running_ids.insert(req.id);
-                let host = &host;
+                let id = req.id;
+                match req.method.as_str() {
+                    "call/result" => kept.ask(&key),
+                    _ => kept.start(&host, req),
+                }
                 running.push(async move {
-                    let before = activity::before(&req, host.root());
-                    let resp = host.handle(req.clone()).await;
-                    (req, before, resp)
+                    let (resp, ended) = kept.answer(&key, id).await;
+                    (key, resp, ended.and_then(|e| e.take_note()))
                 });
             }
-            Some((req, before, resp)) = futures_util::StreamExt::next(&mut running), if !running.is_empty() => {
-                running_ids.remove(&req.id);
-                tx.send_json(PLANE_DEVICE, &resp).await?;
-                if let Some(a) = activity::after(&req, before, &resp) {
+            Some((key, resp, note)) = futures_util::StreamExt::next(&mut running), if !running.is_empty() => {
+                running_ids.remove(&resp.id);
+                if let Some(a) = note {
                     log(format!("activity:{a}"));
                 }
+                tx.send_json(PLANE_DEVICE, &resp).await?;
+                kept.answered(&key);
                 served += 1;
             }
             buf = control.recv() => {
                 let Some(buf) = buf else { break };
                 // The server reports this device's spend as a `usage:<json>` line; the UI
                 // shows it, the CLI just prints it. Anything else on control is ignored.
-                if let Ok(ServerMsg::Usage { five_hours, today, week, month, budget_usd, locked, quota, quota_at, expires_at, points, auto_renew, label, cloud, move_min, me, former, forecast, forecast_pct }) =
+                if let Ok(ServerMsg::Usage { five_hours, today, week, month, budget_usd, locked, quota, quota_at, expires_at, points, auto_renew, label, cloud, move_min, me, former, forecast, forecast_pct, rewind_ids }) =
                     c2ly_protocol::decode(&buf)
                 {
                     let v = serde_json::json!({
                         "five_hours": five_hours, "today": today, "week": week, "month": month, "budget_usd": budget_usd,
                         "locked": locked, "quota": quota, "quota_at": quota_at, "expires_at": expires_at,
                         "points": points, "auto_renew": auto_renew, "label": label, "cloud": cloud, "move_min": move_min, "me": me, "former": former,
-                        "forecast": forecast, "forecast_pct": forecast_pct
+                        "forecast": forecast, "forecast_pct": forecast_pct, "rewind_ids": rewind_ids
                     });
                     log(format!("usage:{v}"));
                 } else if forward::on_frame(&buf) {
                     // A forwarded port's data: carried to its connection, not logged.
                 } else if let Some(line) = chat::line(&buf) {
+                    match c2ly_protocol::decode(&buf) {
+                        Ok(ServerMsg::ChatEvent { session, turn: Some(turn), .. }) => kept.saw(&session, &turn),
+                        Ok(ServerMsg::ChatEvent { kind, text, .. }) if kind == "refused" => kept.refused(&text),
+                        // Also the one that began a conversation: this says which it is.
+                        Ok(ServerMsg::ChatEvent { session, kind, text, .. }) if kind == "accepted" => kept.accepted(&session, &text),
+                        _ => {}
+                    }
                     log(line);
+                } else if let Ok(ServerMsg::ChatStopped { session, turn, ids }) = c2ly_protocol::decode(&buf) {
+                    kept.settled(&session, &kept::Stopped { turn, ids });
+                } else if let Ok(ServerMsg::ChatTurn { session, turn }) = c2ly_protocol::decode(&buf) {
+                    kept.saw(&session, &turn);
                 } else if let Ok(ServerMsg::Error { message }) = c2ly_protocol::decode(&buf) {
                     // Said just before the server ends this connection (say, signed in elsewhere).
+                    kept.end_all();
                     log(format!("server: {message}"));
                 } else if let Ok(ServerMsg::Endpoint { url, pin, alt }) = c2ly_protocol::decode(&buf) {
                     if alt.is_some() {
@@ -658,6 +823,42 @@ pub async fn run_m2_logged(
         }
     }
     Ok(served)
+}
+
+/// Nothing came from the server for this long: it is asked whether the line is alive, long before
+/// silence alone ends it. (It pings every 15 s by itself, so on a line at rest this is asked now
+/// and then; the answer is a few bytes.)
+const QUIET: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// When to ask. Its clock goes on whatever else happens on the link meanwhile.
+struct Quiet {
+    /// The silence it was last asked in, by when that began.
+    asked: Option<tokio::time::Instant>,
+    look: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl Default for Quiet {
+    fn default() -> Self {
+        Self { asked: None, look: Box::pin(tokio::time::sleep(QUIET)) }
+    }
+}
+
+impl Quiet {
+    /// Returns when to ask: once in each silence of the `line`, and not while it is `busy`. May be
+    /// dropped and called again at any time.
+    async fn due(&mut self, line: &c2ly_protocol::transport::Activity, busy: impl Fn() -> bool) {
+        loop {
+            self.look.as_mut().await;
+            let (since, now) = (line.last(), tokio::time::Instant::now());
+            let silent = since + QUIET <= now;
+            // Asked already, or not to be asked now: looked at again a little later.
+            self.look.as_mut().reset(if silent { now + QUIET / 10 } else { since + QUIET });
+            if silent && !busy() && self.asked != Some(since) {
+                self.asked = Some(since);
+                return;
+            }
+        }
+    }
 }
 
 /// The next login was asked for by hand (the supervisor sets it when the owner connects):
@@ -824,6 +1025,8 @@ pub mod device {
         /// Ask the device owner when the consent mode covers this call.
         async fn allowed(&self, tool: &str, summary: &str) -> Result<()> {
             if self.consent.approve(tool, summary).await {
+                // The line may have gone while the owner was asked.
+                crate::kept::begin().await;
                 Ok(())
             } else {
                 Err(anyhow!(
@@ -873,6 +1076,7 @@ pub mod device {
                     // Hooks see it as Claude Code would: mcp__<server>__<tool>.
                     let hname = format!("mcp__{name}__{}", tool.unwrap_or(""));
                     crate::hooks::before(&self.root, &hname, &args).await?;
+                    crate::kept::begin().await;
                     let r = crate::mcp::call(name, tool, args.clone()).await;
                     with_hook_note(crate::hooks::after(&self.root, &hname, &args, &r).await, r)
                 }
@@ -894,6 +1098,7 @@ pub mod device {
                     };
                     // The project's own Claude Code hooks, around the call (see `hooks`).
                     crate::hooks::before(&root, name, &args).await?;
+                    crate::kept::begin().await;
                     let host = DeviceHost { root: root.clone(), consent: self.consent.clone() };
                     let r = host.call_tool(name, &args, &opts).await;
                     with_hook_note(crate::hooks::after(&root, name, &args, &r).await, r)
@@ -1443,7 +1648,7 @@ pub mod device {
     /// `process_group(0)`), on Windows a job object it was put in as it started. When
     /// this is dropped before the command ended (a stop, a timeout, `job_kill`), all of
     /// it ends, not only the shell: `sleep 230 && …` left its sleep running before.
-    struct Group(Option<GroupId>);
+    pub(crate) struct Group(Option<GroupId>);
 
     #[cfg(unix)]
     type GroupId = u32;
@@ -1454,7 +1659,7 @@ pub mod device {
     type GroupId = ();
 
     impl Group {
-        fn of(child: &tokio::process::Child) -> Group {
+        pub(crate) fn of(child: &tokio::process::Child) -> Group {
             #[cfg(unix)]
             return Group(child.id());
             #[cfg(windows)]
@@ -1467,7 +1672,7 @@ pub mod device {
         }
 
         /// It ended on its own: what it left running in the background stays.
-        fn done(mut self) {
+        pub(crate) fn done(mut self) {
             #[cfg(windows)]
             if let Some(job) = self.0.take() {
                 win_job::close(job);
@@ -1635,10 +1840,8 @@ pub mod device {
         async fn a_file_is_copied_part_by_part_both_ways_inside_the_folder_only() {
             use base64::Engine as _;
             use sha2::Digest;
-            let root = std::env::temp_dir().join(format!("c2ly-bytes-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-            let root = root.canonicalize().unwrap();
+            let _root_guard = crate::test_tmp::TestDir::new("c2ly-bytes");
+            let root = _root_guard.canonicalize().unwrap();
             let file: Vec<u8> = (0..(1u32 << 20) + 4321).map(|i| (i * 7 % 256) as u8).collect();
             std::fs::write(root.join("big.bin"), &file).unwrap();
             let host = DeviceHost::new(root.clone());
@@ -1673,17 +1876,15 @@ pub mod device {
             // Outside the folder: refused both ways with the project's reach.
             assert!(host.call_tool("bytes_get", &json!({ "path": "/etc/hosts", "offset": 0 }), &o).await.is_err());
             assert!(host.call_tool("bytes_put", &json!({ "path": "../escape.bin", "offset": 0, "data": "", "sum": sha(b""), "last": true }), &o).await.is_err());
-            let _ = std::fs::remove_dir_all(&root);
         }
 
         #[cfg(unix)]
         #[tokio::test]
         async fn a_link_to_a_file_not_there_yet_does_not_lead_out_of_the_folder() {
-            let base = std::env::temp_dir().join(format!("c2ly-dangling-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&base);
-            std::fs::create_dir_all(base.join("proj/sub")).unwrap();
-            std::fs::create_dir_all(base.join("outside")).unwrap();
-            let base = crate::plain_path(base.canonicalize().unwrap());
+            let _base_guard = crate::test_tmp::TestDir::new("c2ly-dangling");
+            std::fs::create_dir_all(_base_guard.join("proj/sub")).unwrap();
+            std::fs::create_dir_all(_base_guard.join("outside")).unwrap();
+            let base = crate::plain_path(_base_guard.canonicalize().unwrap());
             let root = base.join("proj");
             // Links planted in the folder (a cloned repository, or a command, which may write
             // only inside it): to a file outside that does not exist yet, and to a folder outside.
@@ -1711,15 +1912,13 @@ pub mod device {
             // A plain new file inside is still fine.
             host.call_tool("fs_write", &json!({ "path": "sub/ok.txt", "text": "ok" }), &o).await.unwrap();
             assert_eq!(std::fs::read_to_string(root.join("sub/ok.txt")).unwrap(), "ok");
-            let _ = std::fs::remove_dir_all(&base);
         }
 
         #[tokio::test]
         async fn grep_glob_tree_and_multi_edit_run_through_the_host() {
-            let root = std::env::temp_dir().join(format!("c2ly-findtools-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(root.join("src/ui")).unwrap();
-            let root = root.canonicalize().unwrap();
+            let _root_guard = crate::test_tmp::TestDir::new("c2ly-findtools");
+            std::fs::create_dir_all(_root_guard.join("src/ui")).unwrap();
+            let root = _root_guard.canonicalize().unwrap();
             std::fs::write(root.join("src/a.rs"), "fn x() {}\nfn y() {}\n").unwrap();
             std::fs::write(root.join("src/ui/b.js"), "x();\n").unwrap();
             let host = DeviceHost::new(root.clone());
@@ -1756,15 +1955,13 @@ pub mod device {
             assert_eq!(std::fs::read(root.join("w.ps1")).unwrap(), b"\xEF\xBB\xBFWrite-Host 'b'\r\n");
             host.call_tool("fs_write", &json!({ "path": "w.ps1", "text": "x\n" }), &o).await.unwrap();
             assert_eq!(std::fs::read(root.join("w.ps1")).unwrap(), b"\xEF\xBB\xBFx\n");
-            std::fs::remove_dir_all(&root).unwrap();
         }
 
         #[tokio::test]
         async fn a_declined_call_is_a_tool_error_and_does_nothing() {
             use crate::consent::Mode;
-            let root = std::env::temp_dir().join(format!("c2ly-consent-{}", std::process::id()));
-            std::fs::create_dir_all(&root).unwrap();
-            let root = root.canonicalize().unwrap();
+            let _root_guard = crate::test_tmp::TestDir::new("c2ly-consent");
+            let root = _root_guard.canonicalize().unwrap();
             let consent = Consent::new(Mode::AskAll); // nobody registered to answer: refuse
             let host = DeviceHost::with_consent(root.clone(), consent.clone());
             let call = |name: &str, args: Value| RpcRequest {
@@ -1780,7 +1977,6 @@ pub mod device {
             consent.set_mode(Mode::Skip);
             let r = host.handle(call("fs_write", json!({ "path": "x.txt", "text": "hi" }))).await;
             assert!(r.error.is_none());
-            std::fs::remove_dir_all(&root).unwrap();
         }
 
         #[test]
@@ -1793,7 +1989,7 @@ pub mod device {
 
         #[tokio::test]
         async fn access_decides_how_far_paths_reach() {
-            let base = std::env::temp_dir().join(format!("c2ly-access-{}", std::process::id()));
+            let base = crate::test_tmp::TestDir::new("c2ly-access");
             let root = base.join("proj");
             std::fs::create_dir_all(&root).unwrap();
             let root = crate::plain_path(root.canonicalize().unwrap());
@@ -1808,7 +2004,6 @@ pub mod device {
             assert!(host.call_tool("fs_write", &write, &opts(Access::Read)).await.is_err());
             assert!(host.call_tool("fs_write", &write, &opts(Access::Full)).await.is_ok());
             assert!(host.call_tool("fs_write", &json!({ "path": "in.txt", "text": "y" }), &opts(Access::Project)).await.is_ok());
-            std::fs::remove_dir_all(&base).unwrap();
         }
 
         #[tokio::test]
@@ -1850,8 +2045,7 @@ pub mod device {
         #[cfg(unix)]
         #[tokio::test]
         async fn a_stopped_command_leaves_nothing_running() {
-            let dir = std::env::temp_dir().join(format!("c2ly-group-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = crate::test_tmp::TestDir::new("c2ly-group");
             let host = DeviceHost::new(crate::plain_path(dir.canonicalize().unwrap()));
             let opts = Opts { access: Access::Full, timeout: None };
             let args = json!({ "command": "sleep 30 && echo late > late.txt & echo $! > child.pid; wait" });
@@ -1869,8 +2063,7 @@ pub mod device {
         #[cfg(windows)]
         #[tokio::test]
         async fn a_stopped_command_leaves_nothing_running_on_windows() {
-            let dir = std::env::temp_dir().join(format!("c2ly-group-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = crate::test_tmp::TestDir::new("c2ly-group");
             let host = DeviceHost::new(crate::plain_path(dir.canonicalize().unwrap()));
             let opts = Opts { access: Access::Full, timeout: None };
             let args = json!({ "command": "$p = Start-Process -PassThru -WindowStyle Hidden -FilePath ping -ArgumentList '-n','60','127.0.0.1'; Set-Content -Path child.pid -Value $p.Id; Wait-Process -Id $p.Id" });
@@ -1931,6 +2124,71 @@ pub mod device {
             assert!(host.resolve("../etc/passwd").is_err());
             assert!(host.resolve("a/../../escape").is_err());
             assert!(host.resolve("/etc/passwd").is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_tmp {
+    use std::ops::Deref;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// RAII temporary directory under `std::env::temp_dir()` that is always deleted on drop
+    /// (including panics), avoiding system disk exhaustion from leaked test directories.
+    pub(crate) struct TestDir(PathBuf);
+
+    impl TestDir {
+        pub(crate) fn new(prefix: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).expect("create test temp dir");
+            Self(p)
+        }
+
+        pub(crate) fn to_path_buf(&self) -> PathBuf {
+            self.0.clone()
+        }
+    }
+
+    impl Deref for TestDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_writable_recursive(p: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(md) = std::fs::symlink_metadata(p) {
+            if md.file_type().is_dir() {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+                if let Ok(rd) = std::fs::read_dir(p) {
+                    for ent in rd.flatten() {
+                        make_writable_recursive(&ent.path());
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            if std::fs::remove_dir_all(&self.0).is_err() {
+                #[cfg(unix)]
+                make_writable_recursive(&self.0);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
         }
     }
 }

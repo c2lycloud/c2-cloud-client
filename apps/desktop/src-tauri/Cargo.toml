@@ -12,6 +12,8 @@ tauri-build = { version = "2", features = [] }
 serde_json = { workspace = true }
 
 [dependencies]
+zeroize = "1"
+anyhow = "1"
 # macOS: a window the desktop blurs through (the glass look, tauri.macos.conf.json).
 tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-dialog = "2"

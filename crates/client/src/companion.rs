@@ -35,15 +35,20 @@ fn config_path() -> Result<PathBuf> {
             return Ok(PathBuf::from(p));
         }
     }
+    // A test build (C2 Cloud Beta) has its own key, so also its own server written down.
+    let name = match option_env!("C2LY_KEYCHAIN_SERVICE") {
+        Some(service) => format!("companion-{service}.json"),
+        None => "companion.json".to_string(),
+    };
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
-            return Ok(PathBuf::from(xdg).join("c2ly").join("companion.json"));
+            return Ok(PathBuf::from(xdg).join("c2ly").join(name));
         }
     }
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .context("cannot determine home directory; set C2LY_COMPANION_CONFIG")?;
-    Ok(PathBuf::from(home).join(".config").join("c2ly").join("companion.json"))
+    Ok(PathBuf::from(home).join(".config").join("c2ly").join(name))
 }
 
 fn load_config(path: &std::path::Path) -> Result<Option<CompanionConfig>> {
@@ -193,10 +198,13 @@ impl Drop for RawTermGuard {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+use crate::wincon::RawTermGuard;
+
+#[cfg(not(any(unix, windows)))]
 struct RawTermGuard;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl RawTermGuard {
     fn enter_if_tty() -> Result<Option<Self>> {
         Ok(None)
@@ -219,7 +227,43 @@ fn terminal_size() -> (u16, u16) {
             }
         }
     }
+    #[cfg(windows)]
+    if let Some(size) = crate::wincon::size() {
+        return size;
+    }
     (80, 24)
+}
+
+/// How to run this program again from the shell it was started in: the installed app gives
+/// its whole path, which is on no PATH.
+pub(crate) fn me() -> String {
+    c2ly_core::typed(&std::env::args().next().unwrap_or_default(), cfg!(windows))
+}
+
+/// What the terminal draws, written out at once.
+#[derive(Default)]
+struct Screen {
+    /// The start of a character whose rest is still to come. A Windows console takes whole
+    /// characters only, and drops what holds a broken one.
+    #[cfg(windows)]
+    pending: Vec<u8>,
+}
+
+impl Screen {
+    fn draw(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut out = std::io::stdout();
+        #[cfg(windows)]
+        {
+            self.pending.extend_from_slice(bytes);
+            let _ = out.write_all(take_valid_utf8_prefix(&mut self.pending).as_bytes());
+        }
+        #[cfg(not(windows))]
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
+    }
 }
 
 fn parse_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
@@ -227,6 +271,31 @@ fn parse_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result
     args.get(*i)
         .map(String::as_str)
         .ok_or_else(|| anyhow!("missing value for {flag}"))
+}
+
+/// The server to go to, its certificate and its second way in: as said on the line (address,
+/// certificate, second way), else by the environment, the invite, and what was paired before;
+/// that last one's certificate and second way are only good for its own address.
+fn server(
+    given: [Option<String>; 3],
+    invite: Option<&c2ly_core::Invite>,
+    saved: Option<CompanionConfig>,
+) -> Option<CompanionConfig> {
+    let env = |name| std::env::var(name).ok().filter(|s| !s.is_empty());
+    let [url, pin, alt] = given;
+    let url = url
+        .or_else(|| env("C2LY_URL"))
+        .or_else(|| invite.map(|i| i.url.clone()))
+        .or_else(|| saved.as_ref().map(|c| c.url.clone()))?;
+    let saved = saved.filter(|c| c.url == url);
+    let pin = pin
+        .or_else(|| env("C2LY_CERT_SHA256"))
+        .or_else(|| invite.and_then(|i| i.pin.clone()))
+        .or_else(|| saved.as_ref().and_then(|c| c.pin.clone()));
+    let alt = alt.or_else(|| env("C2LY_ALT_URL"))
+        .or_else(|| invite.and_then(|i| i.alt.clone()))
+        .or_else(|| saved.and_then(|c| c.alt));
+    Some(CompanionConfig { url, pin, alt })
 }
 
 /// `c2ly-client pair <code-or-invite> [--url <url>] [--pin <sha256>] [--name <label>]`
@@ -272,25 +341,13 @@ pub async fn cmd_pair(args: &[String]) -> Result<()> {
     let existing_cfg = load_config(&cfg_path)?;
 
     let from_invite = c2ly_core::invite_parts(&raw_code);
-    let url = url_arg
-        .or_else(|| std::env::var("C2LY_URL").ok().filter(|s| !s.is_empty()))
-        .or_else(|| from_invite.as_ref().map(|(u, _, _)| u.clone()))
-        .or_else(|| existing_cfg.as_ref().map(|c| c.url.clone()))
-        .ok_or_else(|| {
-            anyhow!("server URL not specified: pass a full c2ly1. invite or --url <ws(s)://...>")
-        })?;
-    let pin = pin_arg
-        .or_else(|| std::env::var("C2LY_CERT_SHA256").ok().filter(|s| !s.is_empty()))
-        .or_else(|| from_invite.as_ref().and_then(|(_, p, _)| p.clone()))
-        .or_else(|| existing_cfg.as_ref().and_then(|c| c.pin.clone()));
-    let alt = alt_arg
-        .or_else(|| std::env::var("C2LY_ALT_URL").ok().filter(|s| !s.is_empty()))
-        .or_else(|| existing_cfg.as_ref().and_then(|c| c.alt.clone()));
+    let CompanionConfig { url, pin, alt } = server([url_arg, pin_arg, alt_arg], from_invite.as_ref(), existing_cfg)
+        .ok_or_else(|| anyhow!("server URL not specified: pass a full c2ly1. invite or --url <ws(s)://...>"))?;
 
     c2ly_core::tls::set_pin(pin.clone());
     c2ly_core::set_alt(alt.clone());
 
-    let code = from_invite.map(|(_, _, c)| c).unwrap_or(raw_code);
+    let code = from_invite.map(|i| i.code).unwrap_or(raw_code);
     let session = c2ly_core::connect_control(&url, Some(code), name_arg).await?;
 
     save_config(&cfg_path, &CompanionConfig { url: url.clone(), pin, alt })?;
@@ -306,7 +363,7 @@ pub async fn cmd_pair(args: &[String]) -> Result<()> {
         session.server,
         who
     );
-    println!("Run `c2ly-client term` to open Claude Code in your terminal.");
+    println!("To open Claude Code in your terminal, run:\n  {} term", me());
     Ok(())
 }
 
@@ -347,18 +404,8 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
 
     let cfg_path = config_path()?;
     let saved = load_config(&cfg_path)?;
-    let url = url_arg
-        .or_else(|| std::env::var("C2LY_URL").ok().filter(|s| !s.is_empty()))
-        .or_else(|| saved.as_ref().map(|c| c.url.clone()))
-        .ok_or_else(|| {
-            anyhow!("not paired yet: run `c2ly-client pair <code-or-invite>` first (or pass --url)")
-        })?;
-    let pin = pin_arg
-        .or_else(|| std::env::var("C2LY_CERT_SHA256").ok().filter(|s| !s.is_empty()))
-        .or_else(|| saved.as_ref().and_then(|c| c.pin.clone()));
-    let alt = alt_arg
-        .or_else(|| std::env::var("C2LY_ALT_URL").ok().filter(|s| !s.is_empty()))
-        .or_else(|| saved.as_ref().and_then(|c| c.alt.clone()));
+    let CompanionConfig { url, pin, alt } = server([url_arg, pin_arg, alt_arg], None, saved)
+        .ok_or_else(|| anyhow!("not paired yet: in the C2 Cloud app, Settings > Account > Add terminal device gives the command to run first"))?;
 
     c2ly_core::tls::set_pin(pin);
     c2ly_core::set_alt(alt);
@@ -440,24 +487,29 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
     // Enter raw mode with explicit + RAII restore guarantee.
     let mut raw_guard = RawTermGuard::enter_if_tty()?;
     let mut filter = TermFilter::new();
-    let mut stdout = std::io::stdout();
+    let mut screen = Screen::default();
 
     // Flush any early `term_out` chunks that arrived right alongside `term_opened`.
     for raw in buffered_out.drain(..) {
-        let safe = filter.feed(&raw);
-        if !safe.is_empty() {
-            let _ = stdout.write_all(&safe);
-        }
+        screen.draw(&filter.feed(&raw));
     }
-    let _ = stdout.flush();
 
     // Dedicated stdin reader thread (non-blocking w.r.t. the tokio runtime).
+    #[cfg(windows)]
+    let at_console = raw_guard.is_some();
     let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
         loop {
             match stdin.read(&mut buf) {
+                // Windows takes a lone Ctrl-Z for the end of the input: at a console it is a key.
+                #[cfg(windows)]
+                Ok(0) if at_console => {
+                    if stdin_tx.blocking_send(vec![0x1A]).is_err() {
+                        break;
+                    }
+                }
                 Ok(0) => break,
                 Ok(n) => {
                     if stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
@@ -470,6 +522,10 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
         }
     });
 
+    // Windows tells nobody that the window changed its size: it is looked at twice a second.
+    #[cfg(not(unix))]
+    let (mut look, mut size_now) = (tokio::time::interval(std::time::Duration::from_millis(500)), (cols, rows));
+
     let mut detach_scanner = DetachScanner::new();
     let mut utf8_in_pending: Vec<u8> = Vec::new();
     let mut detached = false;
@@ -480,7 +536,16 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
         #[cfg(unix)]
         let winch_fut = winch.recv();
         #[cfg(not(unix))]
-        let winch_fut = std::future::pending::<Option<()>>();
+        let winch_fut = async {
+            loop {
+                look.tick().await;
+                let size = terminal_size();
+                if size != size_now {
+                    size_now = size;
+                    return;
+                }
+            }
+        };
 
         #[cfg(unix)]
         let hup_fut = sighup.recv();
@@ -580,11 +645,7 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
                                     if v["term"].as_str() == Some(term_id.as_str()) {
                                         if let Some(b64) = v["data"].as_str() {
                                             if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                                                let safe = filter.feed(&raw);
-                                                if !safe.is_empty() {
-                                                    let _ = stdout.write_all(&safe);
-                                                    let _ = stdout.flush();
-                                                }
+                                                screen.draw(&filter.feed(&raw));
                                             }
                                         }
                                     }
@@ -630,11 +691,13 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
     if detached {
         if let Some(sig) = terminated_by_signal {
             eprintln!(
-                "\n[exited on {sig}, detached from terminal {term_id}; reattach with: c2ly-client term {term_id}]"
+                "\n[exited on {sig}, detached from terminal {term_id}; reattach with: {} term {term_id}]",
+                me()
             );
         } else {
             eprintln!(
-                "\n[detached from terminal {term_id}; reattach with: c2ly-client term {term_id}]"
+                "\n[detached from terminal {term_id}; reattach with: {} term {term_id}]",
+                me()
             );
         }
         return Ok(());
@@ -772,13 +835,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_app_s_line_leads_to_its_own_server_whatever_was_paired_before() {
+        // The very text the window makes of a bare code (apps/desktop/tests/terminal.test.mjs).
+        let made = "c2ly1.eyJ1Ijoid3NzOi8vYi5leGFtcGxlLmludmFsaWQ6ODQ0MyIsInAiOiJlZjk5IiwiYyI6IlRFUk0tQUFBQUEtQkJCQkIifQ";
+        let invite = c2ly_core::invite_parts(made).unwrap();
+        assert_eq!(invite.code, "TERM-AAAAA-BBBBB");
+        let cfg = |url: &str, pin: Option<&str>, alt: Option<&str>| CompanionConfig { url: url.into(), pin: pin.map(Into::into), alt: alt.map(Into::into) };
+        let (b, other) = ("wss://b.example.invalid:8443", cfg("wss://a.example.invalid", Some("aa"), Some("wss://a.example.invalid/link")));
+        let none = || [None, None, None];
+        for saved in [None, Some(other.clone())] {
+            assert_eq!(server(none(), Some(&invite), saved.clone()), Some(cfg(b, Some("ef99"), None)));
+            assert_eq!(server([None, None, Some("wss://b/link".into())], Some(&invite), saved), Some(cfg(b, Some("ef99"), Some("wss://b/link"))));
+        }
+        assert_eq!(server(none(), None, Some(other.clone())), Some(other.clone()));
+        assert_eq!(server([Some(b.into()), None, None], None, Some(other)), Some(cfg(b, None, None)));
+        assert_eq!(server(none(), None, None), None);
+    }
+
+    #[test]
+    fn the_second_way_in_comes_with_the_invite_and_stays_for_the_terminal() {
+        // It was left out of a whole invite, or another server's took its place. (The
+        // very text of apps/desktop/tests/terminal.test.mjs, with a query in the address.)
+        let made = "c2ly1.eyJ1Ijoid3NzOi8vYi5leGFtcGxlLmludmFsaWQ6ODQ0MyIsInAiOiJlZjk5IiwiYyI6IlRFUk0tQUFBQUEtQkJCQkIiLCJhIjoid3NzOi8vYi5leGFtcGxlLmludmFsaWQvbGluaz9yZWdpb249aGsifQ";
+        let invite = c2ly_core::invite_parts(made).unwrap();
+        let (b, alt) = ("wss://b.example.invalid:8443", "wss://b.example.invalid/link?region=hk");
+        assert_eq!(invite, c2ly_core::Invite { url: b.into(), pin: Some("ef99".into()), code: "TERM-AAAAA-BBBBB".into(), alt: Some(alt.into()) });
+        let cfg = |url: &str, alt: &str| CompanionConfig { url: url.into(), pin: Some("ef99".into()), alt: Some(alt.into()) };
+        for saved in [None, Some(cfg("wss://a.example.invalid", "wss://a.example.invalid/link")), Some(cfg(b, "wss://b.example.invalid/before"))] {
+            let paired = server([None, None, None], Some(&invite), saved);
+            assert_eq!(paired, Some(cfg(b, alt)));
+            assert_eq!(server([None, None, None], None, paired), Some(cfg(b, alt)), "and `term` goes the same way");
+        }
+        // An invite that names none: what is known of the same server, and nothing of another.
+        let bare = c2ly_core::Invite { alt: None, ..invite.clone() };
+        assert_eq!(server([None, None, None], Some(&bare), Some(cfg(b, alt))), Some(cfg(b, alt)));
+        assert_eq!(server([None, None, None], Some(&bare), Some(cfg("wss://a.example.invalid", alt))).unwrap().alt, None);
+        assert_eq!(server([None, None, Some("wss://said".into())], Some(&invite), None), Some(cfg(b, "wss://said")));
+    }
+
     #[cfg(unix)]
     #[test]
     fn companion_config_roundtrip_0600_and_symlink_refusal() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("c2ly-comp-cfg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let dir_guard = DirGuard(std::env::temp_dir().join(format!("c2ly-comp-cfg-{}", std::process::id())));
+        let dir = &dir_guard.0;
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
 
         let p = dir.join("companion.json");
         let cfg = CompanionConfig {
@@ -795,7 +902,5 @@ mod tests {
         std::os::unix::fs::symlink(&p, &link).unwrap();
         assert!(load_config(&link).is_err());
         assert!(save_config(&link, &cfg).is_err());
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

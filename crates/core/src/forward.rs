@@ -198,6 +198,11 @@ pub(crate) fn on_frame(buf: &[u8]) -> bool {
     true
 }
 
+/// Whether a connection goes through a forwarded port now, or one is being opened.
+pub(crate) fn busy() -> bool {
+    with(&STREAMS, |s| !s.is_empty()) || with(&ASKED, |a| !a.is_empty())
+}
+
 /// A new connection to the server: the streams of the last one are gone there.
 pub(crate) fn reset() {
     with(&STREAMS, |s| {
