@@ -76,7 +76,7 @@
 
 | 原因（英文原文） | 含义 |
 |---|---|
-| `asking to get around Claude's safety rules` | 试图绕过 Claude 的安全规则 |
+| `asking to get around Claude's safety rules` | 要求 Claude 或正在对话的助手绕过安全规则（破限、越狱）。比较、部署别的开源模型，或手机越狱这类话题不算 |
 | `sexual content` | 色情内容 |
 | `model distillation or collecting training data` | 模型蒸馏：批量抓取模型输出、构造合成训练数据、SFT/RL 数据采集、评测刷题 |
 | `relaying or sharing the account` | 把 Claude 账号接入中转、号池、分发池，或转售、共享 |

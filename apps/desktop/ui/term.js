@@ -4,8 +4,12 @@
 // closed; opening the terminal again attaches to it and redraws the screen.
 
 let termUi = null;          // { x: Terminal, fit: FitAddon }
-let termId = "";            // the terminal shown, once the server has opened it
-let termAsk = "";           // the request waiting for its answer
+let termId = "";            // the terminal shown, once the server has attached it to this line
+let termAt = null;          // whose the view is: a conversation's, "" of none; null: nobody's now
+let termWaits = {};         // requests waiting for their answer: id → { at, term (a running one), auto, cols, rows }
+let termWants = false;      // the view waits for the list of them, to know what to open
+let termHeld = {};           // drawn before the word that it is attached, by a server of before (termHold)
+let termListed = false;     // which ones are running is known, on this line
 let termKnown = [];         // the account's running terminals ({term, session, attached})
 const termOfConv = {};      // conversation → its terminal
 
@@ -18,9 +22,24 @@ function termTheme() {
   };
 }
 
-function termMake() {
+// The one that is drawn on, empty. xterm.js draws what is written to it a little later: a reset does
+// not take back what was written before it. So one that was written to is thrown away with all that.
+function termFresh() {
+  const old = termUi; if (old && !old.used) return old;
+  const had = !!old && E("termhost").contains(document.activeElement);
+  termUi = null; if (old) old.x.dispose();
+  termMake(old?.x); if (had) termUi.x.focus();
+  return termUi;
+}
+
+function termWrite(data) {
+  termUi.used = true; termUi.x.write(data);
+}
+
+function termMake(size) {
   if (termUi) return termUi;
   const x = new Terminal({
+    ...(size ? { cols: size.cols, rows: size.rows } : {}),
     fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, "PingFang SC", monospace', fontSize: 13.5, lineHeight: 1.15,
     cursorBlink: true, allowProposedApi: false, scrollback: 5000, theme: termTheme(), macOptionIsMeta: true,
   });
@@ -29,14 +48,15 @@ function termMake() {
   x.open(E("termhost"));
   // Keys go to Claude Code as they are: Ctrl+C included.
   x.onData((d) => {
-    if (!termId) return;
+    if (termUi?.x !== x) return; // (an answer to what was asked in the one before)
     // Offline, keys are not taken silently: the note says the terminal comes back.
-    if (!online) { termNote(t("term.reconnecting")); return; }
+    if (!online && termAt !== null) { termNote(t("term.reconnecting")); return; }
+    if (!termId) return;
     invoke("control", { msg: { t: "term_input", term: termId, data: d } }).catch(() => termNote(t("term.reconnecting")));
   });
-  x.onResize(({ cols, rows }) => { if (termId) invoke("control", { msg: { t: "term_resize", term: termId, cols, rows } }).catch(() => {}); });
-  new ResizeObserver(() => { if (!E("termview").hidden) { try { fit.fit(); } catch {} } }).observe(E("termhost"));
-  termUi = { x, fit };
+  x.onResize(({ cols, rows }) => { if (termId && termUi?.x === x) invoke("control", { msg: { t: "term_resize", term: termId, cols, rows } }).catch(() => {}); });
+  if (!size) new ResizeObserver(() => { if (termUi && !E("termview").hidden) { try { termUi.fit.fit(); } catch {} } }).observe(E("termhost"));
+  termUi = { x, fit, used: false };
   return termUi;
 }
 
@@ -44,46 +64,68 @@ function termNote(text) {
   const n = E("termnote"); n.textContent = text || ""; n.hidden = !text;
 }
 
+const termFor = (conv) => termOfConv[conv] || termKnown.find((k) => (k.session || "") === conv)?.term || "";
+
 // Open the terminal for the conversation shown (or a new one), attaching to its
 // terminal when it already has one running.
 function openTerminal() {
-  if (!online) { termNote(t("term.offline")); }
+  if (settingsOpen) closeSettings();
   E("chatview").hidden = true; E("termview").hidden = false;
-  const { x, fit } = termMake();
+  const { fit } = termMake();
   try { fit.fit(); } catch {}
-  x.focus();
+  termUi.x.focus();
   const conv = convCloud() && current ? current : "";
-  const running = conv && sessions.some((s) => s.id === conv && s.running);
-  const known = termOfConv[conv] || termKnown.find((k) => conv && k.session === conv)?.term || "";
-  if (termId && termId === known) return; // already showing it
-  x.reset(); termId = ""; termNote(t("term.opening"));
-  E("termtitle").textContent = conv ? (sessions.find((s) => s.id === conv)?.title || t("term.conv")) : t("term.fresh");
-  termAsk = "t" + Math.random().toString(36).slice(2, 10);
   // A conversation that is running in the chat is not opened a second time.
-  const session = known || running ? "" : conv;
-  if (running && !known) termNote(t("term.busy"));
-  invoke("control", { msg: { t: "term_open", id: termAsk, term: known, session, cols: x.cols, rows: x.rows } })
-    .catch((e) => termNote(serverText(String(e))));
+  const busy = !!conv && !termFor(conv) && sessions.some((s) => s.id === conv && s.running), at = busy ? "" : conv;
+  if (termId && termAt === at && termId === termFor(at)) return; // already showing it
+  termAt = at;
+  E("termtitle").textContent = at ? (sessions.find((s) => s.id === conv)?.title || t("term.conv")) : t("term.fresh");
+  termAttach(false, busy);
 }
 
-// After the link came back, the terminal shown is attached again (the server draws it
-// to the connection that opened it; a new connection must ask): what was kept is
-// replayed and the screen redrawn.
+// Attach the view to its terminal: the running one, else a new one, once it is known that there is
+// none. One request at a time for each. `auto`: not asked for by a click.
+function termAttach(auto, busy) {
+  const { x } = termFresh(), at = termAt, known = termFor(at);
+  termId = "";
+  termNote(t(!online ? "term.offline" : busy ? "term.busy" : "term.opening"));
+  // (Not before it is known whose the line is: `termReattach` goes on then.)
+  if (!online || !lineKnown || Object.values(termWaits).some((w) => w.at === at)) return;
+  const failed = (e) => { if (termAt === at && !termId) termNote(serverText(String(e))); };
+  termWants = !known && !termListed;
+  if (termWants) { invoke("control", { msg: { t: "term_list" } }).catch(failed); return; }
+  const id = "t" + Math.random().toString(36).slice(2, 10);
+  termWaits[id] = { at, term: known, auto, cols: x.cols, rows: x.rows, others: termKnown.map((k) => k.term) };
+  invoke("control", { msg: { t: "term_open", id, term: known, session: known ? "" : at, cols: x.cols, rows: x.rows } })
+    .catch((e) => { if (termWaits[id]) { delete termWaits[id]; failed(e); } });
+}
+
+// The line is gone, or a new one came: nothing is attached to it, so no keys go until it is again.
+function termLineGone() {
+  termId = ""; termWaits = {}; termHeld = {}; termListed = termWants = false;
+}
+
+// A new line, and it is known whose it is: which terminals run is asked again, and the one shown is
+// attached again (the server draws it to the connection that opened it; a new connection must
+// ask): what was kept is replayed and the screen redrawn. One not shown, when it is shown again.
 function termReattach() {
-  if (!termId || !termUi || E("termview").hidden) return;
-  const x = termUi.x;
-  x.reset();
-  termAsk = "t" + Math.random().toString(36).slice(2, 10);
-  invoke("control", { msg: { t: "term_open", id: termAsk, term: termId, session: "", cols: x.cols, rows: x.rows } })
-    .then(() => termNote(""))
-    .catch((e) => termNote(serverText(String(e))));
+  termLineGone();
+  const shown = termAt !== null && !E("termview").hidden;
+  if (shown) termAttach(true);
+  if (!shown || termFor(termAt)) invoke("control", { msg: { t: "term_list" } }).catch(() => {});
+}
+
+/** It has ended. */
+function termGone(term) {
+  termKnown = termKnown.filter((k) => k.term !== term);
+  for (const c of Object.keys(termOfConv)) if (termOfConv[c] === term) delete termOfConv[c];
 }
 
 /** Another account comes into use: the terminals are the former one's. */
 function termForget() {
-  termId = termAsk = ""; termKnown = []; termListAsked = false;
+  termLineGone(); termAt = null; termKnown = [];
   for (const c of Object.keys(termOfConv)) delete termOfConv[c];
-  if (termUi) termUi.x.reset();
+  if (termUi) termFresh();
   termNote(""); if (!E("termview").hidden) closeTerminalView();
 }
 
@@ -103,45 +145,99 @@ function termBytes(b64) {
   return out;
 }
 
+// A server of before (0.1.66) sends what a terminal had drawn, and goes on with it, before it says
+// that it is attached: kept until then. What it had drawn comes in parts, and what it draws meanwhile
+// may come between them: that goes after them (some of it may be in them already; that server does
+// not say). (One of now says it first; what comes before is of an earlier time, and is not drawn.)
+// Of the one asked for, or of a new one, whose name is not known yet: none of those there were then.
+const termAwaited = (term) => Object.values(termWaits).filter((w) => (w.term ? w.term === term : !w.others.includes(term)));
+function termHold(v) {
+  if (!termAwaited(v.term).length) { delete termHeld[v.term]; return; }
+  const h = (termHeld[v.term] ||= { kept: [], since: [], gone: "" });
+  if (v.replay && !h.kept.length) h.since = []; // it is attached from here on
+  (v.replay ? h.kept : h.since).push(v.data || "");
+}
+/** It ended, or went to another window, before the word that it is attached: that word may be out of
+ *  date then, also when what it had drawn comes after this (it may have been on its way). A click asks again. */
+function termLost(term, gone) {
+  if (!termAwaited(term).length) delete termHeld[term];
+  else (termHeld[term] ||= { kept: [], since: [], gone: "" }).gone = gone;
+}
+
 // What the server says about terminals (kinds term_*). Their output is the customer's
 // screen: never copied into the log a problem report carries.
 function onTerm(kind, text) {
   let v = {}; try { v = JSON.parse(text); } catch {}
   switch (kind) {
-    case "term_opened":
-      if (v.id !== termAsk) return;
-      termId = v.term; termAsk = "";
+    // It is attached. What it had drawn before comes after this, and all else about it: what came
+    // earlier was of the time before.
+    case "term_opened": {
+      const w = termWaits[v.id];
+      if (!w) return;
+      delete termWaits[v.id];
+      const early = !v.whole && termHeld[v.term]; delete termHeld[v.term];
+      if (early?.gone) { // a click asks for it again, or for another one
+        if (termAt === w.at) { termId = ""; if (early.gone === "exit") termEnded(); else { termAt = null; termNote(t("term.moved")); } }
+        return;
+      }
       if (v.session) termOfConv[v.session] = v.term;
       if (!termKnown.some((k) => k.term === v.term)) termKnown.push({ term: v.term, session: v.session || "" });
-      termNote("");
+      if (termAt !== w.at) return; // another one is shown by now
+      const { x } = termFresh();
+      termId = v.term; termNote("");
+      if (early) for (const data of [...early.kept, ...early.since]) termWrite(termBytes(data));
+      if (x.cols !== w.cols || x.rows !== w.rows) invoke("control", { msg: { t: "term_resize", term: termId, cols: x.cols, rows: x.rows } }).catch(() => {});
       return;
+    }
     case "term_out":
-      if (v.term === termId && termUi) termUi.x.write(termBytes(v.data || ""));
+      if (v.term !== termId || !termUi) return termHold(v);
+      if (v.start) termFresh(); // all that was kept, from its beginning: also after the line was too slow for it
+      termWrite(termBytes(v.data || ""));
       return;
     case "term_busy":
       // Keys refused: the program in the terminal is not reading them yet.
       if (v.term === termId) termNote(t("term.keysWait"));
       return;
     case "term_exit":
-      termKnown = termKnown.filter((k) => k.term !== v.term);
-      for (const c of Object.keys(termOfConv)) if (termOfConv[c] === v.term) delete termOfConv[c];
-      if (v.term === termId) { termId = ""; if (termUi) termUi.x.write("\r\n\x1b[90m" + t("term.ended") + "\x1b[0m\r\n"); termNote(t("term.endedNote")); }
+      termLost(v.term, "exit"); termGone(v.term);
+      if (v.term === termId) termEnded();
       return;
     case "term_moved":
-      if (v.term === termId) { termId = ""; termNote(t("term.moved")); }
+      termLost(v.term, "moved");
+      if (v.term === termId) { termId = ""; termAt = null; termNote(t("term.moved")); } // a click takes it back
       return;
-    case "term_error":
-      if (!v.id || v.id === termAsk) {
-        termAsk = ""; termNote(serverText(String(v.error || "")));
-        // Not signed in to Claude: the app's own sign-in, not Claude Code's login screen.
-        if (v.sign_in) { closeTerminalView(); openSettings("account"); settingsError = t("term.signIn"); renderSettings(); }
-      }
+    case "term_error": {
+      if (v.id && !termWaits[v.id]) return;
+      if (v.of) { if (!termId) termNote(serverText(String(v.error || ""))); return; } // of the list, or an end: what is being opened goes on
+      const w = termWaits[v.id];
+      if (w) delete termWaits[v.id]; else termWaits = {};
+      const gone = !!w?.term && /this terminal has ended/.test(v.error || "");
+      if (gone) termGone(w.term);
+      if (w && termAt !== w.at) return;
+      const shown = !E("termview").hidden;
+      // The one asked for ended while nobody was told: another, if it was to be opened now.
+      if (gone && w.auto) { termAt = null; termNote(t("term.endedNote")); return; }
+      if (gone) { if (shown) termAttach(false); return; }
+      termNote(serverText(String(v.error || "")));
+      // Not signed in to Claude: the app's own sign-in, not Claude Code's login screen.
+      if (v.sign_in && shown) { closeTerminalView(); openSettings("account"); settingsError = t("term.signIn"); renderSettings(); }
       return;
+    }
     case "term_list":
-      termKnown = Array.isArray(v.terms) ? v.terms : [];
+      termKnown = Array.isArray(v.terms) ? v.terms : []; termListed = true;
+      for (const c of Object.keys(termOfConv)) delete termOfConv[c];
+      if (termId && !termKnown.some((k) => k.term === termId)) termKnown.push({ term: termId, session: termAt || "" });
       for (const k of termKnown) if (k.session) termOfConv[k.session] = k.term;
+      if (termWants && termAt !== null && !E("termview").hidden) termAttach(false);
       return;
   }
+}
+
+/** The one shown is over. */
+function termEnded() {
+  termId = ""; termAt = null;
+  if (termUi) termWrite("\r\n\x1b[90m" + t("term.ended") + "\x1b[0m\r\n");
+  termNote(t("term.endedNote"));
 }
 
 // The button shows where terminals can run: cloud conversations.
@@ -154,6 +250,3 @@ E("termback")?.addEventListener("click", closeTerminalView);
 E("termend")?.addEventListener("click", endTerminal);
 setInterval(drawTermButton, 1500);
 drawTermButton();
-// Once connected, learn which terminals are still running from before.
-setInterval(() => { if (online && !termKnown.length && !termListAsked) { termListAsked = true; invoke("control", { msg: { t: "term_list" } }).catch(() => {}); } if (!online) termListAsked = false; }, 2000);
-let termListAsked = false;

@@ -1185,6 +1185,16 @@ fn set_keep_running(state: State<'_, AppState>, on: bool) {
     state.keep_running.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Zooms the whole view, as a browser does. The page asks with what is kept of the last time.
+#[tauri::command]
+fn zoom_page(window: tauri::WebviewWindow, factor: f64) -> Result<(), String> {
+    window.set_zoom(zoom_within(factor)).map_err(|e| e.to_string())
+}
+
+fn zoom_within(factor: f64) -> f64 {
+    if factor.is_finite() { factor.clamp(0.6, 2.0) } else { 1.0 }
+}
+
 /// Conversations: what the user types goes to the server over the live connection.
 #[tauri::command]
 fn chat_send(session: Option<String>, text: String, model: Option<String>, effort: Option<String>) -> Result<(), String> {
@@ -1411,7 +1421,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![quit_app, start, pause, resume, stop, network_back,
+        .invoke_handler(tauri::generate_handler![quit_app, zoom_page, start, pause, resume, stop, network_back,
             probe_link, verify_download, set_consent, set_consent_deny, set_desktop, set_writes_in_folder, set_network, consent_reply,
             own_key, chat_send, chat_stop, stop_here, chat_list, chat_history, control, notify, open_url, set_keep_running, set_mcp, test_mcp, mcp_status, mcp_reconnect, import_mcp, open_in_editor, bridge_reply, bridge_answer, bridge_programs, bridge_forget, set_folders, default_folder, pick_folder, apply_update, list_dir, read_text,
             find_file, is_running, replay_state, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, file_stat, file_read, download_begin, download_write, download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, conv_adopt, set_member_name, seats, run_shell,
@@ -1543,4 +1553,13 @@ mod backup_name_tests {
         }
     }
 
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    #[test]
+    fn a_zoom_that_makes_no_sense_is_not_taken() {
+        let asked = [1.2, 0.0, -3.0, 9.0, f64::NAN, f64::INFINITY];
+        assert_eq!(asked.map(super::zoom_within), [1.2, 0.6, 0.6, 2.0, 1.0, 1.0]);
+    }
 }

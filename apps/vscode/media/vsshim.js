@@ -15,7 +15,7 @@
   const listeners = {}, waiting = new Map();
   let ws = null, nextId = 1, loaded = false;
   // Calls that set up the device: the desktop app made them already; here they are no-ops.
-  const LOCAL = new Set(["start", "stop", "set_consent", "set_network", "set_keep_running", "set_mcp", "set_folders", "apply_update", "quit_app", "set_member_name"]);
+  const LOCAL = new Set(["start", "stop", "set_consent", "set_network", "set_keep_running", "set_mcp", "set_folders", "apply_update", "quit_app", "set_member_name", "zoom_page"]);
   function invoke(cmd, args) {
     if (LOCAL.has(cmd)) return Promise.resolve(null);
     if (!ws || ws.readyState !== 1) return Promise.reject(new Error("C2 Cloud desktop is not running"));

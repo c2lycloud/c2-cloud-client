@@ -454,6 +454,19 @@ fn emit_allowed_osc(payload: &[u8], out: &mut Vec<u8>) {
 mod tests {
     use super::*;
 
+    /// What the server sends before a screen it sends once more comes through whole, whatever was
+    /// cut off before it: a character, a sequence, a title, something that is dropped.
+    #[test]
+    fn a_screen_that_is_sent_once_more_begins_anew() {
+        let wipe = &c2ly_protocol::TERM_WIPE[3..]; // (what ends a sequence is for this filter)
+        for cut in [&b""[..], b"\xe4\xb8", b"\x1b", b"\x1b[3", b"\x1b[?10", b"\x1b(", b"\x1b]0;tit", b"\x1b]52;c;aGk\x1b", b"\x1bPq", b"\x1bPq\x1b", b"\x1b_x"] {
+            let mut f = TermFilter::new();
+            assert_eq!(f.feed(&[b"A", cut].concat()), b"A", "{cut:?}");
+            assert_eq!(f.feed(&[c2ly_protocol::TERM_WIPE, b"AB"].concat()), [wipe, b"AB"].concat(), "{cut:?}");
+            assert_eq!(f.feed("C\x1b[1m中".as_bytes()), "C\x1b[1m中".as_bytes());
+        }
+    }
+
     fn filter_both(input: &[u8]) -> Vec<u8> {
         let mut whole = TermFilter::new();
         let out_whole = whole.feed(input);

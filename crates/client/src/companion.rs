@@ -651,6 +651,14 @@ pub async fn cmd_term(args: &[String]) -> Result<()> {
                                     }
                                 }
                             }
+                            // Taken by another window of the account: nothing typed here goes to it any more.
+                            "term_moved" => {
+                                let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                                if v["term"].as_str() == Some(term_id.as_str()) {
+                                    exit_err = Some(format!("this terminal is open in another window now; take it back with: {} term {term_id}", me()));
+                                    break;
+                                }
+                            }
                             "term_exit" => {
                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                                     if v["term"].as_str() == Some(term_id.as_str()) {

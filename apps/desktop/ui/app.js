@@ -295,13 +295,24 @@ document.getElementById("daybtn")?.addEventListener("click", () => {
 });
 // The language chosen elsewhere (the privacy notice on a first start).
 function setLanguage(l) { prefs.lang = l; savePrefs(); applyLook(); try { drawList(); drawQuota(); } catch {} }
+/** The whole view is zoomed by the web view itself, as a browser does it: places, sizes and the
+    window's height all stay in one measure, and the foot of the page stays in the window.
+    (In an editor's side bar the editor zooms, and nothing here is to zoom the app's own window.) */
+const zoomNow = () => Math.min(2, Math.max(0.6, +prefs.zoom || 1));
+let zoomed = 0; // what it was asked for last
+function zoomPage() {
+  const factor = zoomNow();
+  if (window.__C2_REMOTE || factor === zoomed) return;
+  zoomed = factor;
+  invoke("zoom_page", { factor }).catch((e) => { zoomed = 0; console.warn("zoom:", e); });
+}
 function applyLook() {
   setLang(prefs.lang);
   document.documentElement.dataset.theme = prefs.theme;
   drawDay();
   applyAccent();
   applyGlass();
-  document.body.style.zoom = prefs.zoom;
+  zoomPage();
   document.body.classList.toggle("wrapcode", !!prefs.codeWrap);
   applyI18n();
   modelNames();
@@ -511,6 +522,7 @@ listen("c2ly-status", (e) => {
     }
     savePrefs();
   }
+  if (typeof termLineGone === "function") termLineGone(); // attached again when it is known whose the line is
   if (state === "online") {
     lineKnown = false; if (typeof cardsNewLine === "function") cardsNewLine();
     connWhy = "";
@@ -1608,7 +1620,7 @@ if (prefs.sideWidth) E("side").style.width = prefs.sideWidth + "px";
 E("sgrip").addEventListener("mousedown", (ev) => {
   ev.preventDefault();
   const startX = ev.clientX, startW = E("side").offsetWidth;
-  const move = (e) => { E("side").style.width = Math.max(200, Math.min(480, startW + (e.clientX - startX) / prefs.zoom)) + "px"; };
+  const move = (e) => { E("side").style.width = Math.max(200, Math.min(480, startW + e.clientX - startX)) + "px"; };
   const up = () => { document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up); prefs.sideWidth = E("side").offsetWidth; savePrefs(); };
   document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
 });
@@ -2876,7 +2888,8 @@ async function onShare(session, url) {
   if (pick === "copy") { try { await navigator.clipboard.writeText(url); } catch { inp.select(); document.execCommand("copy"); } }
   if (pick === "end") invoke("control", { msg: { t: "chat_share", session, on: false } }).catch(() => {});
 }
-function openConv(id) { leaveRewind(); setWorking(false); switchDraft(id); current = id; doneNew.delete(id); wantNew = false; newFor = null; pendingFolder = null; resetChat(null); tabsAdd(id); drawList(); loadHistory(id); }
+// One view at a time: the terminal goes on by itself while another is shown.
+function openConv(id) { if (typeof closeTerminalView === "function") closeTerminalView(); leaveRewind(); setWorking(false); switchDraft(id); current = id; doneNew.delete(id); wantNew = false; newFor = null; pendingFolder = null; resetChat(null); tabsAdd(id); drawList(); loadHistory(id); }
 // Tabs (after Pi Studio): the conversations open at hand, eight at most, kept between
 // starts. A click switches; × closes (the conversation stays in the list).
 const TABS_MAX = 8;
@@ -2919,7 +2932,7 @@ function drawTabs() {
   }
   box.querySelector(".tab.cur")?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
-function newConversation() { leaveRewind(); switchDraft(""); closeSettings(); current = null; wantNew = false; newFor = null; resetChat("chat.newEmpty"); drawList(); E("input").focus(); }
+function newConversation() { if (typeof closeTerminalView === "function") closeTerminalView(); leaveRewind(); switchDraft(""); closeSettings(); current = null; wantNew = false; newFor = null; resetChat("chat.newEmpty"); drawList(); E("input").focus(); }
 E("newconv").addEventListener("click", newConversation);
 // Images to send with the next message: pasted, dropped or picked; shown as thumbnails.
 let pending = [];   // { media_type, data (base64), url (for the thumbnail) }
@@ -4328,7 +4341,7 @@ for (const tab of TABS) {
 }
 function openSettings(tab) {
   if (tab && tab !== currentTab && typeof vaultAway === "function") vaultAway();
-  settingsOpen = true; if (tab) currentTab = tab;
+  if (typeof closeTerminalView === "function") closeTerminalView(); settingsOpen = true; if (tab) currentTab = tab;
   E("settingsview").classList.add("show"); E("chatview").classList.add("hide");
   renderSettings();
   drawRail();
@@ -4857,18 +4870,18 @@ document.addEventListener("keydown", (ev) => {
   if (!prefs.shortcuts.enabled) return;
   const c = comboOf(ev); if (!c) return;
   const action = ACTIONS.find((a) => keyFor(a) && keyFor(a) === c);
-  if (!action) return;
+  if (!action || (window.__C2_REMOTE && action.startsWith("zoom"))) return; // (the editor's own keys, there)
   ev.preventDefault();
   if (action === "newSession") newConversation();
   if (action === "find") openFind();
   if (action === "settings") settingsOpen ? closeSettings() : openSettings();
   if (action === "toggleSide") E("side").classList.toggle("hidden");
   if (action === "togglePanel") togglePanel();
-  if (action === "zoomIn") prefs.zoom = Math.min(2, +(prefs.zoom + 0.1).toFixed(2));
-  if (action === "zoomOut") prefs.zoom = Math.max(0.6, +(prefs.zoom - 0.1).toFixed(2));
+  if (action === "zoomIn") prefs.zoom = Math.min(2, +(zoomNow() + 0.1).toFixed(2));
+  if (action === "zoomOut") prefs.zoom = Math.max(0.6, +(zoomNow() - 0.1).toFixed(2));
   if (action === "zoomReset") prefs.zoom = 1;
   if (action === "help") showShortcuts();
-  if (action.startsWith("zoom")) { savePrefs(); document.body.style.zoom = prefs.zoom; }
+  if (action.startsWith("zoom")) { savePrefs(); zoomPage(); }
 });
 
 // Claude Code's own settings, in the old line's order. `note` says when this version

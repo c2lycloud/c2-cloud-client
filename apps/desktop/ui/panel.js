@@ -34,18 +34,17 @@ E("panelclose").addEventListener("click", () => setPanel(false));
 E("panel").style.width = (prefs.panelWidth || 400) + "px";
 // Floating, as the official app's pane can be: a card over the conversation, moved by
 // its tab bar and sized by its edges; or docked as a column beside it. Remembered.
-const zoomOf = () => prefs.zoom || 1;
-function viewW() { return window.innerWidth / zoomOf(); }
-function viewH() { return window.innerHeight / zoomOf(); }
+function viewW() { return window.innerWidth; }
+function viewH() { return window.innerHeight; }
 function placeFloat() {
   const p = E("panel"), f = prefs.panelFloat;
-  if (!f) { p.classList.remove("float"); p.style.left = p.style.top = p.style.height = ""; return; }
+  if (!f) { p.classList.remove("float"); p.style.left = p.style.top = p.style.height = p.style.maxWidth = ""; return; }
   p.classList.add("float");
   const w = Math.min(p.offsetWidth || prefs.panelWidth || 400, viewW() - 24);
   const h = Math.max(260, Math.min(f.h || viewH() * 0.72, viewH() - 24));
   const x = Math.max(8, Math.min(f.x ?? viewW() - w - 24, viewW() - w - 8));
   const y = Math.max(8, Math.min(f.y ?? 64, viewH() - 80));
-  Object.assign(p.style, { left: x + "px", top: y + "px", height: h + "px" });
+  Object.assign(p.style, { left: x + "px", top: y + "px", height: h + "px", maxWidth: viewW() - 24 + "px" });
 }
 function drawFloatButton() {
   const b = E("panelfloat"), on = !!prefs.panelFloat;
@@ -65,7 +64,7 @@ function snapTo(el, x, y) {
   const xs = [GAP, W - w - GAP], ys = [TOP, H - h - GAP];
   // the docked panel's edge, as if it were the window's
   const dock = E("panel");
-  if (dock && !dock.hidden && !prefs.panelFloat && el !== dock) xs.push(dock.getBoundingClientRect().left / zoomOf() - w - GAP);
+  if (dock && !dock.hidden && !prefs.panelFloat && el !== dock) xs.push(dock.getBoundingClientRect().left - w - GAP);
   for (const o of document.querySelectorAll(".panel.float")) {
     if (o === el || o.hidden) continue;
     const ox = o.offsetLeft, oy = o.offsetTop, ow = o.offsetWidth, oh = o.offsetHeight;
@@ -81,7 +80,7 @@ function dockHint(on) {
   if (!d) { d = el("div", "dockhint", ""); d.id = "dockhint"; document.body.appendChild(d); }
   d.classList.toggle("show", on);
 }
-const atRightEdge = (e) => e.clientX / zoomOf() > viewW() - 18;
+const atRightEdge = (e) => e.clientX > viewW() - 18;
 // Moving a card by its head (not by its buttons): snapping as it goes, docking on the
 // right edge. `onDrop(docked)` says how it ended.
 function dragCard(el, ev, pos, onDrop, canDock) {
@@ -89,7 +88,7 @@ function dragCard(el, ev, pos, onDrop, canDock) {
   const sx = ev.clientX, sy = ev.clientY, x0 = el.offsetLeft, y0 = el.offsetTop;
   el.classList.add("moving");
   const move = (e) => {
-    const [x, y] = snapTo(el, x0 + (e.clientX - sx) / zoomOf(), y0 + (e.clientY - sy) / zoomOf());
+    const [x, y] = snapTo(el, x0 + (e.clientX - sx), y0 + (e.clientY - sy));
     pos(x, y);
     if (canDock) dockHint(atRightEdge(e));
   };
@@ -111,7 +110,7 @@ document.querySelector("#panel .ptabs").addEventListener("mousedown", (ev) => {
       if (sx - e.clientX < 40) return;
       document.removeEventListener("mousemove", pull);
       const r = p.getBoundingClientRect();
-      prefs.panelFloat = { x: r.left / zoomOf() - 40, y: r.top / zoomOf() + 20, h: null };
+      prefs.panelFloat = { x: r.left - 40, y: r.top + 20, h: null };
       placeFloat(); drawFloatButton();
       dragCard(p, e, (x, y) => { prefs.panelFloat.x = x; prefs.panelFloat.y = y; placeFloat(); }, dockMain, true);
     };
@@ -149,7 +148,7 @@ function cardEl(k) {
   c.querySelector(".pgripb").addEventListener("mousedown", (ev) => {
     ev.preventDefault();
     const sy = ev.clientY, h0 = c.offsetHeight;
-    const move = (e) => { prefs.panelCards[k].h = Math.max(160, h0 + (e.clientY - sy) / zoomOf()); placeCard(k); };
+    const move = (e) => { prefs.panelCards[k].h = Math.max(160, h0 + (e.clientY - sy)); placeCard(k); };
     const up = () => { document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up); savePrefs(); };
     document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
   });
@@ -182,7 +181,7 @@ function drawCards() {
 }
 function tearOff(k, e, from) {
   const r = from.getBoundingClientRect();
-  prefs.panelCards[k] = { x: e.clientX / zoomOf() - 60, y: e.clientY / zoomOf() - 18, w: Math.round(r.width / zoomOf()) || 340, h: null };
+  prefs.panelCards[k] = { x: e.clientX - 60, y: e.clientY - 18, w: Math.round(r.width) || 340, h: null };
   if (ptab === k) ptab = PTABS.find(inBar) || ptab;
   savePrefs(); drawCards(); drawPanel();
   const c = cardEl(k); c.style.zIndex = String(++cardZ);
@@ -214,7 +213,7 @@ E("pgrip").addEventListener("mousedown", (ev) => {
   ev.preventDefault();
   const p = E("panel"), startX = ev.clientX, startW = p.offsetWidth, right = p.offsetLeft + startW;
   const move = (e) => {
-    const w = Math.max(280, Math.min(viewW() * (prefs.panelFloat ? 0.9 : 0.7), startW + (startX - e.clientX) / zoomOf()));
+    const w = Math.max(280, Math.min(viewW() * (prefs.panelFloat ? 0.9 : 0.7), startW + (startX - e.clientX)));
     p.style.width = w + "px";
     if (prefs.panelFloat) { prefs.panelFloat.x = right - w; placeFloat(); }
   };
@@ -226,7 +225,7 @@ E("pgripb").addEventListener("mousedown", (ev) => {
   if (!prefs.panelFloat) return;
   ev.preventDefault();
   const p = E("panel"), sy = ev.clientY, h0 = p.offsetHeight;
-  const move = (e) => { prefs.panelFloat.h = h0 + (e.clientY - sy) / zoomOf(); placeFloat(); };
+  const move = (e) => { prefs.panelFloat.h = h0 + (e.clientY - sy); placeFloat(); };
   const up = () => { document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up); savePrefs(); };
   document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
 });

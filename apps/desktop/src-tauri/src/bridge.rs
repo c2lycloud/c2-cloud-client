@@ -118,11 +118,11 @@ pub enum Verdict {
 }
 
 /// Commands of the window no bridge client may call: they change where the app
-/// connects, its safety switches, its updates, or the bridge itself.
+/// connects, its safety switches, its updates, how large it is shown, or the bridge itself.
 const WINDOW_ONLY_CMDS: &[&str] = &[
     "start", "set_consent", "set_consent_deny", "set_desktop", "set_writes_in_folder", "set_network", "set_hooks", "set_folders",
     "set_mcp", "import_mcp", "set_keep_running", "set_member_name", "consent_reply", "apply_update", "installer_code",
-    "quit_app", "vscode_install", "client_command", "own_key", "bridge_reply", "bridge_answer", "bridge_programs", "bridge_forget",
+    "quit_app", "zoom_page", "vscode_install", "client_command", "own_key", "bridge_reply", "bridge_answer", "bridge_programs", "bridge_forget",
 ];
 /// Requests to the server only the window may send: moving the account, a new sign-in code, Claude's
 /// sign-in, pairing a phone, and the link's own.
@@ -579,7 +579,7 @@ mod tests {
         for t in ["chat_delete_all", "transfer_start", "login_code_new", "account_logout", "conv_stored", "mobile_pair", "companion_pair_start", "companion_list", "companion_revoke", "import_chunk", "made_up"] {
             assert_eq!(verdict(Scope::Normal, "control", &ctl(t)), Verdict::Deny, "{t}");
         }
-        for c in ["run_shell", "file_read", "read_text", "consent_reply", "start", "set_consent", "list_dir", "__recent", "bridge_forget"] {
+        for c in ["run_shell", "file_read", "read_text", "consent_reply", "start", "set_consent", "list_dir", "__recent", "bridge_forget", "zoom_page"] {
             assert_eq!(verdict(Scope::Normal, c, &json!({})), Verdict::Deny, "{c}");
         }
     }
@@ -590,7 +590,7 @@ mod tests {
             assert_eq!(verdict(Scope::Full, c, &json!({})), Verdict::Allow, "{c}");
         }
         assert_eq!(verdict(Scope::Full, "control", &ctl("chat_delete_all")), Verdict::Allow);
-        for c in ["start", "consent_reply", "set_consent", "set_desktop", "set_network", "set_folders", "set_mcp", "apply_update", "bridge_reply", "bridge_forget", "vscode_install", "client_command"] {
+        for c in ["start", "consent_reply", "set_consent", "set_desktop", "set_network", "set_folders", "set_mcp", "apply_update", "bridge_reply", "bridge_forget", "vscode_install", "client_command", "zoom_page"] {
             assert_eq!(verdict(Scope::Full, c, &json!({})), Verdict::Deny, "{c}");
         }
         for t in ["transfer_start", "account_login", "account_token", "mobile_pair", "companion_pair_start", "companion_list", "companion_revoke", "hello", ""] {

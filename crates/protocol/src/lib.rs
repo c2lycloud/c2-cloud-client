@@ -21,6 +21,12 @@ pub const PROTOCOL_VERSION: u16 = 2;
 pub const PLANE_CONTROL: u8 = 0;
 pub const PLANE_DEVICE: u8 = 1;
 
+/// Sent before all that a terminal kept, when an app has drawn some of it already: whatever it was
+/// in the middle of ends, and its screen is empty, at its beginning, with nothing set. Made of what
+/// each app and command line lets through (its filter, `term_filter.rs`, drops the full reset, `ESC c`),
+/// also those that know nothing of this. The lines that scrolled away stay: they may be the user's own.
+pub const TERM_WIPE: &[u8] = b"\x18\x1b\\\x1b[?1049l\x1b[?1;1000;1002;1003;1004;1005;1006;1015;2004;2026l\x1b[?7;25h\x1b>\x1b(B\x1b[m\x1b[r\x1b[H\x1b[2J";
+
 // ---- Control plane -------------------------------------------------------------
 
 fn is_zero<T: Default + PartialEq>(n: &T) -> bool {

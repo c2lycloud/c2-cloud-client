@@ -130,9 +130,7 @@ function pickByKey(ev) {
     made large, a menu, the panel). */
 function inSight(n) {
   const r = n.getBoundingClientRect(); if (!r.width || !r.height) return false;
-  // With the page zoomed, some web views give the place without the zoom, others with it.
-  const k = (+document.body.style.zoom || 1) * n.offsetWidth / r.width;
-  const top = document.elementFromPoint((r.left + r.width / 2) * k, (r.top + r.height / 2) * k);
+  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
   return !!top && n.contains(top);
 }
 document.addEventListener("keydown", pickByKey);

@@ -6,6 +6,7 @@
 // their browser. Nothing of the account passes through the app (docs: chat.md, section 8).
 
 let agentsState = null;   // the server's answer to agents_get: { on, agents: [{ id, name, signed_in, login? }] }
+let agentsOf = "";         // of which server and account that is
 let newAgent = "claude";  // the next new conversation's assistant; back to Claude after each
 let agentWait = "";       // an assistant whose sign-in or sign-out we are waiting on
 let agentPasted = "";     // an assistant whose sign-in code the customer has just sent back
@@ -53,19 +54,29 @@ function drawAgentChip() {
   b.classList.toggle("other", current ? !!to : who !== "claude");
   b.title = t(current ? (agentsOn() ? "agent.replyHint" : "agent.fixed") : "agent.pick", { n: agentName(who) });
   // Claude's models and efforts mean nothing to another assistant: it has its own, as it
-  // offered them to this customer (the server asks it once), chosen before it starts.
+  // offered them to this customer (the server asks it once). They go with every message, so
+  // another one can be picked in a conversation under way: it is for the next answer. Not
+  // shown while a third one is to answer, which has its own.
   const other = who !== "claude";
   for (const id of ["model", "effort"]) { const w = E(id) && E(id).parentElement; if (w && w.classList.contains("selwrap")) w.hidden = other; }
-  const a = other && !current && agentsState ? agentsState.agents.find((x) => x.id === who) : null;
+  const a = other && !to && agentsState ? agentsState.agents.find((x) => x.id === who) : null;
   fillAgentSel("amodel", a && a.models, who, "model");
-  fillAgentSel("aeffort", a && a.efforts, who, "effort");
+  fillAgentSel("aeffort", a && agentLevels(a), who, "effort");
+}
+
+// The levels of thinking go with the model: those of the one picked, once it was used; until then
+// the default model's, without a word on which is its default.
+function agentLevels(a) {
+  const m = agentPick("model", a.id);
+  if (!m || m === a.models.current) return a.efforts;
+  return (a.levels && a.levels[m]) || (a.efforts && { ...a.efforts, current: null });
 }
 
 // What the customer picked for an assistant's next conversation ("" or null: its default).
 function agentPick(kind, id) {
   const v = ((kind === "model" ? prefs.agentModel : prefs.agentEffort) || {})[id] || "";
   const a = agentsState && agentsState.agents.find((x) => x.id === id);
-  const list = a && (kind === "model" ? a.models : a.efforts);
+  const list = a && (kind === "model" ? a.models : agentLevels(a));
   return v && list && list.options.some((o) => o.value === v) ? v : null;
 }
 
@@ -95,7 +106,7 @@ for (const [id, key] of [["amodel", "agentModel"], ["aeffort", "agentEffort"]]) 
   if (!sel) continue;
   ownSelect(sel, true);
   sel.parentElement.hidden = true;
-  sel.addEventListener("change", () => { prefs[key] = { ...(prefs[key] || {}), [convAgent()]: sel.value }; savePrefs(); });
+  sel.addEventListener("change", () => { prefs[key] = { ...(prefs[key] || {}), [convAgent()]: sel.value }; savePrefs(); drawAgentChip(); });
 }
 
 {
@@ -239,6 +250,9 @@ function agentDialog(id, login) {
 
 // The server's answer, and its word when a sign-in ends.
 function onAgents(state) {
+  // One may come after a newer one (the server counts them): that one stays.
+  if (agentsState && agentsOf === connKey() && state.no < agentsState.no) return;
+  agentsOf = connKey();
   const before = agentsState, marked = agentsOn();
   agentsState = state;
   if (agentsOn() !== marked) drawList(); // each conversation shows its assistant's mark, or none does
