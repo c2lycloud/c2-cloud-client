@@ -11,6 +11,12 @@ function billingOnline() {
   invoke("control", { msg: { t: "sub_get" } }).catch(() => {});
   invoke("control", { msg: { t: "ticket_list" } }).catch(() => {});
 }
+/** The answer was to come over a line that is gone. What was written stays; whether it arrived shows
+ *  in the list, which is asked for again on the new line. */
+function billingCut(why) {
+  const was = tkBusy; subBusy = tkBusy = tkNew = false;
+  if (was && why) { tkErr = why; billingRedraw("support"); }
+}
 // Another account: nothing of the one before stays on screen.
 function billingForget() {
   subState = null; subBusy = false; subNote = ""; subNoteErr = false;

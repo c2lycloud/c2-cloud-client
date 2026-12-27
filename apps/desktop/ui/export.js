@@ -7,8 +7,9 @@
 // it), as Markdown or as the raw JSONL. A conversation kept on this computer is read
 // from its file here (offline too); the server has no full record of it any more, so it
 // has the short forms only. Loaded after app.js and uses its helpers.
-let exporting = null; // { session, events } while pages are being fetched
-let fullJob = null; // { session, fmt, parts } while a full record is coming
+let exporting = null; // { id, session, events, named } while pages are being fetched
+let fullJob = null; // { id, session, fmt, parts, named } while a full record is coming
+// `named`: the server has said that it names what fails of it.
 
 E("exportbtn").addEventListener("click", () => { if (current) exportConv(current); });
 
@@ -31,14 +32,30 @@ async function exportConv(id) {
   }
   if (fmt === "full" || fmt === "raw") {
     // The full record comes from Claude Code's own file on the server, in parts.
-    fullJob = { session: id, fmt, parts: [] };
+    const job = newId("t"); fullJob = { id: job, session: id, fmt, parts: [] };
     E("exportbtn").disabled = true;
-    invoke("control", { msg: { t: "chat_transcript", session: id } }).catch((err) => transcriptFailed(String(err)));
+    invoke("control", { msg: { t: "chat_transcript", session: id, id: job } }).catch((err) => { if (fullJob && fullJob.id === job) transcriptFailed(String(err)); });
     return;
   }
-  exporting = { session: id, events: [], fmt };
+  const job = newId("e"); exporting = { id: job, session: id, events: [], fmt };
   E("exportbtn").disabled = true;
-  invoke("control", { msg: { t: "chat_export", session: id } }).catch((err) => exportFailed(String(err)));
+  invoke("control", { msg: { t: "chat_export", session: id, id: job } }).catch((err) => { if (exporting && exporting.id === job) exportFailed(String(err)); });
+}
+/** The server on an export by its name: that it has begun, or why it comes to nothing. */
+function exportWord(kind, text) {
+  let v; try { v = JSON.parse(text); } catch { return; }
+  for (const [job, failed] of [[exporting, exportFailed], [fullJob, transcriptFailed]]) if (job && job.id === v.id) { if (kind === "chat_export_on") job.named = true; else failed(v.error || ""); }
+}
+/** An error of this conversation, from a server that does not say what of: the export's, if one is under way. */
+function exportRefused(session, text) {
+  if (fullJob && !fullJob.named && fullJob.session === session) return transcriptFailed(text);
+  return !!(exporting && !exporting.named && exporting.session === session) && exportFailed(text);
+}
+
+/** The rest of an export was to come over a line that is gone (`why`), or was another account's. */
+function exportsOver(why) {
+  if (why) { exportFailed(why); transcriptFailed(why); }
+  else if (exporting || fullJob) { exporting = fullJob = null; E("exportbtn").disabled = false; }
 }
 
 // The server could not send the transcript (an error event for the conversation).
@@ -118,12 +135,7 @@ function toMarkdown(title, conv, events) {
       }
       case "answer": {
         let v; try { v = JSON.parse(r.text); } catch { break; }
-        let said;
-        if (v.stopped) said = t("q.stopped");
-        else if (v.typed) said = t("q.typed");
-        else if ("approve" in v) said = (v.approve ? t("plan.approved") : t("plan.sentBack")) + (v.feedback ? "：" + v.feedback : "");
-        else said = t("q.answered") + Object.values(v.answers || {}).join("；");
-        out.push("> " + said, "");
+        out.push("> " + cardEnd(v), "");
         break;
       }
       case "compaction": out.push("_" + t("chat.compacted") + "_", ""); break;
@@ -162,8 +174,7 @@ function toHtml(title, conv, events) {
       case "plan": { let v; try { v = JSON.parse(r.text); } catch { break; } bubble("ai", "<b>" + escHtml(t("plan.title")) + "</b>" + md(v.plan || "")); break; }
       case "answer": {
         let v; try { v = JSON.parse(r.text); } catch { break; }
-        const said = v.stopped ? t("q.stopped") : v.typed ? t("q.typed") : "approve" in v ? (v.approve ? t("plan.approved") : t("plan.sentBack")) + (v.feedback ? "：" + v.feedback : "") : t("q.answered") + Object.values(v.answers || {}).join("；");
-        bubble("user note", escHtml(said)); break;
+        bubble("user note", escHtml(cardEnd(v))); break;
       }
       case "compaction": out.push("<p class='sys'>" + escHtml(t("chat.compacted")) + "</p>"); break;
       case "error": case "budget": case "locked": out.push("<p class='sys err'>⚠️ " + escHtml(serverText(r.text)) + "</p>"); break;

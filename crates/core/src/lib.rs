@@ -582,6 +582,26 @@ pub async fn run_m2_logged(
     run_line(url, invite, root, consent, log, &kept::Kept::default()).await
 }
 
+/// How long the key may take before that is said.
+const KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 3 });
+
+/// The key of this computer, read beside the loop: after an update macOS asks the person first
+/// whether the new program may, and until they answer nothing moves here. That is said
+/// (`status:key`, where it is what is waited for: `asks`), and a pause or stop gets through.
+async fn said_if_long<T>(mut read: tokio::task::JoinHandle<T>, asks: bool, log: &(dyn Fn(String) + Send + Sync)) -> Result<T> {
+    if let Ok(got) = tokio::time::timeout(KEY_WAIT, &mut read).await {
+        return got.map_err(|e| anyhow!("reading this computer's key: {e}"));
+    }
+    if asks {
+        log("status:key".to_string());
+    }
+    let got = read.await.map_err(|e| anyhow!("reading this computer's key: {e}"))?;
+    if asks {
+        log("status:connecting".to_string());
+    }
+    Ok(got)
+}
+
 /// One connection of a device loop, whose calls (`kept`) outlast it.
 pub(crate) async fn run_line(
     url: &str,
@@ -591,7 +611,8 @@ pub(crate) async fn run_line(
     log: &(dyn Fn(String) + Send + Sync),
     kept: &kept::Kept,
 ) -> Result<u64> {
-    let key = identity::load_or_create()?;
+    let ask = identity::asking();
+    let key = said_if_long(tokio::task::spawn_blocking(ask), cfg!(target_os = "macos"), log).await??;
 
     // Hello: identity + optional invite (the code out of a whole `c2ly1.` invite, or a
     // seat card's key, with the name a new employee goes by).
@@ -783,6 +804,7 @@ pub(crate) async fn run_line(
                     }
                     log(line);
                 } else if let Ok(ServerMsg::ChatStopped { session, turn, ids }) = c2ly_protocol::decode(&buf) {
+                    log(chat::stopped_line(&session, turn.as_deref()));
                     kept.settled(&session, &kept::Stopped { turn, ids });
                 } else if let Ok(ServerMsg::ChatTurn { session, turn }) = c2ly_protocol::decode(&buf) {
                     kept.saw(&session, &turn);

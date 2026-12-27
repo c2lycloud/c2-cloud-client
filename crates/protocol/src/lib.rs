@@ -279,18 +279,24 @@ pub enum ClientMsg {
     LimitResetUse { grant_id: String },
     /// A backup of the employee's own conversations for this computer: sent back as
     /// `ChatEvent`s of kind `lbackup_chunk`, JSON {name, seq, data (base64), last, size},
-    /// or one of kind `lbackup_error`.
-    LocalBackup,
+    /// or one of kind `lbackup_error`, or `lbackup_empty`. With an `id` each of them carries it
+    /// (an error is then JSON {id, error}): what still comes of an earlier one is told apart.
+    LocalBackup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     /// That backup is now in the computer's backup folder (for the console).
     LocalBackupDone { name: String, size: u64 },
     /// C2 Cloud: all of the customer's own data in one file to keep (conversations,
     /// memory, instructions, settings; never the Claude sign-in): sent back as
     /// `ChatEvent`s of kind `export_chunk`, JSON {name, seq, data (base64), last, size},
-    /// or one of kind `export_error`.
+    /// or one of kind `export_error`. `id`: as for `LocalBackup`.
     ExportMine {
         /// With the work folder (`~/c2ly-work`), at most 1 GB.
         #[serde(default)]
         work: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     /// C2 Cloud: a part of an export file the customer brings back (from this app), in
     /// order; the last starts the import (answered with a `ChatEvent` of kind
@@ -299,8 +305,20 @@ pub enum ClientMsg {
     ImportChunk { id: String, seq: u32, data: String, last: bool },
     /// A part of a backup from this computer, to put back the conversations of it that
     /// exist no more (the last part starts it; answered with a `ChatEvent` of kind
-    /// `lrestore_done`: JSON {restored, present, transcripts}, or `lrestore_error`).
-    LocalRestoreChunk { id: String, seq: u32, data: String, last: bool },
+    /// `lrestore_done`: JSON {id, restored, present, transcripts}, or `lrestore_error`; `named`:
+    /// that one is JSON {id, error} too, else its words alone).
+    LocalRestoreChunk {
+        id: String,
+        seq: u32,
+        data: String,
+        last: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        named: bool,
+    },
+    /// What became of the restore sent as `id`, when the line broke before its answer
+    /// (answered with a `ChatEvent` of kind `lrestore_state`: JSON {id, running: true},
+    /// {id, done}, {id, error}, or only {id} when the server has nothing of it).
+    LocalRestoreState { id: String },
     /// Order a plan (answered with a `ChatEvent` of kind `shop` once placed).
     ShopOrder {
         plan: String,
@@ -337,11 +355,22 @@ pub enum ClientMsg {
     },
     /// The whole stored transcript of a conversation for an export: answered with every
     /// `ChatHistory` page at once, newest page first, without waiting to be asked for
-    /// each (the last has `more: false`).
-    ChatExport { session: String },
+    /// each (the last has `more: false`). With an `id`, a `ChatEvent` of kind `chat_export_on`
+    /// (JSON {id}) goes first and a failure is one of kind `chat_export_error` (JSON
+    /// {id, error}), so that no other error of the conversation is taken for it.
+    ChatExport {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     /// A conversation's full record as Claude Code keeps it (its JSONL: thinking, tool
-    /// inputs and results included), answered with `ChatTranscript` parts in order.
-    ChatTranscript { session: String },
+    /// inputs and results included), answered with `ChatTranscript` parts in order. `id`: as for
+    /// `ChatExport`.
+    ChatTranscript {
+        session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     /// The owner's Claude Code settings on the server (answered with `Settings`).
     SettingsGet,
     /// Change some of them: a key set to `null` goes back to the CLI's default.

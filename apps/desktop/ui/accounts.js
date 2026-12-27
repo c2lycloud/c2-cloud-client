@@ -176,6 +176,12 @@ function enterCard() {
   document.body.appendChild(back);
   input.focus();
 }
+/** No answer comes any more: the line it was asked over is gone (`why`), or another account is in use. */
+function cardCut(why) {
+  if (!cardDlg) return;
+  if (!why) { cardDlg.back.remove(); cardDlg = null; return; }
+  if (cardDlg.go.disabled) { cardDlg.go.disabled = false; cardDlg.err.textContent = why; }
+}
 function cardResult(v) {
   const when = v.expires_at ? new Date(v.expires_at * 1000).toLocaleString(locale()) : "";
   if (!cardDlg) { tell(v.ok ? t("points.ok", { t: when }) : serverText(v.message)); return; }

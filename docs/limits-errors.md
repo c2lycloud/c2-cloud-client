@@ -109,7 +109,7 @@
 | `file_list` / `file_get` / `file_remove` | 8 | `file_error` |
 | `conv_*` | 4 | `conv_error` |
 | `chat_refine` | 2 | `refined`，`verdict: failed` |
-| `chat_export` / `chat_transcript` | 各 2 | `error` |
+| `chat_export` / `chat_transcript` | 各 2 | `error`；带 `id` 时 `chat_export_error` |
 | 账号、设置、插件、记忆类请求 | 4 | `error` |
 
 ## 其他限额

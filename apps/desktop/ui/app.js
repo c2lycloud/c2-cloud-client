@@ -103,7 +103,7 @@ const defaults = () => ({
   snippets: [], // saved prompts: { n: name, v: text }, inserted by typing ;name
   codeWrap: false, // long code lines wrap instead of scrolling sideways
   hooks: false, // run the project's Claude Code hooks (.claude/settings.json) here
-  schedules: [], // { id, n, v, folder, at: "HH:MM", days: "daily"|"weekdays", on, last: "YYYY-MM-DD" }
+  schedules: [], // { id, n, v, folder, at: "HH:MM", days: "daily"|"weekdays", on, last: "YYYY-MM-DD", seen, owed, run }
 });
 function loadPrefs() {
   const read = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
@@ -179,6 +179,7 @@ function ownerIs(from, to) {
   if (typeof histMoved === "function") { histMoved(from, to); shellMoved(named); }
   if (typeof planBy !== "undefined") for (const k of Object.keys(planBy)) if (named(k) !== k) { planBy[named(k)] = planBy[k]; delete planBy[k]; }
   for (const box of [...goneBoxes]) if (named(box) !== box) { goneBoxes.delete(box); goneBoxes.add(named(box)); }
+  for (const sc of prefs.schedules || []) for (const o of [sc.owed, ...runsOf(sc)]) if (o) { if (o.who === from) o.who = to; if (o.conn === from) o.conn = to; }
   if (shownOwner === from) shownOwner = to;
   // (Before it was known whose it is: written since; a former number's words are the older ones.)
   renameBoxes([...new Set([...Object.keys(drafts), ...Object.keys(draftEdits), ...kept.map((x) => x.box), draftFor || ""])].map((box) => [box, named(box)]), from.startsWith("?"));
@@ -299,12 +300,13 @@ function setLanguage(l) { prefs.lang = l; savePrefs(); applyLook(); try { drawLi
     window's height all stay in one measure, and the foot of the page stays in the window.
     (In an editor's side bar the editor zooms, and nothing here is to zoom the app's own window.) */
 const zoomNow = () => Math.min(2, Math.max(0.6, +prefs.zoom || 1));
-let zoomed = 0; // what it was asked for last
+let zoomed = 0, zoomAsk = 0; // what it was asked for last, and which asking that was
 function zoomPage() {
   const factor = zoomNow();
   if (window.__C2_REMOTE || factor === zoomed) return;
   zoomed = factor;
-  invoke("zoom_page", { factor }).catch((e) => { zoomed = 0; console.warn("zoom:", e); });
+  const ask = ++zoomAsk; // (an older one that failed says nothing about the one asked for since)
+  invoke("zoom_page", { factor }).catch((e) => { if (ask === zoomAsk) zoomed = 0; console.warn("zoom:", e); });
 }
 function applyLook() {
   setLang(prefs.lang);
@@ -344,9 +346,18 @@ function line(text) {
   const box = E("connlog");
   if (box) { box.textContent = logLines.join("\n"); box.scrollTop = box.scrollHeight; }
 }
+/** macOS asks whether this program may read the key it signs in with (after each update): its window
+ *  may be behind others, and nothing goes on until it is answered. Said for as long as it is so. */
+function keyWait(on) {
+  const was = document.getElementById("keywait");
+  if (!on) { was?.remove(); return; }
+  if (was) return;
+  const n = el("div", "keywait", escHtml(t("conn.keyWait"))); n.id = "keywait"; n.setAttribute("role", "status");
+  document.body.appendChild(n);
+}
 function setStatus(state) {
   const dot = E("dot"), label = E("statelabel");
-  const map = { online: ["ok", "app.online"], connecting: ["warn", "app.connecting"], offline: ["warn", "app.reconnecting"],
+  const map = { online: ["ok", "app.online"], connecting: ["warn", "app.connecting"], offline: ["warn", "app.reconnecting"], key: ["warn", "app.keyWait"],
                 error: ["err", "app.error"], paused: ["", "app.paused"], stopped: ["", "app.stopped"] };
   const waits = proxyWait && (state === "error" || state === "connecting");
   const [cls, key] = waits ? ["warn", "app.proxyWait"] : map[state] || ["", "app.offline"];
@@ -355,8 +366,10 @@ function setStatus(state) {
   label.title = state === "error" || waits ? connWhy : "";
   // Once connected, the empty start page becomes the greeting of a new conversation.
   try { if (state === "online" && !current && msgs.querySelector(".empty") && !msgs.querySelector(".empty h2")) resetChat("chat.newEmpty"); } catch {}
+  keyWait(state === "key");
   const wasOnline = online;
   online = state === "online";
+  lineCut(); // (a new line too: what was under way came over the one before)
   leadOffline();
   if (online) {
     everOnline = true;
@@ -365,11 +378,8 @@ function setStatus(state) {
     invoke("control", { msg: { t: "limit_resets" } }).catch(() => {}); // free resets Anthropic granted
     if (typeof vaultOnline === "function") vaultOnline(); // whether their files are encrypted, and locked
     if (typeof billingOnline === "function") billingOnline(); // the subscription and support tickets
+    if (typeof agentsOnline === "function") agentsOnline(); // how a sign-in the line broke under stands
     if (todayKey() !== storeGet("loginCheckDay") || !askedModelNames) { askedModelNames = true; storeSet("loginCheckDay", todayKey()); invoke("control", { msg: { t: "account_get" } }).catch(() => {}); } // the sign-in's end, once a day
-    // This computer's own copy of the conversations, once a folder is chosen in the
-    // settings. (C2 made everyone choose one before anything else; a customer's
-    // conversations already move to their computer, so C2 Cloud only offers it.)
-    maybeBackup();
     if (current) loadHistory(current);
     if (settingsOpen) renderSettingsSoft();
   }
@@ -847,7 +857,10 @@ let lastUsage = null;
 const tk = (n) => n >= 1e6 ? (n / 1e6).toFixed(2) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n || 0);
 const usd = (c) => "$" + ((c || 0) < 1 ? (c || 0).toFixed(4) : c.toFixed(2));
 const secs = (ms) => ms >= 60000 ? Math.floor(ms / 60000) + "m" + Math.round((ms % 60000) / 1000) + "s" : (ms / 1000).toFixed(1) + "s";
-const qname = (n) => n === "five_hour" ? t("quota.five") : n === "seven_day" ? t("quota.week")
+// Another length than Claude's two, such as 30 days: in days or hours where it is whole ones.
+const qspan = (n) => { const m = +(/^window_(\d+)m$/.exec(n) || [])[1]; return m ? t(m % 1440 ? m % 60 ? "quota.minutes" : "quota.hours" : m === 1440 ? "quota.day" : "quota.days", { n: m % 1440 ? m % 60 ? m : m / 60 : m / 1440 }) : null; };
+const qshort = (n) => n === "five_hour" ? t("quota.short5") : n === "seven_day" ? t("quota.shortWeek") : qspan(n);
+const qname = (n) => qspan(n) ? qspan(n) : n === "five_hour" ? t("quota.five") : n === "seven_day" ? t("quota.week")
   : n === "seven_day_overage_included" ? t("quota.fable")
   : n === "seven_day_oauth_apps" ? null : t("quota.weekModel", { m: n.replace(/^seven_day_/, "") });
 // The account's number and until when this account is valid, above the quota:
@@ -859,7 +872,7 @@ function expiryLine(u) {
 // Something is under way that a restart for an update would cut.
 function appBusy() {
   return sessions.some((c) => c.running) || !!E("input").value.trim() || !E("termview").hidden
-    || uploads.some((u) => u.state === "waiting" || u.state === "sending") || ex.busy || im.busy || lb.busy || lb.restoring
+    || [uploads, ...[...besides.values()].map((x) => x.ups)].some((l) => l.some(stillGoing)) || ex.busy || im.busy || lb.busy || lb.restoring
     || (typeof tkDraft === "object" && !!(tkDraft.subject || tkDraft.text)) || unacked.size > 0;
 }
 function validityLine(u) {
@@ -922,57 +935,131 @@ function onResets(text, failed) {
 // With a folder chosen in the settings, once a day (and on demand) the
 // server sends a copy of their conversations in parts, written there; the newest
 // `backupKeep` copies stay. A copy can be sent back to bring lost conversations back.
-const lb = { busy: false, restoring: false, error: "", chain: Promise.resolve(), list: [] };
+// `run` counts the copies asked for; `id` is the name the one under way was asked for by, `dir`
+// the folder it goes to; `got` is what has arrived of it, until all its parts are here.
+const lb = { busy: false, restoring: false, asked: null, said: null, error: "", chain: Promise.resolve(), run: 0, id: "", dir: "", got: null, list: [] };
+/** What the server answers names what was asked for (an older one does not: then it is taken for
+ * the one under way). Of another one, given up by now or asked for elsewhere, nothing counts. */
+const ofAnother = (id, mine) => id != null && id !== mine;
+/** An error that says whose it is ({id, error}), or its words alone. */
+function namedError(text) {
+  try { const v = JSON.parse(text); if (v && typeof v === "object" && "error" in v) return v; } catch {}
+  return { error: text };
+}
+const b64size = (s) => Math.floor(s.replace(/=+$/, "").length * 3 / 4);
 const today = () => new Date().toISOString().slice(0, 10).replace(/-/g, "");
 function maybeBackup(force) {
-  if (!online || !prefs.backupDir || lb.busy || (!force && prefs.backupDay === today())) return;
-  lb.busy = true; lb.error = ""; lb.chain = Promise.resolve();
-  invoke("control", { msg: { t: "local_backup" } }).catch((e) => { lb.busy = false; lb.error = serverText(String(e)); });
+  // (Only once it is known whose line it is: asked for before, it would wait, and a line that broke
+  // meanwhile would have it asked for twice.)
+  if (!lineUp() || !prefs.backupDir || lb.busy || (!force && prefs.backupDay === today())) return;
+  const run = ++lb.run;
+  Object.assign(lb, { busy: true, error: "", got: null, id: newId("b"), dir: prefs.backupDir });
+  invoke("control", { msg: { t: "local_backup", id: lb.id } }).catch((e) => { if (run === lb.run) backupOver(serverText(String(e))); });
   if (settingsOpen && currentTab === "backup") renderSettings();
 }
+/** The copy under way comes to nothing: the next may be made, and what was written of it goes. */
+function backupOver(why) {
+  const got = lb.got;
+  lb.run++; lb.busy = false; lb.got = null; lb.error = why;
+  // After the writes already asked for: the next copy may have the same name.
+  if (got && !got.whole) { got.over = true; lb.chain = lb.chain.then(() => invoke("backup_remove", { dir: got.dir, name: got.name, part: true })).catch(() => {}); }
+  if (why && settingsOpen && currentTab === "backup") renderSettings();
+}
+/** The line it was coming over is gone, and the rest with it (all here already: only the disk is waited for). */
+function backupCut() { if (lb.busy && !(lb.got && lb.got.whole)) backupOver(t("lb.cut")); }
+function lineCut() { backupCut(); restoreCut(); exportCut(); waitsOver(t("set.cut")); }
 setInterval(() => maybeBackup(false), 30 * 60 * 1000);
 function onBackupChunk(text) {
   let c; try { c = JSON.parse(text); } catch { return; }
-  const dir = prefs.backupDir, turn = acctTurn;
-  lb.chain = lb.chain.then(() => invoke("backup_append", { dir, name: c.name, data: c.data, first: c.seq === 0 }))
-    .then(() => c.last ? invoke("backup_finish", { dir, name: c.name }).then((size) => backupDone(c.name, size, turn)) : null)
-    .catch((e) => { if (turn === acctTurn) { lb.busy = false; lb.error = String(e); } invoke("backup_remove", { dir, name: c.name, part: true }).catch(() => {}); if (settingsOpen && currentTab === "backup") renderSettings(); });
+  if (!lb.busy || ofAnother(c.id, lb.id)) return; // of one that was given up
+  if (c.seq === 0 && (c.id == null || !lb.got)) lb.got = { dir: lb.dir, name: c.name, next: 0, bytes: 0, whole: false, over: false };
+  const got = lb.got, turn = acctTurn;
+  if (!got || got.name !== c.name || got.next !== c.seq) {
+    if (c.id != null) backupOver(t("lb.gap")); // (it would wait for ever for the part that is missing)
+    return;
+  }
+  got.next++; got.bytes += b64size(c.data);
+  if (c.last && c.size != null && c.size !== got.bytes) { backupOver(t("lb.gap")); return; }
+  got.whole = !!c.last;
+  const { dir, name } = got;
+  lb.chain = lb.chain.then(async () => {
+    if (got.over) return;
+    await invoke("backup_append", { dir, name, data: c.data, first: c.seq === 0 });
+    if (c.last) await backupDone(name, await invoke("backup_finish", { dir, name }), turn, got);
+  }).catch((e) => {
+    got.over = true; got.whole = false;
+    if (got === lb.got) backupOver(String(e)); else return invoke("backup_remove", { dir, name, part: true }).catch(() => {});
+  });
 }
-/** `turn`: the account it is of (another may be in use by the time it is written). */
-async function backupDone(name, size, turn = acctTurn) {
-  if (turn === acctTurn) { lb.busy = false; prefs.backupDay = today(); savePrefs(); }
+/** `turn`: the account it is of (another may be in use by the time it is written). `got`: that
+ * copy; it is tidied where it was written, and says nothing of a folder chosen since. */
+async function backupDone(name, size, turn = acctTurn, got = null) {
+  const dir = got ? got.dir : lb.dir;
+  if (turn === acctTurn && got === lb.got) { lb.busy = false; if (dir === prefs.backupDir) { prefs.backupDay = today(); savePrefs(); } }
   if (name) {
     // Only the newest ones stay, as many as the owner chose (at least one).
     const keep = Math.max(1, Math.min(30, +prefs.backupKeep || 7));
-    const all = await invoke("backup_list", { dir: prefs.backupDir }).catch(() => []);
-    for (const b of all.slice(keep)) await invoke("backup_remove", { dir: prefs.backupDir, name: b.name, part: false }).catch(() => {});
+    const all = await invoke("backup_list", { dir }).catch(() => []);
+    for (const b of all.slice(keep)) await invoke("backup_remove", { dir, name: b.name, part: false }).catch(() => {});
     if (turn === acctTurn) invoke("control", { msg: { t: "local_backup_done", name, size } }).catch(() => {});
   }
   if (settingsOpen && currentTab === "backup") renderSettings();
 }
-async function restoreBackup(name) {
+/** The server has nothing to back up yet. */
+function backupEmpty(text) {
+  let v = {}; try { v = JSON.parse(text); } catch {}
+  if (lb.busy && !lb.got && !ofAnother(v.id, lb.id)) backupDone(null, 0);
+}
+function backupError(text) {
+  const v = namedError(text);
+  if (lb.busy && !ofAnother(v.id, lb.id)) backupOver(serverText(v.error));
+}
+async function restoreBackup(name, dir = prefs.backupDir) { // (all of it from the folder it was shown in)
   const turn = acctTurn, left = () => turn !== acctTurn; // into the account it was asked for in
   if (await dialog(t("lb.restoreTitle"), el("div", "", escHtml(t("lb.restoreBody"))), [[t("sw.cancel"), "", false], [t("lb.restore"), "primary", true]]) !== true) return;
   if (left()) return;
-  lb.restoring = true; lb.error = ""; renderSettings();
-  const id = "r" + Date.now().toString(36);
+  if (!lineUp()) { restoreOver(t("cc.offline")); return; }
+  const asked = lb.asked = { id: newId("r"), whole: false }, over = () => lb.asked !== asked;
+  lb.restoring = true; lb.said = null; renderSettings();
   try {
     let offset = 0, seq = 0;
     for (;;) {
-      const [data, last] = await invoke("backup_read", { dir: prefs.backupDir, name, offset, len: 512 * 1024 });
-      if (left()) return;
-      await invoke("control", { msg: { t: "local_restore_chunk", id, seq, data, last } });
+      const [data, last] = await invoke("backup_read", { dir, name, offset, len: 512 * 1024 });
+      if (over()) return;
+      asked.whole = last;
+      await invoke("control", { msg: { t: "local_restore_chunk", id: asked.id, seq, data, last, named: true } });
       if (last) break;
       offset += 512 * 1024; seq++;
     }
-  } catch (e) { if (left()) return; lb.restoring = false; lb.error = serverText(String(e)); renderSettings(); }
+  } catch (e) { if (!over()) restoreOver(serverText(String(e))); }
+}
+/** No restore is under way any more, and why. `asked`: kept when its result is still to be learnt. */
+function restoreOver(why, err = true, asked = null) {
+  lb.restoring = false; lb.asked = asked; lb.said = { why, err };
+  if (settingsOpen && currentTab === "backup") renderSettings();
+}
+/** The line is gone. With all of the copy sent, the server may well finish without it: asked on the next one. */
+function restoreCut() { if (lb.restoring) { if (lb.asked.whole) restoreOver(t("lb.rwait"), true, lb.asked); else restoreOver(t("lb.rcut")); } }
+function askRestore() { if (online && lb.asked && !lb.restoring) invoke("control", { msg: { t: "local_restore_state", id: lb.asked.id } }).catch(() => {}); }
+function onRestoreState(text) {
+  let v; try { v = JSON.parse(text); } catch { return; }
+  if (!lb.asked || lb.restoring || v.id !== lb.asked.id) return;
+  if (v.running) { clearTimeout(lb.again); lb.again = setTimeout(askRestore, 3000); return; }
+  if (v.done) onRestoreDone(JSON.stringify(v.done)); else restoreOver(v.error ? serverText(v.error) : t("lb.rlost"));
 }
 function onRestoreDone(text) {
-  lb.restoring = false;
   let r = {}; try { r = JSON.parse(text); } catch {}
-  add(el("div", "note", escHtml(t("lb.restored", { d: r.restored ?? 0, k: r.present ?? 0 }))));
+  // (One that was given up here may still have been done there: its conversations are looked for.)
+  if (!lb.asked || ofAnother(r.id, lb.asked.id)) { invoke("control", { msg: { t: "chat_list" } }).catch(() => {}); return; }
+  const said = t("lb.restored", { d: r.restored ?? 0, k: r.present ?? 0 });
+  restoreOver(said, false); // (there too: the page of the conversation is read anew after a break)
+  add(el("div", "note", escHtml(said)));
   invoke("control", { msg: { t: "chat_list" } }).catch(() => {});
-  if (settingsOpen && currentTab === "backup") renderSettings();
+}
+/** The server refused a part of it, or could not put it back: that one, and no other. */
+function onRestoreError(text) {
+  const v = namedError(text);
+  if (lb.asked && !ofAnother(v.id, lb.asked.id)) restoreOver(serverText(v.error));
 }
 // A sign-in waits and the person comes back from the browser having clicked "Copy code":
 // the code is taken from the clipboard and sent, without pasting. Only a code-shaped
@@ -1038,31 +1125,51 @@ function onImportAnswer(kind, text) {
   }
 }
 // The account's own export, received in parts.
-const ex = { busy: false, error: "", path: "", id: "", chain: Promise.resolve() };
+// `old`: parts of one that was given up may still come on this line from a server that does not
+// name them (`name` and `size` of the one that comes are all there is to tell them apart).
+const ex = { old: false, name: "", size: 0, busy: false, error: "", path: "", id: "", next: 0, bytes: 0, whole: false, chain: Promise.resolve() };
 function exportMine() {
   if (ex.busy) return;
-  Object.assign(ex, { busy: true, error: "", path: "", id: "x" + Date.now().toString(36), chain: Promise.resolve() });
-  send({ t: "export_mine", work: !!prefs.exportWork });
+  if (ex.old) { ex.error = t("ex.oldOnItsWay"); if (settingsOpen && currentTab === "backup") renderSettings(); return; }
+  const id = newId("x");
+  Object.assign(ex, { busy: true, error: "", path: "", id, next: 0, bytes: 0, whole: false, unnamed: false, chain: Promise.resolve() });
+  invoke("control", { msg: { t: "export_mine", work: !!prefs.exportWork, id } }).catch((e) => { if (ex.id === id) mineExportFailed(e); });
   if (settingsOpen && currentTab === "backup") renderSettings();
 }
 function mineExportFailed(e) {
+  if (!ex.busy) return;
   const id = ex.id;
-  Object.assign(ex, { busy: false, error: serverText(String(e)) });
-  if (id) invoke("download_end", { id, ok: false }).catch(() => {});
+  Object.assign(ex, { busy: false, error: serverText(String(e)), id: "", old: ex.unnamed && !ex.whole });
+  ex.chain = ex.chain.then(() => invoke("download_end", { id, ok: false })).catch(() => {}); // (after a write still going)
   if (settingsOpen && currentTab === "backup") renderSettings();
+}
+/** The rest of it was to come over the line that is gone. */
+function exportCut() { if (ex.busy && !ex.whole) mineExportFailed(t("ex.cut")); ex.old = false; }
+function onExportError(text) {
+  const v = namedError(text);
+  if (v.id == null && !ex.busy) ex.old = false; // (the end of it)
+  if (ex.busy && !ofAnother(v.id, ex.id)) mineExportFailed(v.error);
 }
 function onExportChunk(text) {
   let c; try { c = JSON.parse(text); } catch { return; }
-  if (!ex.busy) return;
-  const id = ex.id;
+  if (!ex.busy || ofAnother(c.id, ex.id)) { if (c.id == null) ex.old = !c.last; return; } // what still comes of one that was let go
+  if (c.id == null && !ex.next && c.seq) return; // (of one from before the line broke)
+  if (!c.seq) Object.assign(ex, { name: c.name, size: c.size });
+  ex.unnamed = c.id == null;
+  if (c.seq !== ex.next || c.name !== ex.name || c.size !== ex.size) { mineExportFailed(t("ex.gap")); return; }
+  ex.whole = !!c.last; // (only of its own)
+  ex.bytes += b64size(c.data);
+  if (c.last && c.size != null && c.size !== ex.bytes) { mineExportFailed(t("ex.gap")); return; }
+  const id = ex.id, mine = (f) => () => ex.id === id ? f() : null;
+  ex.next++;
   ex.chain = ex.chain
-    .then(() => c.seq === 0 ? invoke("download_begin", { id, name: c.name }) : null)
-    .then(() => invoke("download_write", { id, data: c.data }))
-    .then(() => c.last ? invoke("download_end", { id, ok: true }).then((path) => {
+    .then(mine(() => c.seq === 0 ? invoke("download_begin", { id, name: c.name }) : null))
+    .then(mine(() => invoke("download_write", { id, data: c.data })))
+    .then(mine(() => c.last ? invoke("download_end", { id, ok: true }).then((path) => {
       if (ex.id !== id) return; // (another account is in use now)
       Object.assign(ex, { busy: false, path, id: "" });
       if (settingsOpen && currentTab === "backup") renderSettings();
-    }) : null)
+    }) : null))
     .catch((e) => { if (ex.id === id) mineExportFailed(e); });
 }
 function backupTab(p) {
@@ -1070,12 +1177,12 @@ function backupTab(p) {
   p.appendChild(heading("set.backup"));
   p.appendChild(el("div", "hint", escHtml(t("lb.hint"))));
   const pick = el("button", "", ""); pick.type = "button"; pick.textContent = t("lb.change");
-  pick.addEventListener("click", async () => { const d = await invoke("pick_folder").catch(() => null); if (d) { prefs.backupDir = d; savePrefs(); renderSettings(); } });
+  pick.addEventListener("click", async () => { const d = await invoke("pick_folder").catch(() => null); if (d) { if (d !== prefs.backupDir) delete prefs.backupDay; prefs.backupDir = d; savePrefs(); renderSettings(); } });
   p.appendChild(row(t("lb.folder"), prefs.backupDir || t("lb.none"), pick));
   const keep = el("input"); keep.type = "number"; keep.min = 1; keep.max = 30; keep.value = prefs.backupKeep || 7; keep.style.width = "70px";
   keep.addEventListener("change", () => { prefs.backupKeep = Math.max(1, Math.min(30, Math.round(+keep.value || 7))); keep.value = prefs.backupKeep; savePrefs(); });
   p.appendChild(row(t("lb.keep"), t("lb.keepD"), keep));
-  const now = el("button", "primary", ""); now.type = "button"; now.textContent = t(lb.busy ? "lb.working" : "lb.now"); now.disabled = lb.busy || !online;
+  const now = el("button", "primary", ""); now.type = "button"; now.textContent = t(lb.busy ? "lb.working" : "lb.now"); now.disabled = lb.busy || !lineUp();
   now.addEventListener("click", async () => {
     // No folder chosen yet: chosen now, then the backup goes (one step, not a dead button).
     if (!prefs.backupDir) { const d = await invoke("pick_folder").catch(() => null); if (!d) return; prefs.backupDir = d; savePrefs(); }
@@ -1084,35 +1191,37 @@ function backupTab(p) {
   if (!online) p.appendChild(el("div", "note", escHtml(t("cc.offline"))));
   p.appendChild(row(t("lb.nowT"), prefs.backupDay ? t("lb.last", { d: prefs.backupDay.replace(/(\d{4})(\d{2})(\d{2})/, "$1-$2-$3") }) : t("lb.never"), now));
   if (lb.error) p.appendChild(el("div", "note err", escHtml(lb.error)));
+  if (lb.said) p.appendChild(el("div", "note" + (lb.said.err ? " err" : ""), escHtml(lb.said.why)));
   // All of the account's own data in one file (conversations, memory, instructions,
   // settings; never the Claude sign-in), saved in the Downloads folder.
-  const exb = el("button", "", ""); exb.type = "button"; exb.textContent = t(ex.busy ? "ex.working" : "ex.go"); exb.disabled = ex.busy || !online;
+  const exb = el("button", "", ""); exb.type = "button"; exb.textContent = t(ex.busy ? "ex.working" : "ex.go"); exb.disabled = ex.busy || !lineUp();
   exb.addEventListener("click", exportMine);
   p.appendChild(row(t("ex.title"), t("ex.hint"), exb));
-  // The work folder too, when asked (up to 1 GB; over that it is left out and said).
-  const wk = el("input"); wk.type = "checkbox"; wk.checked = !!prefs.exportWork;
-  wk.addEventListener("change", () => { prefs.exportWork = wk.checked; savePrefs(); });
-  p.appendChild(row(t("ex.work"), t("ex.workD"), wk));
-  // An export file brought back: conversations, memory, instructions and settings are
-  // added to this account (never a sign-in; instructions of its own are kept).
-  const imb = el("button", "", ""); imb.type = "button"; imb.textContent = t(im.busy ? "im.working" : "im.go"); imb.disabled = im.busy || !online;
-  imb.addEventListener("click", importMine);
-  p.appendChild(row(t("im.title"), im.note || t("im.hint"), imb));
   if (ex.error) p.appendChild(el("div", "note err", escHtml(ex.error)));
   if (ex.path) {
     const show = el("button", "", ""); show.type = "button"; show.textContent = t("ex.show");
     show.addEventListener("click", () => invoke("download_show", { path: ex.path }).catch(() => {}));
     p.appendChild(row(t("ex.saved"), ex.path, show));
   }
+  // The work folder too, when asked (up to 1 GB; over that it is left out and said).
+  const wk = el("input"); wk.type = "checkbox"; wk.checked = !!prefs.exportWork;
+  wk.addEventListener("change", () => { prefs.exportWork = wk.checked; savePrefs(); });
+  p.appendChild(row(t("ex.work"), t("ex.workD"), wk));
+  // An export file brought back: conversations, memory, instructions and settings are
+  // added to this account (never a sign-in; instructions of its own are kept).
+  const imb = el("button", "", ""); imb.type = "button"; imb.textContent = t(im.busy ? "im.working" : "im.go"); imb.disabled = im.busy || !lineUp();
+  imb.addEventListener("click", importMine);
+  p.appendChild(row(t("im.title"), im.note || t("im.hint"), imb));
   const list = el("div", "", "");
   p.appendChild(list);
   if (!prefs.backupDir) return;
-  invoke("backup_list", { dir: prefs.backupDir }).then((all) => {
+  const dir = prefs.backupDir;
+  invoke("backup_list", { dir }).then((all) => {
     if (!all.length) { list.appendChild(el("div", "hint", escHtml(t("lb.empty")))); return; }
     for (const b of all) {
       const when = b.name.slice(10, 25).replace(/(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/, "$1-$2-$3 $4:$5");
-      const r = el("button", "", ""); r.type = "button"; r.textContent = t(lb.restoring ? "lb.restoring" : "lb.restore"); r.disabled = lb.restoring || !online;
-      r.addEventListener("click", () => restoreBackup(b.name));
+      const r = el("button", "", ""); r.type = "button"; r.textContent = t(lb.restoring ? "lb.restoring" : "lb.restore"); r.disabled = lb.restoring || !lineUp();
+      r.addEventListener("click", () => restoreBackup(b.name, dir));
       list.appendChild(row(when, (b.size / 1048576).toFixed(1) + " MB", r));
     }
   }).catch(() => {});
@@ -1131,6 +1240,8 @@ function agentQuota() {
   }));
   return { who, rows, at: u && u.at, plan: u && u.plan, signed: !!(a && a.signed_in) };
 }
+/** The day of the week says when only within a week. */
+const quotaWhen = (s) => new Date(s * 1000).toLocaleString(locale(), s * 1000 - Date.now() < 6.5 * 86400000 ? { weekday: "short", hour: "2-digit", minute: "2-digit" } : { month: "short", day: "numeric" });
 function drawQuota() {
   const u = lastUsage;
   const aq = agentQuota();
@@ -1143,7 +1254,7 @@ function drawQuota() {
     E("quickquota").textContent = ""; E("quickquota").classList.remove("show");
     return;
   }
-  const when = (s) => new Date(s * 1000).toLocaleString(locale(), { weekday: "short", hour: "2-digit", minute: "2-digit" });
+  const when = quotaWhen;
   // A window past its reset starts again from nothing: Claude reports the new figure
   // with the next request, so until then it shows as reset rather than the old one.
   const now = Date.now() / 1000;
@@ -1158,8 +1269,8 @@ function drawQuota() {
         : w.name === "five_hour" && u.forecast_pct != null && !isReset(w) ? `<div class='hint'>${escHtml(t("quota.paceAt", { p: Math.round(u.forecast_pct) }))}</div>` : "") +
       weekPace(w, used(w), when) + `</div>`;
   }).join("") + (u.quota_at ? `<div class='hint'>${escHtml(t("quota.asOf", { t: new Date(u.quota_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }))}</div>` : "");
-  const short = rows.filter((w) => w.name === "five_hour" || w.name === "seven_day")
-    .map((w) => (w.name === "five_hour" ? t("quota.short5") : t("quota.shortWeek")) + " " + Math.round(used(w)) + "%").join(" · ");
+  const short = rows.filter((w) => qshort(w.name))
+    .map((w) => qshort(w.name) + " " + Math.round(used(w)) + "%").join(" · ");
   E("quickquota").textContent = short;
   E("quickquota").classList.toggle("show", prefs.quotaNearComposer && !!short);
   quotaAlerts("Claude", rows.filter((w) => !isReset(w)).map((w) => ({ ...w, label: qname(w.name) })), when);
@@ -1171,8 +1282,7 @@ function drawAgentQuota(u, aq) {
     E("quickquota").textContent = ""; E("quickquota").classList.remove("show");
     return;
   }
-  const when = (s) => new Date(s * 1000).toLocaleString(locale(), { weekday: "short", hour: "2-digit", minute: "2-digit" });
-  const now = Date.now() / 1000;
+  const when = quotaWhen, now = Date.now() / 1000;
   const isReset = (w) => w.resets_at && w.resets_at <= now;
   const used = (w) => (isReset(w) ? 0 : w.utilization);
   E("quota").innerHTML = expiryLine(u) + head + aq.rows.map((w) => {
@@ -1184,8 +1294,8 @@ function drawAgentQuota(u, aq) {
   }).join("") + (aq.at ? `<div class='hint'>${escHtml(t("quota.asOf", { t: new Date(aq.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }))}</div>` : "");
   // Near the composer: the first group's windows (Gemini's own models first).
   const first = aq.rows.filter((w, i, all) => (w.label.split(" · ").length < 2 || w.label.split(" · ")[0] === all[0].label.split(" · ")[0]));
-  const short = first.filter((w) => w.name === "five_hour" || w.name === "seven_day")
-    .map((w) => (w.name === "five_hour" ? t("quota.short5") : t("quota.shortWeek")) + " " + Math.round(used(w)) + "%").join(" · ");
+  const short = first.filter((w) => qshort(w.name))
+    .map((w) => qshort(w.name) + " " + Math.round(used(w)) + "%").join(" · ");
   E("quickquota").textContent = short;
   E("quickquota").classList.toggle("show", prefs.quotaNearComposer && !!short);
   quotaAlerts(agentName(aq.who), aq.rows.filter((w) => !isReset(w)), when);
@@ -1202,7 +1312,7 @@ function weekPace(w, usedPct, when) {
   if (runsOut >= w.resets_at) return "";
   return `<div class='hint pace'>${escHtml(t("quota.weekFast", { e: Math.round(gone * 100), u: Math.round(usedPct), t: when(Math.max(now, runsOut)) }))}</div>`;
 }
-// A system notification when a 5-hour or weekly window passes 80% and again at 95%: once
+// A system notification when a window passes 80% and again at 95%: once
 // per window and level (remembered across restarts), on again after the window resets.
 const QUOTA_ALERT_KEY = "c2ly-quota-alerts";
 function quotaAlerts(who, rows, when) {
@@ -1212,7 +1322,7 @@ function quotaAlerts(who, rows, when) {
   let changed = false;
   for (const [k, v] of Object.entries(told)) if (!(v.until > now)) { delete told[k]; changed = true; }
   for (const w of rows) {
-    if (!(w.name === "five_hour" || (/^seven_day/.test(w.name) && w.name !== "seven_day_oauth_apps")) || !w.resets_at) continue;
+    if (!(w.name === "five_hour" || (/^seven_day/.test(w.name) && w.name !== "seven_day_oauth_apps") || qspan(w.name)) || !w.resets_at) continue;
     const level = w.utilization >= 95 ? 2 : w.utilization >= 80 ? 1 : 0;
     const key = [me, who, w.name, w.label || "", w.resets_at].join("|");
     if (!level || (told[key] && told[key].level >= level)) continue;
@@ -1251,7 +1361,7 @@ listen("c2ly-usage", (e) => {
   lastUsage = u;
   if (typeof noteAccount === "function") noteAccount();
   // From here on it is known whose line this is: what waited for it goes.
-  if (online && !lineKnown && whose) { lineKnown = true; resendUnacked(); wakeOnlineWaiters(); readDue(); reportTitles(); tellGone(); if (typeof termReattach === "function") termReattach(); }
+  if (online && !lineKnown && whose) { lineKnown = true; resendUnacked(); wakeOnlineWaiters(); askRestore(); maybeBackup(); if (settingsOpen && currentTab === "backup") renderSettingsSoft(); readDue(); reportTitles(); tellGone(); if (typeof termReattach === "function") termReattach(); }
   if (typeof localSync === "function") localSync();
   E("attachbtn").title = t(convCloud() ? "up.add" : "attach.add");
   drawPlaceChip();
@@ -2679,6 +2789,8 @@ async function reportDialog() {
     invoke("control", { msg: { t: "report", text, log, version, os: navigator.userAgent } })
       .catch((e) => { err.textContent = serverText(String(e)); go.disabled = false; });
   });
+  // (The line it went over is gone: what was written stays, to be sent again.)
+  back.cut = (why) => { if (go.disabled) { go.disabled = false; err.textContent = why; } };
   document.body.appendChild(back); area.focus(); reportDlg = back;
 }
 function reportSent(n) {
@@ -2810,8 +2922,9 @@ function loadHistory(id, before) {
   // `live`: a page to show, not one of an export; the most recent one comes in its place among the
   // events: what was heard before it is in it.
   invoke("control", { msg: { t: "chat_history", session: id, before: before || null, live: true } })
-    .catch((err) => acct === acctTurn && current === id && add(el("div", "note err", escHtml(t("chat.loadFailed", { err: serverText(String(err)) })))));
+    .catch((err) => { if (acct !== acctTurn || current !== id) return; moreAgain(); add(el("div", "note err", escHtml(t("chat.loadFailed", { err: serverText(String(err)) })))); });
 }
+function moreAgain() { const b = msgs.querySelector("button.more"); if (b) { b.disabled = false; b.textContent = t("chat.more"); } }
 // The button at the top of a long conversation that loads the page before.
 function moreButton() {
   const b = el("button", "ghost small more"); b.type = "button"; b.textContent = t("chat.more");
@@ -2936,6 +3049,39 @@ function newConversation() { if (typeof closeTerminalView === "function") closeT
 E("newconv").addEventListener("click", newConversation);
 // Images to send with the next message: pasted, dropped or picked; shown as thumbnails.
 let pending = [];   // { media_type, data (base64), url (for the thumbnail) }
+// What is beside a box that is not open: its pictures and files wait there with its words (`drafts`)
+// and go with nothing that is written elsewhere. `pending` and `uploads` are the open box's.
+const besides = new Map(); // box -> { pics, ups }
+const stillGoing = (u) => u.state === "waiting" || u.state === "sending";
+const besideOf = (box) => besides.get(box) || besides.set(box, { pics: [], ups: [] }).get(box);
+/** Another box is open now: what was beside the one before (`was`) stays with that one. */
+function besideSwitch(was) {
+  if (was === draftFor) return;
+  const ups = uploads.filter((u) => !u.panel), here = { pics: pending, ups };
+  uploads = uploads.filter((u) => u.panel); pending = [];
+  if (was === null) putBeside(draftFor, here);
+  else if (goneBoxes.has(was)) ups.forEach(cancelUp);
+  else if (ups.length || here.pics.length) besides.set(was, here);
+  const mine = besides.get(draftFor); besides.delete(draftFor);
+  if (mine) putBeside(draftFor, mine); else drawAttachments();
+}
+/** These belong to that box, open or not. */
+function putBeside(box, x) {
+  if (box === draftFor) { pending = pending.concat(x.pics); uploads = uploads.concat(x.ups); drawAttachments(); return; }
+  if (goneBoxes.has(box)) { x.ups.forEach(cancelUp); return; }
+  const at = besideOf(box); at.pics.push(...x.pics); at.ups.push(...x.ups);
+}
+/** A box goes by another name (`moveDraft`), with what is beside it and what is being read for it. */
+function besideMoved(from, to) {
+  for (const one of attaching) if (one.box === from) one.box = to;
+  for (const box of to === draftFor ? [from, to] : [from]) { const x = besides.get(box); if (x) { besides.delete(box); putBeside(to, x); } }
+}
+/** They have gone, or are kept elsewhere: out of whichever box they are beside. */
+function besideGone(pics, ups = []) {
+  pending = pending.filter((p) => !pics.includes(p)); uploads = uploads.filter((u) => !ups.includes(u));
+  for (const [box, x] of besides) { x.pics = x.pics.filter((p) => !pics.includes(p)); x.ups = x.ups.filter((u) => !ups.includes(u)); if (!x.pics.length && !x.ups.length) besides.delete(box); }
+  drawAttachments();
+}
 let sentImages = [];  // the thumbnails of the message just sent, for its bubble
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 function drawAttachments() {
@@ -3059,10 +3205,13 @@ function drawUpload(up) {
     up.state === "done" ? sz(up.size) + " ✓" : up.state === "error" ? t("up.failed") : up.state === "waiting" ? t("up.waiting")
       : (up.size ? Math.floor((up.sent / up.size) * 100) : 0) + "% · " + sz(up.size);
 }
-function dropUpload(up) {
-  const live = up.state === "sending" || up.state === "waiting";
+function cancelUp(up) {
+  const live = stillGoing(up);
   up.state = "cancelled";
   if (live) invoke("control", { msg: { t: "file_cancel", id: up.id } }).catch(() => {});
+}
+function dropUpload(up) {
+  cancelUp(up);
   uploads = uploads.filter((u) => u !== up);
   if (up.panel) up.node?.remove(); else drawAttachments();
   uploadsSettled();
@@ -3077,7 +3226,7 @@ function retryUpload(up) {
 // A failed file holds the message back, so it never leaves without a file it was to name.
 function uploadsSettled() {
   if (!sendWhenDone) return;
-  const mine = uploads.filter((u) => !u.panel);
+  const mine = sendWhenDone.box === boxNow() ? uploads.filter((u) => !u.panel) : sendWhenDone.files;
   if (mine.some((u) => u.state === "waiting" || u.state === "sending")) return;
   const w = sendWhenDone; sendWhenDone = null;
   if (mine.some((u) => u.state === "error")) { add(el("div", "note err", escHtml(t("up.sendHeld")))); return; }
@@ -3088,7 +3237,7 @@ function uploadsSettled() {
  * whom, the pictures and the files. Whatever is different waits for its writer to press again. */
 function asPressed(w, files) {
   const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
-  return !attaching.size && w.edits === boxEdits && E("input").value.trim() === w.typed && rewindFrom === w.redo
+  return !readingHere() && w.edits === boxEdits && E("input").value.trim() === w.typed && rewindFrom === w.redo
     && w.to === sendTo() && same(w.images, pending) && same(w.files, files);
 }
 /** Who is to answer the next message, and where a new conversation runs (the box says which one). */
@@ -3169,21 +3318,22 @@ async function runUpload(up) {
   } catch (e) {
     if (up.state !== "sending") return;
     up.state = "error"; up.error = serverText(String((e && e.message) || e));
-    add(el("div", "note err", escHtml(up.name + ": " + up.error)));
+    if (up.panel || uploads.includes(up)) add(el("div", "note err", escHtml(up.name + ": " + up.error))); // (in another box it says so there)
   }
   if (up.node) up.node.querySelector(".nm").textContent = up.name;
   drawUpload(up);
   uploadsSettled();
 }
 // `panel`: picked on the Files page, for the container alone (not named in the next message).
-async function uploadPath(path, panel, acct = acctTurn) {
+// `one`: what it is read for (`attach`), whose box may be another than the open one by now.
+async function uploadPath(path, panel, acct = acctTurn, one = { box: draftFor }) {
   if (acct !== acctTurn) return;
   let info;
   try { info = await invoke("file_stat", { path }); if (acct !== acctTurn) return; }
   catch (e) { add(el("div", "note err", escHtml(serverText(String(e))))); return; }
   const up = { id: "f" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), path, name: info.name, size: info.size, sent: 0, state: "waiting", panel: !!panel };
-  uploads.push(up);
-  if (panel) drawPanel(); else drawAttachments();
+  if (panel) { uploads.push(up); drawPanel(); } else putBeside(one.box, { pics: [], ups: [up] });
+  if (up.state === "cancelled") return; // (its conversation is gone)
   upChain = upChain.then(() => runUpload(up));
 }
 // ---- files out of the cloud container ---------------------------------------------
@@ -3285,26 +3435,35 @@ function drawDownloads() { document.querySelectorAll("button.dl[data-dl]").forEa
 // What was picked, dropped or pasted and is still being read (a moment, on this computer): until
 // it is in the list nothing is sent, and no conversation opens by itself and takes it along.
 const attaching = new Set();
+// It belongs to the box that is open now, and goes there also when another is open by the end of it.
 async function attach(work) {
-  const one = {}; attaching.add(one);
-  try { await work(); } catch {} finally { attaching.delete(one); }
+  const one = { box: draftFor ?? draftKey(current), cloud: convCloud() }; attaching.add(one);
+  try { await work(one); } catch {} finally { attaching.delete(one); }
 }
 let picking = 0; // the window for picking files is open
-function takePaths(paths, acct) { return attach(async () => { for (const p of paths) await takePath(p, acct); }); }
+const readingHere = () => [...attaching].some((one) => one.box === draftFor);
+function takePaths(paths, acct) { return attach(async (one) => { for (const p of paths) await takePath(p, acct, one); }); }
 const PICTURES_MAX = 6;
-function addPicture(p) {
-  if (pending.length >= PICTURES_MAX) { add(el("div", "note err", escHtml(t("attach.tooMany", { n: PICTURES_MAX })))); return; }
-  pending.push(p); drawAttachments();
+function addPicture(p, box = draftFor) {
+  if ((box === draftFor ? pending : besides.get(box)?.pics || []).length >= PICTURES_MAX) { add(el("div", "note err", escHtml(t("attach.tooMany", { n: PICTURES_MAX })))); return; }
+  putBeside(box, { pics: [p], ups: [] });
 }
+/** The same of a box that need not be open: a picture or file there, or one that is being read for it. */
+const besideWaits = (box) => box === draftFor ? readingHere() || withFiles() : besides.has(box) || [...attaching].some((one) => one.box === box);
 /** Whether something is in the box beside its words, or on its way in or out. */
-const boxInUse = () => !!sendWhenDone || sending.size > 0 || attaching.size > 0 || picking > 0 || withFiles();
-async function takePath(p, acct = acctTurn) {
+const boxInUse = () => !!sendWhenDone || sending.size > 0 || readingHere() || picking > 0 || withFiles();
+async function takePath(p, acct = acctTurn, one = { box: draftFor, cloud: convCloud() }) {
   if (acct !== acctTurn) return;
-  if (/\.(png|jpe?g|gif|webp)$/i.test(p) && (pending.length < PICTURES_MAX || !convCloud())) {
-    try { const a = await invoke("read_attachment", { path: p }); if (acct !== acctTurn) return; addPicture({ ...a, url: "data:" + a.media_type + ";base64," + a.data }); return; }
-    catch (err) { if (acct !== acctTurn) return; if (!convCloud()) { add(el("div", "note err", escHtml(t("attach.tooBig")))); return; } }
+  if (/\.(png|jpe?g|gif|webp)$/i.test(p)) { // (one too many is said, never sent as a file instead)
+    try { const a = await invoke("read_attachment", { path: p }); if (acct !== acctTurn) return; addPicture({ ...a, url: "data:" + a.media_type + ";base64," + a.data }, one.box); return; }
+    catch (err) {
+      if (acct !== acctTurn) return;
+      if (!one.cloud) { add(el("div", "note err", escHtml(t("attach.tooBig")))); return; }
+      if (/larger than/.test(String(err))) add(el("div", "note", escHtml(t("attach.asFile"))));
+    }
   }
-  if (convCloud()) return uploadPath(p, false, acct);
+  if (one.cloud) return uploadPath(p, false, acct, one);
+  if (one.box !== draftFor) { add(el("div", "note err", escHtml(t("attach.movedOn")))); return; } // (named in its words, which are put away)
   const talking = newWithoutFolder(), had = await workRoot();
   if (had === null || acct !== acctTurn) return; // another conversation is open now
   if (!had && !talking) { noFolderNote(); return; }
@@ -3317,11 +3476,11 @@ function addImageFile(file) {
   if (!IMAGE_TYPES.includes(file.type)) return;
   if (file.size > 5 * 1024 * 1024) { add(el("div", "note err", escHtml(t("attach.tooBig")))); return; }
   const r = new FileReader(), acct = acctTurn;
-  attach(() => new Promise((ok) => {
+  attach((one) => new Promise((ok) => {
     r.onload = () => {
       if (acct !== acctTurn) return;
       const url = String(r.result);
-      addPicture({ media_type: file.type, data: url.slice(url.indexOf(",") + 1), url });
+      addPicture({ media_type: file.type, data: url.slice(url.indexOf(",") + 1), url }, one.box);
     };
     r.onerror = () => { if (acct === acctTurn) add(el("div", "note err", escHtml(t("attach.unread")))); };
     r.onloadend = ok; r.readAsDataURL(file);
@@ -3335,14 +3494,32 @@ const composer = document.querySelector(".composer");
 composer.addEventListener("dragover", (ev) => { ev.preventDefault(); composer.classList.add("drop"); });
 composer.addEventListener("dragleave", () => composer.classList.remove("drop"));
 composer.addEventListener("drop", (ev) => { ev.preventDefault(); composer.classList.remove("drop"); [...(ev.dataTransfer?.files || [])].forEach(addImageFile); });
+/** What is picked in a window belongs to the box it was opened from: with another conversation or
+ * account open by then it goes into neither. */
+function pickedFor(box) {
+  if (box === boxNow()) return true;
+  add(el("div", "note err", escHtml(t("attach.movedOn")))); return false;
+}
+let pickBox = null, pickOpen = false; // the page's own window for pictures: the box it is for, and whether it is open
+function pickClosed() { if (pickOpen) { pickOpen = false; picking--; } }
 E("attachbtn").addEventListener("click", async () => {
-  if (!convCloud()) { E("attachfile").click(); return; }
-  const acct = acctTurn;
+  const box = boxNow(), acct = acctTurn;
+  if (!convCloud()) {
+    pickClosed(); pickBox = box; pickOpen = true; picking++;
+    E("attachfile").click(); return;
+  }
   picking++;
   let paths; try { paths = await invoke("pick_files"); } finally { picking--; }
-  await takePaths(paths, acct);
+  if (paths.length && pickedFor(box)) await takePaths(paths, acct);
 });
-E("attachfile").addEventListener("change", () => { [...E("attachfile").files].forEach(addImageFile); E("attachfile").value = ""; });
+E("attachfile").addEventListener("change", () => {
+  const files = [...E("attachfile").files]; E("attachfile").value = "";
+  if (files.length && pickedFor(pickBox)) files.forEach(addImageFile);
+  pickClosed(); // (after they are being read: nothing opens in between)
+});
+E("attachfile").addEventListener("cancel", pickClosed);
+// An older web view does not say that it was closed with nothing picked; the window has the focus again.
+window.addEventListener("focus", () => { if (pickOpen) setTimeout(pickClosed, 1000); });
 
 // ---- the composer's popup: / commands, @ files -------------------------------------
 const SLASH = [["/compact", "slash.compact"], ["/handoff", "slash.handoff"], ["/clear", "slash.clear"], ["/new", "slash.clear"], ["/cost", "slash.cost"], ["/context", "slash.context"], ["/plan", "slash.plan"],
@@ -3518,39 +3695,64 @@ let rewindSent = false; // the conversation being created is a rewind: its start
 // version stored what is kept by itself, under KEPT_KEY.)
 // Each text has a number while the app runs, from box to box, into one and beside it: what is
 // stored is told by that, and not by its words, which may be another one's as well.
+// The pictures of what is kept are stored apart (PICS_KEY), only in the room the words leave. What
+// has some says so with its words: `pics`, the number they are stored under and nothing else ever
+// was, and `n`, how many there were. So they never come to another text, and a restart knows how
+// many are gone. Both are left out when the words have no room otherwise.
 const DRAFTS_KEY = "c2ly-drafts", KEPT_KEY = "c2ly-unsent";
 let drafts = {}; try { drafts = JSON.parse(localStorage.getItem(DRAFTS_KEY) || "{}") || {}; } catch {}
-const packKept = (k) => k.reduce((all, x) => { (all[x.box] ||= []).push(x.rewind ? { text: x.text, rewind: x.rewind } : x.text); return all; }, {});
-const unpackKept = (all) => Object.entries(all || {}).flatMap(([box, l]) => l.map((x) => (typeof x === "string" ? { box, text: x, rewind: null } : { box, ...x })));
+const packKept = (k, pics = true) => k.reduce((all, x) => { (all[x.box] ||= []).push(x.rewind || (pics && x.pics) ? { text: x.text, ...(x.rewind && { rewind: x.rewind }), ...(pics && x.pics && { pics: x.pics, n: x.n }) } : x.text); return all; }, {});
+const unpackKept = (all) => Object.entries(all || {}).flatMap(([box, l]) => l.map((x) => (typeof x === "string" ? { box, text: x, rewind: null } : { box, rewind: null, ...x })));
 let kept = unpackKept(drafts["~"]); delete drafts["~"];
 const keptApart = []; // (those that were stored in the one piece already, before the other went, are there once)
 try { const had = kept.map((x) => x.box + "\n" + x.text); for (const x of JSON.parse(localStorage.getItem(KEPT_KEY) || "[]") || []) { const i = had.indexOf(x.box + "\n" + x.text); if (i < 0) keptApart.push(x); else had.splice(i, 1); } } catch {}
 kept.push(...keptApart);
-let textNo = 0;
+let textNo = 0, picsNo = Math.max(0, ...kept.map((x) => x.pics || 0));
 const draftNo = {}; // the number of the draft in each box
 /** All there is to store, by its number. */
 function textsNow() {
   const all = new Map();
   for (const box of Object.keys(draftNo)) if (!(box in drafts)) delete draftNo[box];
   for (const [box, text] of Object.entries(drafts)) all.set((draftNo[box] ||= ++textNo), { box, text });
-  for (const x of kept) all.set((x.no ||= ++textNo), { box: x.box, text: x.text, rewind: x.rewind || null, beside: true });
+  for (const x of kept) {
+    if (!x.pics && (x.images || x.lost)) { x.pics = picsNo = Math.max(Date.now(), picsNo + 1); x.n = (x.images || []).length + (x.lost || 0); }
+    all.set((x.no ||= ++textNo), { box: x.box, text: x.text, rewind: x.rewind || null, ...(x.pics && { pics: x.pics, n: x.n }), beside: true });
+  }
   return all;
 }
 let onDisk = textsNow(); // as they are stored
+const PICS_KEY = "c2ly-unsent-pics", KEPT_PICS_ROOM = 1500000; // characters, all of them together
+let picsSaid = true; // whether `pics` is stored with the words
+let picsOn = "[]", picsFull = ""; // which are stored ([[pics, index…]…], the newest first); what had no room
+{
+  let all = {}; try { all = JSON.parse(localStorage.getItem(PICS_KEY) || "{}") || {}; } catch {}
+  picsOn = JSON.stringify(Object.entries(all).map(([no, l]) => [+no, ...l.keys()]).sort((a, b) => b[0] - a[0]));
+  for (const x of kept) {
+    if (x.pics in all) x.images = all[x.pics];
+    if (x.pics) x.lost = x.n - (x.images || []).length;
+    for (const p of x.images || []) p.url = "data:" + p.media_type + ";base64," + p.data;
+  }
+}
 const draftEdits = {}; // what `boxEdits` was when each was last written in
 let draftFor = null; // (none has been opened yet)
+savePics(); // (those of a text that went when the app was closed go too)
 function keepDraft() {
   const v = E("input").value;
   if (draftFor === null) { if (!v.trim()) return; draftFor = draftKey(current); }
   if (v.trim() && !goneBoxes.has(draftFor)) drafts[draftFor] = v; else delete drafts[draftFor];
   saveDrafts();
 }
-function packed(all) {
-  const d = {}, k = []; for (const x of all.values()) if (x.beside) k.push(x); else d[x.box] = x.text;
-  return JSON.stringify(k.length ? { ...d, "~": packKept(k) } : d);
+function packed(all, pics = true) {
+  const d = {}, k = []; for (const x of all.values()) if (!x.beside) d[x.box] = x.text; else if (x.text || pics) k.push(x);
+  return JSON.stringify(k.length ? { ...d, "~": packKept(k, pics) } : d);
 }
 function putBoxes(all) {
-  const what = packed(all), put = () => { try { localStorage.setItem(DRAFTS_KEY, what); return true; } catch { return false; } };
+  const write = (pics) => { try { localStorage.setItem(DRAFTS_KEY, packed(all, pics)); picsSaid = pics; return true; } catch { return false; } };
+  const put = () => {
+    if (write(true)) return true;
+    if (picsOn !== "[]") { localStorage.removeItem(PICS_KEY); picsOn = "[]"; if (write(true)) return true; } // words before pictures
+    return write(false);
+  };
   let ok = put();
   const apart = localStorage.getItem(KEPT_KEY);
   if (apart !== null) {
@@ -3574,9 +3776,42 @@ function storeDrafts() {
     return set;
   };
   putBoxes(mixed(done)); // what is gone makes room
-  const each = [...now.keys()].filter((no) => !same(now.get(no), was().get(no))).map(withIt).map((set) => [packed(mixed(set)).length, set]).sort((a, b) => a[0] - b[0]);
+  const each = [...now.keys()].filter((no) => !same(now.get(no), was().get(no))).map(withIt).map((set) => [packed(mixed(set), false).length, set]).sort((a, b) => a[0] - b[0]);
   for (const [, set] of each) { const all = new Set([...done, ...set]); if (all.size > done.size && putBoxes(mixed(all))) done = all; }
   return false;
+}
+/** Stores the pictures there is room for, the newest first: what has just come back is wanted most.
+ *  The others are here only until the app is closed (`unsaved`: how many of each). */
+function savePics() {
+  let room = KEPT_PICS_ROOM;
+  const want = kept.filter((x) => x.images && picsSaid && onDisk.get(x.no)?.pics === x.pics).sort((a, b) => b.pics - a.pics)
+    .map((x) => [x, x.images.filter((p) => p.data.length <= room && ((room -= p.data.length), true))]).filter(([, l]) => l.length);
+  const names = (some) => JSON.stringify(some.map(([x, l]) => [x.pics, ...l.map((p) => x.images.indexOf(p))]));
+  const put = (some) => {
+    try {
+      if (some.length) localStorage.setItem(PICS_KEY, JSON.stringify(Object.fromEntries(some.map(([x, l]) => [x.pics, l.map(({ media_type, data }) => ({ media_type, data }))]))));
+      else localStorage.removeItem(PICS_KEY);
+    } catch { return false; }
+    picsOn = names(some); return true;
+  };
+  // (Not tried again at every letter written: only when there is less of the words, or another picture.)
+  const words = (localStorage.getItem(DRAFTS_KEY) || "").length, full = JSON.parse(picsFull || "[]");
+  if (names(want) !== picsOn && !(full[0] === names(want) && full[1] === picsOn && full[2] <= words)) {
+    picsFull = "";
+    if (!put(want)) {
+      put([]);
+      const some = []; // (each by itself: a large one leaves its room to the next)
+      for (const [x, l] of want) { const at = some.push([x, []]) - 1; for (const p of l) { some[at][1].push(p); if (!put(some)) some[at][1].pop(); } if (!some[at][1].length) some.pop(); }
+      picsFull = JSON.stringify([names(want), picsOn, words]);
+    }
+  }
+  const on = new Map(JSON.parse(picsOn).map(([no, ...l]) => [no, l.length])); let other = false, elsewhere = 0;
+  for (const x of kept) if (x.images) {
+    const out = x.images.length - (on.get(x.pics) || 0), was = x.unsaved || 0; if (out === was) continue;
+    x.unsaved = out; other = true; if (out > was && x.box !== draftFor) elsewhere += out - was;
+  }
+  if (other) drawKept(); // (it says so of the box that is open)
+  if (elsewhere) add(el("div", "note err kept", escHtml(t("kept.picsNow", { n: elsewhere }))));
 }
 /** Whether the words of that one are stored: as what it is, or still where it was. */
 const isStored = (no, x) => onDisk.get(no)?.text === x.text;
@@ -3585,6 +3820,7 @@ let draftsWait = 0, draftsTold = false, keptTold = false;
 function saveDrafts() {
   clearTimeout(draftsWait); draftsWait = 0;
   if (!storeDrafts()) draftsWait = setTimeout(saveDrafts, 10000);
+  savePics();
   owedDone();
   const lost = [...textsNow()].filter(([no, x]) => !isStored(no, x)), draft = lost.some(([, x]) => !x.beside), beside = lost.some(([, x]) => x.beside);
   if (draft && !draftsTold) add(el("div", "note err kept", escHtml(t("kept.draftOnlyNow"))));
@@ -3634,13 +3870,15 @@ function moveDraft(from, to, newer = false) {
   if (draftFor === from) draftFor = to;
   kept = [...kept.map((x) => (x.box === from ? { ...x, box: to } : x)), ...beside.map(([text, no]) => ({ box: to, text, rewind: null, no }))];
   drawKept(); saveDrafts();
+  besideMoved(from, to);
   if (takes && draft) intoBox(draft, null, false);
 }
 function switchDraft(id) {
   boxTurn++;
   if (typeof histLeave === "function") histLeave(); // what is being written, not what was looked at
   keepDraft();
-  draftFor = draftKey(id);
+  const was = draftFor;
+  draftFor = draftKey(id); besideSwitch(was);
   const i = E("input"); i.value = drafts[draftFor] || ""; i.style.height = "auto";
   if (i.value) i.style.height = Math.min(i.scrollHeight, 240) + "px";
   drawKept();
@@ -3654,6 +3892,7 @@ function convsGone(ids, who = connKey()) {
     const box = boxOf(id, who); goneBoxes.add(box);
     // What is on its way there goes no more, and does not come back.
     for (const all of [unacked, sentLog]) for (const [no, u] of all) if (u.box === box) { u.back = "gone"; if (unacked.delete(no)) notWaited(no); }
+    if (box !== draftFor && besides.has(box)) { besides.get(box).ups.forEach(cancelUp); besides.delete(box); }
     if (box !== draftFor) { delete drafts[box]; delete draftNo[box]; delete draftEdits[box]; } // (else as it is left: keepDraft)
   }
   saveKept(kept.filter((x) => !goneBoxes.has(x.box)));
@@ -3686,7 +3925,8 @@ function resendUnacked() {
 function tooLate() {
   const now = Date.now();
   for (const [id, u] of unacked) {
-    if (now - u.at >= UNACKED_GIVE_UP_MS) giveBack(id);
+    // (`first`: a task's message, sent again under its id. The server knows that only for so long.)
+    if (now - u.at >= UNACKED_GIVE_UP_MS || (u.first && Math.abs(now - u.first) >= SCHED_SAME_MS)) giveBack(id);
   }
 }
 setInterval(tooLate, 5000);
@@ -3731,45 +3971,56 @@ if (!prefs.byOwner) {
 }
 function saveKept(all) { kept = all; drawKept(); saveDrafts(); return kept.every((x) => isStored(x.no, x)); }
 /** Whether its words are stored, as this or still as the draft they were (`from`: it was the draft
- *  of that box until now, and is it no more). */
-function keepUnsent(box, text, rewind, from = null) {
+ *  of that box until now, and is it no more). `images` stay with it, `lost` more are gone. */
+function keepUnsent(box, text, rewind, from = null, images = [], lost = 0) {
   if (goneBoxes.has(box)) return true;
-  const x = { box, text, rewind: rewind ? { session: rewind.session, at: rewind.at, since: rewind.since } : null };
+  const x = { box, text, rewind: rewind ? { session: rewind.session, at: rewind.at, since: rewind.since } : null, ...(images.length && { images }), ...(lost && { lost }) };
   if (from !== null && drafts[from]) { textsNow(); x.no = draftNo[from]; delete drafts[from]; delete draftNo[from]; }
   return saveKept([...kept, x]);
+}
+/** Its words, and what there is of its pictures. */
+function keptText(x, words = x.text) {
+  const n = (x.images || []).length;
+  return [words, n && t("kept.pics", { n }), x.unsaved && t("kept.picsNow", { n: x.unsaved }), x.lost && t("kept.picsLost", { n: x.lost })].filter(Boolean).join(" · ");
 }
 function drawKept() {
   document.querySelector("#keptbar")?.remove();
   const mine = kept.filter((x) => x.box === draftFor); if (!mine.length) return;
   const x = mine[0], bar = el("div", "rewind", "<span></span>"); bar.id = "keptbar";
-  bar.querySelector("span").textContent = t(x.rewind ? "kept.rewrite" : "kept.message", { n: mine.length, text: x.text.length > 60 ? x.text.slice(0, 60) + "…" : x.text });
+  bar.querySelector("span").textContent = t(x.rewind ? "kept.rewrite" : "kept.message", { n: mine.length, text: keptText(x, x.text.length > 60 ? x.text.slice(0, 60) + "…" : x.text) });
   const button = (k, f) => { const b = el("button", ""); b.type = "button"; b.textContent = t(k); b.addEventListener("click", f); bar.appendChild(b); };
-  button(x.rewind ? "kept.goOn" : "kept.toBox", () => {
-    if (x.box !== draftFor || !boxFree()) { tell(t("kept.full")); return; } // what is being written stays
-    kept = kept.filter((y) => y !== x); draftNo[draftFor] = x.no; intoBox(x.text, x.rewind, true); drawKept(); // (stored once, as the draft it is now)
+  if (x.text || x.images) button(x.rewind ? "kept.goOn" : "kept.toBox", () => {
+    if (x.box !== draftFor || !boxFree() || (x.images && withFiles())) { tell(t("kept.full")); return; } // what is being written stays
+    kept = kept.filter((y) => y !== x); draftNo[draftFor] = x.no; intoBox(x.text, x.rewind, true, x.images); drawKept(); // (stored once, as the draft it is now)
+    if (x.lost) add(el("div", "note err kept", escHtml(t("kept.picsLost", { n: x.lost })))); // the bar that said so is gone
   });
-  button("kept.drop", async () => { if (await askConfirm(t("kept.dropAsk", { text: x.text }), t("kept.drop"), true)) saveKept(kept.filter((y) => y !== x)); });
+  button("kept.drop", async () => { if (await askConfirm(t("kept.dropAsk", { text: keptText(x) }), t("kept.drop"), true)) saveKept(kept.filter((y) => y !== x)); });
   E("rewind").after(bar);
 }
 // (A send that waits for its files is to take along what was there when it was pressed.)
 const boxFree = () => !E("input").value.trim() && !rewindFrom && !sendWhenDone;
 /** Words into the open box, to be looked at and sent again: as what they were. */
-function intoBox(text, rewind, focus) {
+function intoBox(text, rewind, focus, images = []) {
   boxEdited();
+  if (images.length) { pending = pending.concat(images); drawAttachments(); }
   if (rewind) startRewind(rewind.session, rewind.at, text, rewind.since, focus, true);
   else { const i = E("input"); i.value = text; i.style.height = "auto"; i.style.height = Math.min(i.scrollHeight, 240) + "px"; if (focus) i.focus(); }
   keepDraft();
 }
-// What was sent, by id ({typed, box, conn, rewind}): an answer that comes later is for that one,
+// What was sent, by id ({typed, box, conn, rewind, images}): an answer that comes later is for that one,
 // whatever was sent since. `box` becomes the new conversation's once it is known.
 const sentLog = new Map();
 let lastHere = null; // the last of them
 function noteSent(id, u) {
   sentLog.set(id, u); lastHere = u;
+  // Pictures are large. A message may still be refused after it was accepted (its conversation could
+  // not be started): the last few keep theirs, and of the others it is only known how many there were.
+  let n = 0;
+  for (const [k, x] of [...sentLog].reverse()) if (x.images && x.images.length && !unacked.has(k) && ++n > 5) { x.lost = x.images.length; delete x.images; }
   if (sentLog.size > 200) for (const k of sentLog.keys()) if (k !== id && !unacked.has(k)) { sentLog.delete(k); break; }
 }
 /** Pictures or files are beside the box: old words put there would go along with them. */
-const withFiles = () => pending.length > 0 || attaching.size > 0 || uploads.some((u) => !u.panel);
+const withFiles = () => pending.length > 0 || readingHere() || uploads.some((u) => !u.panel);
 /** Whether the box still holds this message as it was sent: not the same words written again. */
 const inBox = (id, u) => !!u && sending.has(id) && u.edits === boxEdits && !sendWhenDone && !rewindFrom && E("input").value.trim() === u.typed;
 /** It was not sent: its words go back to where they were written, whichever conversation or
@@ -3780,11 +4031,14 @@ function backToBox(id, u, why = "") {
   const say = (k) => { if (mine) add(el("div", "note err kept", escHtml((why ? why + " " : "") + t(k)))); };
   if (u.back || goneBoxes.has(u.box)) return; // once
   u.back = "kept";
-  if (!u.typed) { say("chat.notSentBare"); return; }
+  if (schedIds.has(id)) return; // a task keeps its own words, and is owed (scheduleNot)
+  const pics = u.images || [];
+  if (!u.typed && !pics.length && !u.lost) { say("chat.notSentBare"); return; }
   // (Not into the box while a new conversation is about to open in its place.)
   // (The box may still hold them, when the answer is quicker than the end of the sending.)
-  if (mine && u.box === draftFor && !newFor && ((boxFree() && !withFiles()) || inBox(id, u))) { u.back = "box"; intoBox(u.typed, u.rewind, false); say("chat.notSentBox"); return; }
-  keepUnsent(u.box, u.typed, u.rewind);
+  // (Pictures in the box are nowhere else: with them it is kept beside it, where they are stored.)
+  if (mine && !pics.length && !u.lost && u.box === draftFor && !newFor && ((boxFree() && !withFiles()) || inBox(id, u))) { u.back = "box"; intoBox(u.typed, u.rewind, false); say("chat.notSentBox"); return; }
+  keepUnsent(u.box, u.typed, u.rewind, null, pics, u.lost);
   say(u.box === draftFor ? "chat.notSentKept" : "chat.notSentThere");
 }
 /** It did not leave this computer (`from`: the box it was in; why, is said apart). Still in its box
@@ -3793,10 +4047,14 @@ function notGone(id, from) {
   const u = sentLog.get(id); unacked.delete(id);
   if (!u || u.back) return;
   u.back = "box";
+  if (schedIds.has(id)) return; // runSchedule takes its words away again
   if (u.box === draftFor && inBox(id, u)) { if (u.rewind) startRewind(u.rewind.session, u.rewind.at, u.typed, u.rewind.since, false, true); return; }
   const there = from !== draftFor && draftIs(from, u); // left with it still in there
-  if (there && !u.rewind) return;
-  if (u.typed) keepUnsent(u.box, u.typed, u.rewind, there ? from : null);
+  // Its box is left: its pictures go with it, not to what is written now.
+  const pics = u.box === draftFor ? [] : u.images || [];
+  if (there && !u.rewind && !pics.length) return;
+  if (pics.length) besideGone(pics);
+  if (u.typed || pics.length) keepUnsent(u.box, u.typed, u.rewind, there ? from : null, pics);
 }
 /** Whether that draft is this message as it was sent, and was not written again since. */
 const draftIs = (box, u) => (draftEdits[box] || 0) <= u.edits && (drafts[box] || "").trim() === u.typed;
@@ -3805,17 +4063,20 @@ function refusedMsg(id) {
   const u = sentLog.get(id) || unacked.get(id);
   unacked.delete(id); notWaited(id);
   if (u) backToBox(id, u);
+  scheduleNot(id, "refused");
 }
 /** An error in the conversation that is open. After a turn that failed, the last message written
  * here may be put into the box again: that one, and nothing is sent without its writer. */
 function errorNote(text, live) {
-  const n = add(el("div", "note err", escHtml(serverText(text)))), u = lastHere;
-  if (!live || renderAt || !u || u.back || !u.typed || u.box !== draftFor || u.conn !== connKey() || /^Your message was not sent/.test(text)) return;
+  // (What was picked and is not had, but it answers: nothing failed, and nothing is to be sent again.)
+  const answers = /; (?:it answers with \S+|it has not said which one it answers with)$/.test(text);
+  const n = add(el("div", answers ? "note" : "note err", escHtml(serverText(text)))), u = lastHere;
+  if (answers || !live || renderAt || !u || u.back || !u.typed || u.box !== draftFor || u.conn !== connKey() || /^Your message was not sent/.test(text)) return;
   const b = el("button", "ghost small retry", ""); b.type = "button"; b.textContent = t("msg.again");
   b.addEventListener("click", () => {
     if (u.back) { b.remove(); return; } // it has come back by itself
-    if (u.box !== draftFor || !boxFree()) { tell(t("kept.full")); return; }
-    b.remove(); intoBox(u.typed, null, true);
+    if (u.box !== draftFor || !boxFree() || (u.images?.length && withFiles())) { tell(t("kept.full")); return; }
+    b.remove(); intoBox(u.typed, null, true, u.images);
   });
   n.appendChild(b);
 }
@@ -3825,6 +4086,7 @@ function giveBack(id, why = "") {
   unacked.delete(id); notWaited(id);
   if (u.heard) return; // it has come: only its conversation was not heard of
   backToBox(id, sentLog.get(id) || u, why);
+  if (why) scheduleNot(id, "locked"); // (refused at the door; without a word it is not known, and asked again)
 }
 /** Whose box it is: the account, and the conversation or the new one that is being written. */
 let boxTurn = 0; // up by one with every change of conversation
@@ -3834,19 +4096,24 @@ let acctTurn = 0;
 /** Another account comes into use: what the former one had under way or had chosen ends here. */
 function accountLeft() {
   acctTurn++; boxTurn++;
-  for (const u of uploads) u.state = "cancelled";
-  uploads = []; pending = []; pendingFolder = null; sendWhenDone = null; handoff = null; attaching.clear();
+  for (const u of [uploads, ...[...besides.values()].map((x) => x.ups)].flat()) u.state = "cancelled";
+  besides.clear(); uploads = []; pending = []; pendingFolder = null; sendWhenDone = null; handoff = null; attaching.clear();
   for (const k of Object.keys(downloads)) delete downloads[k];
   cloudFiles = null;
   if (reportDlg) { reportDlg.remove(); reportDlg = null; }
   // A copy of the one's conversations or files that is being made, or put back, is not the other's.
-  Object.assign(lb, { busy: false, restoring: false, error: "" });
+  backupOver("");
+  if (lb.restoring || lb.asked) restoreOver(t("lb.rleft")); else lb.said = null;
   if (imWait) imWait.reject(new Error("another account is in use now")); imWait = null; Object.assign(im, { busy: false, note: "" });
-  if (ex.busy) invoke("download_end", { id: ex.id, ok: false }).catch(() => {}); Object.assign(ex, { busy: false, error: "", path: "", id: "" });
+  if (ex.busy) mineExportFailed(""); Object.assign(ex, { error: "", path: "", old: false });
+  waitsOver("");
+  // Nor are the one's settings the other's: each is asked for again when it is looked at. (They
+  // stayed, so that the one's instructions could be read, and saved, under the other's name.)
+  instText = instDraft = memState = ccValues = plugins = cloud = shop = account = companions = null; ccTyped = {}; plugQ = ""; cancels.clear(); askedModelNames = false;
+  settingsError = instNotice = acctNotice = cloudCode = "";
   if (typeof cloudForget === "function") cloudForget();
   // What was sent waits under its employee's name; nothing on the next one's page is taken for it.
   wantNew = false; newFor = null; echoText = null; rewindSent = false; sentImages = []; lastHere = null;
-  if (refining) refineBusy(false);
   refineUndo = null; E("refineundo").hidden = true;
   if (typeof shellForget === "function") shellForget();
   drawAttachments();
@@ -3860,7 +4127,7 @@ function openMade(session) {
   const s = sentLog.get(newFor), own = sending.has(newFor), still = inBox(newFor, s), text = E("input").value.trim();
   if (s) { s.box = boxOf(session, s.conn); s.rewind = null; }
   folderCreated(session);
-  const busy = (text && !still) || attaching.size || picking || rewindFrom || [...sending.keys()].some((x) => x !== newFor)
+  const busy = (text && !still) || readingHere() || picking || rewindFrom || [...sending.keys()].some((x) => x !== newFor)
     || uploads.some((u) => !u.panel) || pending.some((p) => !(own && s && (s.images || []).includes(p)));
   if (current && busy) {
     notWaited(newFor); wantNew = false; newFor = null;
@@ -3872,6 +4139,7 @@ function openMade(session) {
   if (still) { E("input").value = ""; pendingFolder = null; }
   planBy[draftKey(session)] = planBy[draftKey("")]; planBy[draftKey("")] = false; current = session; wantNew = false; newFor = null; resetChat(null); tabsAdd(session);
   // What is in the box, and is typed from now on, belongs to the new conversation.
+  for (const one of attaching) if (one.box === draftFor) one.box = draftKey(session); // (also what is being read for it)
   textsNow(); { const no = draftNo[draftFor]; delete drafts[draftFor]; delete draftNo[draftFor]; draftFor = draftKey(session); if (!drafts[draftFor]) draftNo[draftFor] = no; } keepDraft(); drawKept();
   // The first message shows at once; Claude's process (and the device's MCP servers)
   // can take a while to start, so a note says so until the first event arrives.
@@ -3882,20 +4150,20 @@ function openMade(session) {
 }
 const boxNow = () => String(boxTurn);
 const sending = new Map(); // the messages on their way out of the box: id → what it held, and whose draft it was
-async function sendMsg() {
+async function sendMsg(ev, id = messageId()) {
   // Pressed again while the same words are still on their way out: once is enough.
   const held = boxNow() + "\n" + boxEdits; if ([...sending.values()].some((s) => s.held === held)) return;
-  const id = messageId(); sending.set(id, { held, draft: draftFor });
+  sending.set(id, { held, draft: draftFor });
   try {
     return await sendNow(id);
-  } finally { sending.delete(id); const u = sentLog.get(id); if (u) delete u.images; } // (pictures are large)
+  } finally { sending.delete(id); }
 }
 async function sendNow(id) {
   const from = current; // before anything waits: it is this conversation that is written to
   const box = boxNow(), acct = acctTurn, at = sending.get(id), images0 = pending.slice();
   const typed = E("input").value.trim(), edits = boxEdits;
   // Being read: a moment, and it is pressed again with everything in sight.
-  if (attaching.size) { sendWhenDone = null; add(el("div", "note", escHtml(t("up.reading")))); return; }
+  if (readingHere()) { sendWhenDone = null; add(el("div", "note", escHtml(t("up.reading")))); return; }
   // Files still on their way: the message goes by itself once they are there (uploadsSettled).
   if (uploads.some((u) => !u.panel && (u.state === "waiting" || u.state === "sending"))) {
     if (!sendWhenDone) add(el("div", "note", escHtml(t("up.wait"))));
@@ -3911,9 +4179,9 @@ async function sendNow(id) {
     remember(typed);
     if (!(await runBang(typed.slice(1)))) return;
     if (box === boxNow()) clear(); else if ((drafts[at.draft] || "").trim() === typed) delete drafts[at.draft];
-    return;
+    return true; // done, with nothing to send
   }
-  if (!pending.length && !ups.length && handleSlash(typed)) { remember(typed); clear(); return; }
+  if (!pending.length && !ups.length && handleSlash(typed)) { remember(typed); clear(); return true; }
   // Their files are locked: nothing is sent, the words stay in the box, and it is said why.
   if (typeof vaultHolds === "function" && vaultHolds()) return;
   // Another one was opened meanwhile, or another account is in use: the draft stays where it was
@@ -3976,7 +4244,7 @@ async function sendNow(id) {
       if (to) { replyTo = null; drawAgentChip(); }
       const msg = { t: "chat_send", session: current, text, model: other ? agentPick("model", other) : prefs.model || null, effort: other ? agentPick("effort", other) : prefs.effort || null, images, folder, plan: planOn(), place: !current && cloudOn() ? (newPlace === "cloud" ? "cloud" : "computer") : null, ask: cloudOn() ? !!prefs.askFirst : null, agent: agentNew, id };
       noteSent(id, { typed, box: home(), conn: connKey(), images: images0, edits });
-      unacked.set(id, { msg, typed, at: Date.now(), conn: connKey(), box: home(), begins: !current && known });
+      unacked.set(id, { msg, typed, at: Date.now(), conn: connKey(), box: home(), begins: !current && known, first: schedFirst(id) });
       folderSent(from, folder);
       await invoke("control", { msg }).catch((e) => { folderNotSent(from); notGone(id, at.draft); throw e; });
       if (!current) { newPlace = "computer"; if (typeof newAgent !== "undefined") newAgent = "claude"; } // the next new conversation starts on this computer, with Claude, again
@@ -3992,7 +4260,7 @@ async function sendNow(id) {
       if (!back && boxEdits === edits && E("input").value.trim() === typed) { E("input").value = ""; E("input").style.height = "auto"; }
     }
     if (!back && at.draft !== draftFor && draftIs(at.draft, { typed, edits })) { delete drafts[at.draft]; saveDrafts(); }
-    pending = pending.filter((p) => !images0.includes(p)); uploads = uploads.filter((u) => !ups.includes(u)); drawAttachments(); keepDraft(); drawBang();
+    besideGone(images0, ups); keepDraft(); drawBang();
   } catch (err) { notWaited(id); if (acct === acctTurn) add(el("div", "note err", escHtml(t("chat.notSent", { err: serverText(String(err)) })))); }
 }
 E("send").addEventListener("click", sendMsg);
@@ -4040,16 +4308,52 @@ document.addEventListener("compositionstart", () => { imeOn = true; }, true);
 document.addEventListener("compositionend", () => { imeOn = false; imeEnd = performance.now(); }, true);
 function imeBusy(ev) { return ev.isComposing || imeOn || ev.keyCode === 229 || performance.now() - imeEnd < 80; }
 E("input").addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey && !imeBusy(ev)) { ev.preventDefault(); sendMsg(); } });
+// A stop that did not get through is said, not sent later: by then it could end another turn.
+function stopNotSent(e) { if (!(e && e.refused)) tell(t("chat.stopNotSent", { err: serverText(String(e)) })); }
+// A line that is dead takes what is sent for a while yet, until that is noticed: when it breaks so
+// soon after a stop, nobody knows whether that got through, and what was said of it is taken back.
+const STOP_KNOWN_MS = 60 * 1000;
+// Written down at the press: the line may break before the computer has answered.
+let stopsSent = []; // { session, at, back }
+const stopNew = (s) => Date.now() - s.at < STOP_KNOWN_MS;
+function stopSent(session, back) { const it = { session, at: Date.now(), back }; stopsSent = [...stopsSent.filter(stopNew), it]; return it; }
+/** What became of it is known, or was said. Whether that was still open. */
+function stopKnown(it) { const open = stopsSent.includes(it); stopsSent = stopsSent.filter((s) => s !== it); return open; }
+function stopsCut(why) {
+  const lost = why ? stopsSent.filter(stopNew) : [];
+  stopsSent = [];
+  for (const s of lost) if (s.back) s.back();
+  if (lost.length) tell(t("chat.stopUnsure"));
+}
 /** "Do not go on by itself", in the note that says so: for that turn alone, whatever the
- *  conversation is at when it is pressed (one from before turns had names: "-"). Not reached, it can be pressed again. */
+ *  conversation is at when it is pressed (one from before turns had names: "-"). Only one that got
+ *  through says cancelled; not reached, it can be pressed again. */
 let resumeTurn = "";
+const cancels = new Map(); // "conversation|turn" -> { it, done, back } of one the server has not answered yet
+const CANCEL_WAIT_MS = 20 * 1000;
+/** The server has dealt with the stop of that turn. */
+function onStopped(session, turn) { const c = cancels.get(session + "|" + (turn || "-")); if (c) c.done(); }
+/** The server could not do a stop: what was to be cancelled is not. Whether the error is one's. */
+function stopsRefused(session, text) {
+  if (!/^(the stop could not be |it was stopped, but the stop could not be |a stop names )/.test(text)) return false;
+  for (const [key, c] of [...cancels]) if (key.startsWith(session + "|")) c.back();
+  return true;
+}
 function resumeOff(s, n, turn) {
   const b = el("button", "ghost small retry", ""); b.type = "button"; b.textContent = t("resume.cancel");
   b.addEventListener("click", async () => {
     b.disabled = true;
+    // Cancelled once the server says so, and not when it has only left here; the same answer may
+    // come after a break too, for the app says a stop again until it is heard.
+    const key = s + "|" + (turn || "-"), acct = acctTurn;
+    // (Pressed again since: the button and `key` are the later one's.)
+    const mine = () => cancels.get(key)?.it === it;
+    const back = () => { stopKnown(it); if (mine()) b.disabled = false; };
+    const done = () => { stopKnown(it); cancels.delete(key); b.remove(); n.appendChild(el("span", "", " " + escHtml(t("resume.cancelled")))); };
+    const it = stopSent(s, back); cancels.set(key, { it, done, back });
     try { await invoke("control", { msg: { t: "chat_stop", session: s, turn: turn || "-" } }); }
-    catch (e) { b.disabled = false; if (s === current) errorNote(String(e?.message || e)); return; }
-    b.remove(); n.appendChild(el("span", "", " " + escHtml(t("resume.cancelled"))));
+    catch (e) { const open = stopKnown(it); if (acct !== acctTurn) return; if (mine()) { cancels.delete(key); b.disabled = false; } if (open) stopNotSent(e); return; }
+    setTimeout(() => { if (stopsSent.includes(it)) { back(); tell(t("chat.stopUnsure")); } }, CANCEL_WAIT_MS);
   });
   return b;
 }
@@ -4058,8 +4362,11 @@ function resumeOff(s, n, turn) {
 async function haltTurn(s) {
   // Said over the line there is at this moment, or not at all: what is there later may be another turn.
   // (One the server names is told again once it is reached.)
-  const r = await invoke("stop_here", { session: s, all: false }).catch(() => null);
-  if (r && !r.told && s === current) add(el("div", "note", escHtml(t(r.known ? "stop.here" : "stop.onlyHere"))));
+  const it = stopSent(s), acct = acctTurn;
+  const r = await invoke("stop_here", { session: s, all: false }).catch((e) => { if (stopKnown(it) && acct === acctTurn) stopNotSent(e); return null; });
+  if (!r) return;
+  if (!r.told || r.known) stopKnown(it); // (told, and not known which: the line may yet break under it)
+  if (!r.told && acct === acctTurn && s === current) add(el("div", "note", escHtml(t(r.known ? "stop.here" : "stop.onlyHere"))));
 }
 E("halt").addEventListener("click", () => { if (current) haltTurn(current); });
 // Our own drop-downs: the <select> keeps the value (slash commands and the settings
@@ -4143,8 +4450,14 @@ let lastTitle = "";
 listen("c2ly-chat", (e) => {
   const v = JSON.parse(String(e.payload));
   if (v.t === "transcript") { if (typeof transcriptPart === "function") transcriptPart(v); return; }
-  if (v.t === "event" && v.kind === "error" && typeof transcriptFailed === "function" && fullJob && v.session === fullJob.session && transcriptFailed(v.text)) return;
-  if (v.t === "event" && v.kind === "error" && typeof exportFailed === "function" && exporting && v.session === exporting.session && exportFailed(v.text)) return;
+  if (v.t === "stopped") { onStopped(v.session, v.turn); return; }
+  if (v.t === "event" && /^chat_export_(on|error)$/.test(v.kind)) { if (typeof exportWord === "function") exportWord(v.kind, v.text); return; }
+  // (An error of the conversation is the export's only for a server that does not name it, and
+  // never while something else that was asked there waits for its answer.)
+  if (v.t === "event" && v.kind === "error" && v.session) {
+    const other = stopsRefused(v.session, v.text) || (typeof answerWaits === "function" && answerWaits(v.session));
+    if (!other && typeof exportRefused === "function" && exportRefused(v.session, v.text)) return;
+  }
   // Parts of files and of conversations are the customer's content: handled here, before
   // anything is copied into the log a problem report carries.
   if (v.t === "event" && /^conv_/.test(v.kind)) { if (typeof onConvAnswer === "function") onConvAnswer(v.kind, v.text); return; }
@@ -4170,6 +4483,7 @@ listen("c2ly-chat", (e) => {
     const u = unacked.get(v.text), made = !!v.session && (!u || v.session !== u.msg.session);
     if (u && u.begins && !made) { u.heard = true; return; }
     if (!u || !u.begins) leadAccepted(u);
+    if (u || made) scheduleStarted(v.text);
     unacked.delete(v.text);
     if (made) {
       madeFor.set(v.session, v.text);
@@ -4180,6 +4494,7 @@ listen("c2ly-chat", (e) => {
   }
   // Not taken after all (the reason comes apart): nothing is waited for, nor sent again.
   if (v.kind === "refused") { refusedMsg(v.text); return; }
+  if (v.kind === "error" && scheduleWhy(v)) return;
   if (leadEvent(v)) return;
   if (v.kind === "acct_button") { try { const b = JSON.parse(v.text); if (account) account.ask_button = b.text || ""; } catch {} if (settingsOpen && (currentTab === "account" || currentTab === "subscription")) renderSettings(); return; }
   if (v.kind === "account_ask_ok") { acctAskBusy = false; acctAskNote = t("acct.askSent"); if (settingsOpen) renderSettings(); return; }
@@ -4192,11 +4507,12 @@ listen("c2ly-chat", (e) => {
   if (v.kind === "lbackup_chunk") { onBackupChunk(v.text); return; }
   if (v.kind === "export_chunk") { onExportChunk(v.text); return; }
   if (/^import_(part|done|error)$/.test(v.kind)) { onImportAnswer(v.kind, v.text); return; }
-  if (v.kind === "export_error") { mineExportFailed(v.text); return; }
-  if (v.kind === "lbackup_empty") { backupDone(null, 0); return; }
-  if (v.kind === "lbackup_error") { lb.busy = false; lb.error = serverText(v.text); if (settingsOpen && currentTab === "backup") renderSettings(); return; }
+  if (v.kind === "export_error") { onExportError(v.text); return; }
+  if (v.kind === "lbackup_empty") { backupEmpty(v.text); return; }
+  if (v.kind === "lbackup_error") { backupError(v.text); return; }
   if (v.kind === "lrestore_done") { onRestoreDone(v.text); return; }
-  if (v.kind === "lrestore_error") { lb.restoring = false; lb.error = serverText(v.text); if (settingsOpen && currentTab === "backup") renderSettings(); return; }
+  if (v.kind === "lrestore_error") { onRestoreError(v.text); return; }
+  if (v.kind === "lrestore_state") { onRestoreState(v.text); return; }
   if (v.kind === "limit_resets") { onResets(v.text); return; }
   if (v.kind === "limit_resets_error") { onResets(v.text, true); return; }
   if (v.kind === "shop") { try { shop = JSON.parse(v.text); } catch {} shopBusy = false; if (settingsOpen && currentTab === "account") renderSettings(); return; }
@@ -4224,9 +4540,11 @@ listen("c2ly-chat", (e) => {
       renderAt = 0;
       closeTurn();
       const box = sink; sink = null; turn = keepTurn; autoNext = keepAuto;
+      box.querySelectorAll(".qcard").forEach((c) => { c.dataset.older = "1"; });
       const from = msgs.scrollHeight;
       msgs.prepend(...box.childNodes);
       if (v.more) msgs.prepend(moreButton());
+      olderCards();
       msgs.scrollTop += msgs.scrollHeight - from;
     } else {
       const put = keepCards(v.session);
@@ -4243,7 +4561,7 @@ listen("c2ly-chat", (e) => {
       tickLive();
       put();
       const known = sessions.find((c) => c.id === current); cardsUnsure = known ? null : current;
-      if (known && !known.running) expireCards();
+      if (known && !known.running) expireCards(true);
       if (v.more) msgs.prepend(moreButton());
       if (!thinking && !text) idleNote(v.events);
       placeLive();
@@ -4284,6 +4602,7 @@ listen("c2ly-chat", (e) => {
     notify("question", t("ntf.questionBody", { t: (c && c.title) || lastTitle }));
   }
   if (v.kind === "status") {
+    if (v.text === "idle") stopsSent = stopsSent.filter((s) => s.back || s.session !== v.session);
     const c = sessions.find((s) => s.id === v.session);
     const was = c && c.running;
     if (c) c.running = v.text === "running";
@@ -4307,6 +4626,7 @@ listen("c2ly-chat", (e) => {
   }
   if (v.kind === "error") {
     if (organizeRefused(v)) return;
+    if (v.session && typeof answersRefused === "function") answersRefused(v.session);
     if (v.session && v.session === current) render("error", v.text);
     else if (!v.session && account && account.login_url && /did not accept this code|no sign-in is waiting|sign-in ended without a token|did not show a link|could not read it|sign-in failed|did not finish|does not say it is signed in/.test(v.text)) {
       // The sign-in in the container is over: its link is no good any more. A refused
@@ -4349,7 +4669,31 @@ function openSettings(tab) {
 function closeSettings() { if (typeof vaultAway === "function") vaultAway(); settingsOpen = false; E("settingsview").classList.remove("show"); E("chatview").classList.remove("hide"); drawRail(); }
 E("opensettings").addEventListener("click", () => (settingsOpen ? closeSettings() : openSettings()));
 E("closesettings").addEventListener("click", closeSettings);
-const send = (msg) => invoke("control", { msg }).catch((err) => { settingsError = serverText(String(err)); renderSettings(); });
+const send = (msg) => invoke("control", { msg }).catch((err) => { settingsLetGo(""); settingsError = serverText(String(err)); renderSettings(); });
+/** No word comes any more on what the settings wait for: their buttons can be used again. `why`: said
+ * when something was being changed, for nobody knows here whether it was. A first reading of the
+ * memory files stays marked as asked for, or the page would ask again at every redraw. */
+function settingsLetGo(why) {
+  const saving = acctBusy || acctAskBusy || cloudBusy || shopBusy || ccSaving || instSaving || (plugBusy && plugBusy !== "list") || (memBusy && memBusy !== "get");
+  if (instSaving) instDraft = instDraft ?? instText; // (what they wrote, over the older text that comes back)
+  acctBusy = acctAskBusy = cloudBusy = shopBusy = ccSaving = instSaving = false; plugBusy = "";
+  if (memBusy !== "get") memBusy = "";
+  if (saving && why) { settingsError = why; if (settingsOpen) renderSettingsSoft(); }
+}
+/** The same for all that waits for the server's word and has no clock of its own: the line it was
+ * asked over is gone (`why`), or another account comes into use (none: nothing is said). */
+function waitsOver(why) {
+  if (memBusy === "get") memBusy = ""; // asked for again on the new line
+  settingsLetGo(why); stopsCut(why);
+  if (refining) { refineBusy(false); if (why) refineNote(t("refine.failed", { err: t("line.cut") }), true); }
+  if (typeof exportsOver === "function") exportsOver(why && t("ex.cut"));
+  if (typeof billingCut === "function") billingCut(why);
+  if (typeof cardCut === "function") cardCut(why);
+  if (reportDlg && reportDlg.cut) reportDlg.cut(why); // (gone already for another account)
+  if (imWait && why) imWait.reject(new Error(t("im.noAnswer")));
+  moreAgain();
+  if (!why && typeof agentsForget === "function") agentsForget();
+}
 
 // One row: title, detail, and a control.
 function row(title, detail, control) {
@@ -4742,7 +5086,8 @@ const comboOf = (ev) => {
   return [mod && "Mod", ev.altKey && "Alt", ev.shiftKey && "Shift", (!isMac && ev.metaKey) && "Meta", ev.code].filter(Boolean).join("+");
 };
 const showCombo = (c) => !c ? t("sc.none") : c.split("+").map((k) => k === "Mod" ? (isMac ? "⌘" : "Ctrl") : k === "Alt" ? (isMac ? "⌥" : "Alt")
-  : k === "Shift" ? (isMac ? "⇧" : "Shift") : k.replace(/^Key|^Digit/, "").replace("Comma", ",").replace("Equal", "=").replace("Minus", "-").replace("Slash", "/").replace("Period", ".").replace("Backquote", "`")).join(isMac ? "" : "+");
+  : k === "Shift" ? (isMac ? "⇧" : "Shift") : k.replace(/^Key|^Digit/, "").replace("Comma", ",").replace("Equal", "=").replace("Minus", "-").replace("Slash", "/").replace("Period", ".").replace("Backquote", "`")
+    .replace(/^Arrow(Up|Down|Left|Right)$/, (_, way) => ({ Up: "↑", Down: "↓", Left: "←", Right: "→" })[way])).join(isMac ? "" : "+");
 const keyFor = (a) => prefs.shortcuts.keys[a] ?? KEY_DEFAULTS[a];
 let recording = null;
 function shortcuts(p) {
@@ -4770,35 +5115,203 @@ function showShortcuts() {
   dialog(t("help.title"), body, [[t("dlg.ok"), "primary", true]]);
 }
 // Scheduled tasks: a prompt sent by itself in a new conversation at a time of day, while
-// the app is open. A run waits (up to two hours) until nothing runs and the composer is
-// empty, so it never takes over what the owner is doing; one missed longer is skipped.
+// the app is open. From its time on (or up to two hours after, when the app is opened late)
+// a run is owed, and it is until the server has made its conversation: kept with the task, so
+// also over a restart of either side. `owed` is { who, day, why, err, said, next, n }: the account
+// it was due in (it runs in no other by itself) and the day, what stands in the way, the server's
+// own words, whether they were told, when to try again and how often it was.
+// `run` is the last try { id, conn, at, day, hand, back, again }: `ok` once it has begun, `again`
+// when an earlier one with this id was never heard of, `before` the last one of another account
+// that was not heard of either: it is that one's again if this one does not begin. `seen` is the day its time was last dealt with,
+// `last` the day it last ran, `made` that day when it ran only for one before.
+const SCHED_LATE_MS = 2 * 3600 * 1000;
+const SCHED_SAME_MS = 9 * 60 * 1000; // the server knows an id again for ten minutes
+const schedIds = new Set(); // the messages sent for tasks since the app was opened
+const schedNotes = new Map(); // task → where the settings say how it stands
+let schedSaid = null; // the task just refused: the reason comes right after
 const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const scheduleOff = (sc, d) => sc.days === "weekdays" && (d.getDay() === 0 || d.getDay() === 6);
 function scheduleDue(sc, now) {
   if (!sc.on || !sc.v.trim() || !/^\d{1,2}:\d{2}$/.test(sc.at || "")) return false;
-  if (sc.days === "weekdays" && (now.getDay() === 0 || now.getDay() === 6)) return false;
-  if (sc.last === dayKey(now)) return false;
+  if (scheduleOff(sc, now) || (sc.last === dayKey(now) && sc.made !== sc.last) || sc.seen === dayKey(now)) return false;
   const [h, m] = sc.at.split(":").map(Number);
   const due = new Date(now); due.setHours(h, m, 0, 0);
-  return now >= due && now - due < 2 * 3600 * 1000;
+  return now >= due && now - due < SCHED_LATE_MS;
 }
-function runSchedule(sc) {
-  if (boxInUse()) { add(el("div", "note", escHtml(t("sched.boxInUse")))); return; } // pictures and files would go along
-  sc.last = dayKey(new Date()); savePrefs();
+/** Its next time after now. */
+function scheduleNext(sc, now) {
+  const [h, m] = (sc.at || "").split(":").map(Number);
+  for (let d = 0; d < 4; d++) {
+    const at = new Date(now); at.setDate(at.getDate() + d); at.setHours(h, m, 0, 0);
+    if (at > now && !scheduleOff(sc, at)) return at;
+  }
+  return null;
+}
+/** Its tries, and what each has put aside. */
+function runsOf(sc) { const all = []; for (let r = sc.run; r; r = r.before) all.push(r, r.owed); return all; }
+/** When a task's message went first, also over a restart. */
+function schedFirst(id) { const sc = (prefs.schedules || []).find((x) => x.run && x.run.id === id); return sc ? sc.run.at : undefined; }
+const tasksOut = new Set(); // those on their way out
+const scheduleGoing = (sc) => !!sc.run && (tasksOut.has(sc.run.id) || sending.has(sc.run.id) || unacked.has(sc.run.id));
+/** Sent, and never heard of: only the same id may go again, on the same account, while the
+ * server still knows it (an old one never does). After that it may be running already, and
+ * its owner decides. */
+const scheduleLost = (sc, now) => !!sc.run && !sc.run.ok && (!(lastUsage && lastUsage.rewind_ids) || sc.run.conn !== connKey() || Math.abs(now - sc.run.at) >= SCHED_SAME_MS);
+/** What keeps any task from beginning now ("" when nothing does). */
+function scheduleHeld() {
+  if (!lineUp()) return "offline";
+  if (typeof vaultShut === "function" && vaultShut()) return "locked";
+  // (Also one of its owner's that is on its way, or has not come yet.)
+  const here = connKey(), theirs = [...unacked].some(([id, u]) => u.conn === here && !schedIds.has(id));
+  return sessions.some((c) => c.running) || wantNew || sending.size > 0 || theirs ? "busy" : "";
+}
+/** A task's folder is one this computer lets a conversation work in, also when it has left the list since. */
+function scheduleFolder(sc) {
+  if (sc.folder && !prefs.folders.includes(sc.folder)) { prefs.folders = [sc.folder, ...prefs.folders].slice(0, 12); savePrefs(); syncFolders(); }
+  return sc.folder || (prefs.noFolder ? null : prefs.lastFolder || activeConn().root || null);
+}
+/** A task that begins by itself (`run`: this try). It goes past the window: nothing of the box, of
+ * what is open or was chosen there, or of a new conversation that is waited for is touched or taken
+ * along; its conversation is in the list. Like any new one it starts on this computer, with Claude. */
+async function sendTask(sc, run) {
+  const id = run.id, typed = sc.v.trim(); let out = false;
+  tasksOut.add(id);
+  try {
+    const folder = scheduleFolder(sc), text = (await expandCustom(typed, folder || "")) ?? typed;
+    // That took a while (the folder is read, and macOS may ask first). Changed, switched off, removed
+    // or answered by now, this try is over, and it is not for it to say how.
+    if (!sc.on || !prefs.schedules.includes(sc) || sc.run !== run || run.ok || !sc.owed || run.conn !== sc.owed.who) return;
+    // Looked at once more as it leaves. Asked again under its id only while the server still knows that.
+    const now = Date.now(), held = run.conn !== connKey() ? "account" : run.again && scheduleLost(sc, now) ? "unsure" : scheduleHeld();
+    if (held) {
+      if (!run.again) { if (run.before) sc.run = run.before; else delete sc.run; } // (nothing has left: no try)
+      sc.owed.why = held; savePrefs(); scheduleSaid(); return;
+    }
+    if (!run.again) { run.at = now; savePrefs(); }
+    const msg = { t: "chat_send", session: null, text, model: prefs.model || null, effort: prefs.effort || null, images: [], folder, plan: false, place: cloudOn() ? "computer" : null, ask: cloudOn() ? !!prefs.askFirst : null, agent: null, id };
+    // (Not `lastHere`: that is the last one written in the box.)
+    const box = boxOf("task", run.conn), u = { msg, typed, at: now, conn: run.conn, box, begins: !!(lastUsage && lastUsage.rewind_ids), first: run.at };
+    sentLog.set(id, { typed, box, conn: run.conn, images: [], edits: -1 });
+    unacked.set(id, u); out = true;
+    await invoke("control", { msg });
+    probeSoon(id); return;
+  } catch { /* below */ } finally { tasksOut.delete(id); }
+  // It did not go. (Answered all the same, or given up meanwhile, that has been dealt with.)
+  if (out && !unacked.delete(id)) return;
+  const u = sentLog.get(id); if (out && u) u.back = "box";
+  if (sc.run === run && !run.ok) scheduleNot(id, "unsent");
+}
+function scheduleSaid() { for (const [sc, n] of schedNotes) n.textContent = scheduleState(sc); }
+function scheduleState(sc) {
+  const w = sc.owed && sc.owed.why;
+  const owed = w ? t("sched.owed", { why: w === "refused" && sc.owed.err ? serverText(sc.owed.err) : t("sched.why." + w) }) : "";
+  return [owed, sc.last ? t("sched.last", { d: sc.last }) : ""].filter(Boolean).join(" · ");
+}
+function scheduleWaits(sc, why) { if (sc.owed.why !== why) { sc.owed.why = why; savePrefs(); scheduleSaid(); } }
+/** Changed by its owner, or stopped: nothing is owed of what it was. */
+function scheduleAnew(sc) { delete sc.owed; delete sc.run; savePrefs(); scheduleSaid(); }
+async function runSchedule(sc, hand) {
+  if (scheduleGoing(sc)) return;
+  // Run by hand it goes through the box, and opens. Pictures and files would go along: also those
+  // that wait beside the new conversation it begins in.
+  if (hand && (boxInUse() || besideWaits(draftKey("")))) { add(el("div", "note", escHtml(t("sched.boxInUse")))); return; }
+  const was = sc.run, open = !!was && !was.ok;
+  // Written down before it goes: ended in between, the next start asks with the same id. Not
+  // written down it does not go: that start would send it once more under another.
+  const again = open && !scheduleLost(sc, Date.now());
+  const run = again ? { ...was } : { id: messageId(), conn: connKey(), at: Date.now() };
+  if (!again && open && was.conn !== run.conn) { run.before = { ...was }; if (was.before && was.before.conn === run.conn) delete run.before.before; }
+  Object.assign(run, { again, hand: !!hand, day: !hand && sc.owed ? sc.owed.day : undefined });
+  sc.run = run;
+  if (!savePrefs()) {
+    if (was) sc.run = was; else delete sc.run;
+    if (sc.owed && !hand) scheduleWaits(sc, "storage"); else add(el("div", "note err", escHtml(t("sched.notStarted", { n: sc.n, why: t("sched.why.storage") }))));
+    return;
+  }
+  const id = run.id, words = sc.v.trim();
+  schedIds.add(id);
+  if (!hand) return sendTask(sc, run);
   newConversation();
   // What was begun for a new one is kept beside it.
   if (E("input").value.trim()) { keepDraft(); keepUnsent(draftFor, E("input").value.trim(), null, draftFor); }
-  if (sc.folder) useFolder(sc.folder);
+  const box = draftFor;
+  pendingFolder = scheduleFolder(sc); drawFolder(); // for this one alone, and as when it begins by itself
   E("input").value = sc.v; E("input").dispatchEvent(new Event("input"));
-  sendMsg();
+  const done = await sendMsg(null, id), u = sentLog.get(id);
+  if (u && !u.back) return; // on its way: `accepted` or `refused` tells
+  // It did not go. Its words are the task's: left in the box, they would keep it from trying again.
+  if (draftFor === box && E("input").value.trim() === words) { E("input").value = ""; E("input").style.height = "auto"; keepDraft(); }
+  else if ((drafts[box] || "").trim() === words) { delete drafts[box]; saveDrafts(); }
+  if (draftFor === box && !current) { pendingFolder = null; drawFolder(); }
+  if (done) scheduleStarted(id); else scheduleNot(id, typeof vaultShut === "function" && vaultShut() ? "locked" : "unsent");
+}
+/** It ran today. For a day before this one (`day`), today's own time still comes; run by hand, it does not. */
+function scheduleRan(sc, { hand, day }) {
+  sc.last = dayKey(new Date());
+  if (!hand && day && day !== sc.last) sc.made = sc.last; else delete sc.made;
+}
+/** The server made its conversation: only now has it run. How it ends there is its own matter. */
+function scheduleStarted(id) {
+  const sc = prefs.schedules.find((x) => x.run && x.run.id === id && !x.run.ok); if (!sc) return;
+  Object.assign(sc.run, { ok: true, owed: sc.owed, last: sc.last, made: sc.made }); // (it may still be refused in there)
+  scheduleRan(sc, sc.run); delete sc.owed; savePrefs(); scheduleSaid();
   if (prefs.notify.enabled && !document.hasFocus()) invoke("notify", { title: "C2 Cloud", body: t("sched.started", { n: sc.n }), sound: !!prefs.notify.sound }).catch(() => {});
 }
+/** It did not begin with this try: still owed, and tried again after 5, 10, 20, 40, then 60 minutes.
+ * When an earlier try was never heard of, only the server can say that neither did: else the id stays. */
+function scheduleNot(id, why) {
+  const sc = prefs.schedules.find((x) => x.run && x.run.id === id); if (!sc) return;
+  const run = sc.run; if (run.ok || !run.again || why === "refused") { if (run.before) sc.run = run.before; else delete sc.run; }
+  if (run.ok) { sc.last = run.last; if (run.made) sc.made = run.made; else delete sc.made; if (!sc.owed && run.owed) sc.owed = run.owed; }
+  const mine = sc.owed && sc.owed.who === run.conn; // (by hand it may have been run in another account)
+  if (mine) {
+    sc.owed.n++; sc.owed.why = why;
+    sc.owed.next = Date.now() + Math.min(60, 5 * 2 ** (sc.owed.n - 1)) * 60 * 1000;
+  }
+  schedSaid = why === "refused" && mine ? { sc, hand: run.hand, day: run.day, at: Date.now() } : null;
+  savePrefs(); scheduleSaid();
+}
+/** The reason, in the server's words. True when that is all there is to say about it here. */
+function scheduleWhy(v) {
+  const w = schedSaid; schedSaid = null;
+  if (!w || Date.now() - w.at > 10 * 1000 || !w.sc.owed) return false;
+  if (/^Your message was not sent \(the conversation was stopped first\)/.test(v.text)) { scheduleRan(w.sc, w); scheduleAnew(w.sc); return false; } // its owner's wish
+  // (Given back with its words: those are not repeated.)
+  if (/^Your message was not sent/.test(v.text)) w.sc.owed.why = "back"; else w.sc.owed.err = String(v.text).slice(0, 300);
+  savePrefs(); scheduleSaid();
+  if (w.hand || v.session) return false;
+  if (w.sc.owed.said !== v.text) { w.sc.owed.said = String(v.text).slice(0, 300); savePrefs(); add(el("div", "note err", escHtml(t("sched.notStarted", { n: w.sc.n, why: serverText(v.text) })))); }
+  return true;
+}
 function scheduleTick() {
-  if (!online || sessions.some((c) => c.running) || E("input").value.trim() || rewindFrom || boxInUse()) return;
-  const sc = prefs.schedules.find((x) => scheduleDue(x, new Date()));
-  if (sc) runSchedule(sc);
+  const now = new Date(); let changed = false;
+  for (const sc of prefs.schedules) {
+    // So near its next time that one would follow the other: that one is enough. (Not one that is
+    // on its way: it was sent in time, however late the answer.)
+    if (sc.owed && !scheduleGoing(sc) && !(scheduleNext(sc, now) - now >= SCHED_LATE_MS)) { delete sc.owed; changed = true; }
+    if (!scheduleDue(sc, now)) continue;
+    // One is owed at most: this one takes the place of an earlier one.
+    sc.seen = dayKey(now); sc.owed = { who: connKey(), day: dayKey(now), why: "", next: 0, n: 0 }; changed = true;
+    if (sc.run && !scheduleGoing(sc)) delete sc.run;
+  }
+  if (changed) { savePrefs(); scheduleSaid(); }
+  // (A `next` further off than an hour is of a clock that was put back.)
+  const ready = prefs.schedules.filter((sc) => sc.owed && !(sc.owed.next > now && sc.owed.next - now <= 3600 * 1000) && !scheduleGoing(sc)
+    && (sc.owed.who === connKey() || scheduleWaits(sc, "account")) && (!scheduleLost(sc, now) || scheduleWaits(sc, "unsure")));
+  const why = ready.length ? scheduleHeld() : "";
+  if (why) for (const sc of ready) scheduleWaits(sc, why);
+  else if (ready.length) runSchedule(ready[0]);
 }
 setInterval(scheduleTick, 30 * 1000);
+/** Kept when the field is left, and also when nothing more is written for a moment: someone who
+ * sets a time and stays in the field has set it. */
+function whenWritten(field, keep) {
+  let wait = 0;
+  field.addEventListener("change", () => { clearTimeout(wait); keep(); });
+  field.addEventListener("input", () => { clearTimeout(wait); if (field.value) wait = setTimeout(keep, 1500); });
+}
 function schedulesTab(p) {
+  schedNotes.clear();
   p.appendChild(heading("set.schedules"));
   p.appendChild(el("p", "hint", escHtml(t("sched.intro"))));
   if (!prefs.schedules.length) p.appendChild(el("p", "hint", escHtml(t("sched.none"))));
@@ -4806,22 +5319,22 @@ function schedulesTab(p) {
     const card = el("div", "snipcard");
     const top = el("div", "row"); top.style.marginTop = "0"; top.style.flexWrap = "wrap";
     const on = el("input"); on.type = "checkbox"; on.checked = !!sc.on; on.title = t("sched.on");
-    on.addEventListener("change", () => { sc.on = on.checked; savePrefs(); });
+    on.addEventListener("change", () => { sc.on = on.checked; scheduleAnew(sc); });
     const name = el("input"); name.type = "text"; name.value = sc.n; name.placeholder = t("sched.name"); name.style.flex = "1 1 140px";
     name.addEventListener("change", () => { sc.n = name.value.trim() || sc.n; savePrefs(); });
     const at = el("input"); at.type = "time"; at.value = sc.at;
-    at.addEventListener("change", () => { sc.at = at.value; sc.last = ""; savePrefs(); });
-    const days = select([["daily", t("sched.daily")], ["weekdays", t("sched.weekdays")]], sc.days, (v) => { sc.days = v; savePrefs(); });
+    whenWritten(at, () => { if (at.value === sc.at) return; sc.at = at.value; sc.last = ""; sc.seen = ""; delete sc.made; scheduleAnew(sc); });
+    const days = select([["daily", t("sched.daily")], ["weekdays", t("sched.weekdays")]], sc.days, (v) => { sc.days = v; scheduleAnew(sc); });
     const folders = [...new Set([sc.folder, ...prefs.folders].filter(Boolean))];
-    const folder = select([["", t("sched.anyFolder")], ...folders.map((f) => [f, baseName(f)])], sc.folder || "", (v) => { sc.folder = v; savePrefs(); });
+    const folder = select([["", t("sched.anyFolder")], ...folders.map((f) => [f, baseName(f)])], sc.folder || "", (v) => { sc.folder = v; scheduleAnew(sc); });
     const now = el("button", "ghost small"); now.type = "button"; now.textContent = t("sched.now");
-    now.addEventListener("click", () => { if (!online) return; runSchedule(sc); });
+    now.addEventListener("click", () => { if (!lineUp()) return; runSchedule(sc, true); });
     const del = el("button", "danger small"); del.type = "button"; del.textContent = t("conn.delete");
     del.addEventListener("click", () => { prefs.schedules = prefs.schedules.filter((x) => x !== sc); savePrefs(); renderSettings(); });
     top.append(on, name, at, days, folder, now, del);
     const ta = el("textarea"); ta.value = sc.v; ta.placeholder = t("sched.text"); ta.rows = 3;
-    ta.addEventListener("change", () => { sc.v = ta.value; savePrefs(); });
-    const last = el("small", "hint", escHtml(sc.last ? t("sched.last", { d: sc.last }) : ""));
+    whenWritten(ta, () => { if (ta.value === sc.v) return; sc.v = ta.value; scheduleAnew(sc); });
+    const last = el("small", "hint", escHtml(scheduleState(sc))); schedNotes.set(sc, last);
     card.append(top, ta, last);
     p.appendChild(card);
   }

@@ -40,11 +40,12 @@ function placeFloat() {
   const p = E("panel"), f = prefs.panelFloat;
   if (!f) { p.classList.remove("float"); p.style.left = p.style.top = p.style.height = p.style.maxWidth = ""; return; }
   p.classList.add("float");
+  p.style.maxWidth = viewW() - 24 + "px"; // (first: the one of a narrower window would be measured)
   const w = Math.min(p.offsetWidth || prefs.panelWidth || 400, viewW() - 24);
   const h = Math.max(260, Math.min(f.h || viewH() * 0.72, viewH() - 24));
   const x = Math.max(8, Math.min(f.x ?? viewW() - w - 24, viewW() - w - 8));
   const y = Math.max(8, Math.min(f.y ?? 64, viewH() - 80));
-  Object.assign(p.style, { left: x + "px", top: y + "px", height: h + "px", maxWidth: viewW() - 24 + "px" });
+  Object.assign(p.style, { left: x + "px", top: y + "px", height: h + "px" });
 }
 function drawFloatButton() {
   const b = E("panelfloat"), on = !!prefs.panelFloat;

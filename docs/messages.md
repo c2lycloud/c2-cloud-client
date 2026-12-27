@@ -24,8 +24,8 @@
 | `chat_answer` | `session, id, answer` | `answer` 事件 |
 | `chat_rewind` | `session, at?, text, id?, model?, effort?, images?, plan?` | `accepted`、新对话的 `created` 和事件 |
 | `chat_history` | `session, before?, live?` | `chat_history`，`live` 见 [chat.md](chat.md) |
-| `chat_export` | `session` | 多条 `chat_history` |
-| `chat_transcript` | `session` | 多条 `chat_transcript` |
+| `chat_export` | `session, id?` | 多条 `chat_history`；带 `id` 时另有 `chat_export_on` / `chat_export_error` |
+| `chat_transcript` | `session, id?` | 多条 `chat_transcript`；`id` 同上 |
 | `chat_rename` | `session, title` | 新的 `chat_sessions` |
 | `chat_archive` | `session, archived` | 新的 `chat_sessions` |
 | `chat_delete` | `session` | `chat_deleted`，新的 `chat_sessions` |
@@ -54,7 +54,7 @@
 | `file_remove` | `id, path` | `file_removed` / `file_error` |
 | `shell_run` | `id, command` | `shell_done` |
 | `cloud_undo` | `id, session, step` | `undo_done {id, step, path, done}` / `undo_error {id, step, error}`：撤销 Claude 某一步对文件的修改（`step` 是 `step.id`） |
-| `export_mine` | `work` | `export_chunk` / `export_error` |
+| `export_mine` | `work, id?` | `export_chunk` / `export_error` |
 | `import_chunk` | `id, seq, data, last` | `import_done` / `import_error` |
 | `conv_move` / `conv_get` / `conv_stored` / `conv_cancel` / `conv_put` | 见 files.md | `conv_*` |
 | `term_open` / `term_input` / `term_resize` / `term_close` / `term_list` | 见 files.md | `term_*` |

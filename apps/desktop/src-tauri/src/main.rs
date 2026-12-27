@@ -457,7 +457,6 @@ fn backup_path(dir: &str, name: &str, part: bool) -> Result<std::path::PathBuf, 
 }
 
 /// Write one part of a backup arriving from the server (the first part starts the file).
-#[tauri::command]
 fn backup_append(dir: String, name: String, data: String, first: bool) -> Result<(), String> {
     use base64::Engine as _;
     use std::io::Write;
@@ -468,7 +467,6 @@ fn backup_append(dir: String, name: String, data: String, first: bool) -> Result
 }
 
 /// The backup has arrived whole: it takes its name; its size.
-#[tauri::command]
 fn backup_finish(dir: String, name: String) -> Result<u64, String> {
     let (part, file) = (backup_path(&dir, &name, true)?, backup_path(&dir, &name, false)?);
     std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
@@ -476,7 +474,6 @@ fn backup_finish(dir: String, name: String) -> Result<u64, String> {
 }
 
 /// The backups in the folder, newest first: {name, size, at}.
-#[tauri::command]
 fn backup_list(dir: String) -> Vec<serde_json::Value> {
     let mut v: Vec<serde_json::Value> = std::fs::read_dir(&dir)
         .into_iter()
@@ -493,14 +490,12 @@ fn backup_list(dir: String) -> Vec<serde_json::Value> {
 }
 
 /// Remove one backup (the window keeps as many as the owner chose), or a part left over.
-#[tauri::command]
 fn backup_remove(dir: String, name: String, part: bool) -> Result<(), String> {
     std::fs::remove_file(backup_path(&dir, &name, part)?).map_err(|e| e.to_string())
 }
 
 /// A piece of a backup, to send it back to the server: base64 of up to `len` bytes from
 /// `offset`, and whether that was the end.
-#[tauri::command]
 fn backup_read(dir: String, name: String, offset: u64, len: u64) -> Result<(String, bool), String> {
     use base64::Engine as _;
     use std::io::{Read, Seek, SeekFrom};
@@ -556,7 +551,6 @@ async fn pick_files(app: AppHandle) -> Vec<String> {
 }
 
 /// The name and size of an offered file.
-#[tauri::command]
 fn file_stat(path: String) -> Result<serde_json::Value, String> {
     let size = offered_file(&path)?.metadata().map_err(|e| e.to_string())?.len();
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -564,7 +558,6 @@ fn file_stat(path: String) -> Result<serde_json::Value, String> {
 }
 
 /// A part of an offered file (base64), at most 1 MB, from `offset`.
-#[tauri::command]
 fn file_read(path: String, offset: u64, len: u64) -> Result<String, String> {
     use base64::Engine as _;
     use std::io::{Read, Seek, SeekFrom};
@@ -626,9 +619,62 @@ fn numbered_name(name: &str, n: u32) -> String {
     }
 }
 
+/// The commands that touch folders of the customer's. macOS may ask them first (Downloads,
+/// Documents, another disk) and holds the call until they have answered: on the window's own
+/// thread everything would stand still meanwhile. The page waits for each before the next.
+mod apart {
+    use super::AppHandle;
+    async fn off<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+        tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+    }
+    #[tauri::command]
+    pub async fn backup_append(dir: String, name: String, data: String, first: bool) -> Result<(), String> {
+        off(move || super::backup_append(dir, name, data, first)).await
+    }
+    #[tauri::command]
+    pub async fn backup_finish(dir: String, name: String) -> Result<u64, String> {
+        off(move || super::backup_finish(dir, name)).await
+    }
+    #[tauri::command]
+    pub async fn backup_list(dir: String) -> Result<Vec<serde_json::Value>, String> {
+        off(move || Ok(super::backup_list(dir))).await
+    }
+    #[tauri::command]
+    pub async fn backup_remove(dir: String, name: String, part: bool) -> Result<(), String> {
+        off(move || super::backup_remove(dir, name, part)).await
+    }
+    #[tauri::command]
+    pub async fn backup_read(dir: String, name: String, offset: u64, len: u64) -> Result<(String, bool), String> {
+        off(move || super::backup_read(dir, name, offset, len)).await
+    }
+    #[tauri::command]
+    pub async fn file_stat(path: String) -> Result<serde_json::Value, String> {
+        off(move || super::file_stat(path)).await
+    }
+    #[tauri::command]
+    pub async fn file_read(path: String, offset: u64, len: u64) -> Result<String, String> {
+        off(move || super::file_read(path, offset, len)).await
+    }
+    #[tauri::command]
+    pub async fn download_begin(app: AppHandle, id: String, name: String) -> Result<(), String> {
+        off(move || super::download_begin(app, id, name)).await
+    }
+    #[tauri::command]
+    pub async fn download_write(id: String, data: String) -> Result<u64, String> {
+        off(move || super::download_write(id, data)).await
+    }
+    #[tauri::command]
+    pub async fn download_end(id: String, ok: bool) -> Result<String, String> {
+        off(move || super::download_end(id, ok)).await
+    }
+    #[tauri::command]
+    pub async fn verify_download(path: String) -> Result<String, String> {
+        off(move || super::verify_download(path)).await
+    }
+}
+
 /// Start a download: a temporary file in the Downloads folder. The page names the file,
 /// never the folder, so nothing shown in the window can write anywhere else.
-#[tauri::command]
 fn download_begin(app: AppHandle, id: String, name: String) -> Result<(), String> {
     let dir = app.path().download_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -655,7 +701,6 @@ fn download_begin(app: AppHandle, id: String, name: String) -> Result<(), String
 }
 
 /// The next part of a download (base64, at most 1 MB): the bytes written so far.
-#[tauri::command]
 fn download_write(id: String, data: String) -> Result<u64, String> {
     use base64::Engine as _;
     use std::io::Write;
@@ -671,7 +716,6 @@ fn download_write(id: String, data: String) -> Result<u64, String> {
 
 /// End a download. Whole (`ok`): it takes a free name in the Downloads folder, which is
 /// returned; nothing there is overwritten. Otherwise what was written is removed.
-#[tauri::command]
 fn download_end(id: String, ok: bool) -> Result<String, String> {
     let Some(d) = downloads().lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else { return Err("this download is not known here".into()) };
     if !ok {
@@ -1295,7 +1339,6 @@ fn answer_consent(consent: &c2ly_core::consent::Consent, reply: Option<oneshot::
 }
 
 /// Check a downloaded update file against the last signed notice. Installs nothing.
-#[tauri::command]
 fn verify_download(path: String) -> Result<String, String> {
     let m = c2ly_core::update::check_download(std::path::Path::new(path.trim()))
         .map_err(|e| e.to_string())?;
@@ -1422,10 +1465,10 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![quit_app, zoom_page, start, pause, resume, stop, network_back,
-            probe_link, verify_download, set_consent, set_consent_deny, set_desktop, set_writes_in_folder, set_network, consent_reply,
+            probe_link, apart::verify_download, set_consent, set_consent_deny, set_desktop, set_writes_in_folder, set_network, consent_reply,
             own_key, chat_send, chat_stop, stop_here, chat_list, chat_history, control, notify, open_url, set_keep_running, set_mcp, test_mcp, mcp_status, mcp_reconnect, import_mcp, open_in_editor, bridge_reply, bridge_answer, bridge_programs, bridge_forget, set_folders, default_folder, pick_folder, apply_update, list_dir, read_text,
-            find_file, is_running, replay_state, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, file_stat, file_read, download_begin, download_write, download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, conv_adopt, set_member_name, seats, run_shell,
-            backup_append, backup_finish, backup_list, backup_remove, backup_read, port_forward, port_stop, port_list, vscode::vscode_editors, vscode::vscode_install, terminal::client_command])
+            find_file, is_running, replay_state, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, apart::file_stat, apart::file_read, apart::download_begin, apart::download_write, apart::download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, conv_adopt, set_member_name, seats, run_shell,
+            apart::backup_append, apart::backup_finish, apart::backup_list, apart::backup_remove, apart::backup_read, port_forward, port_stop, port_list, vscode::vscode_editors, vscode::vscode_install, terminal::client_command])
         .build(tauri::generate_context!())
         .expect("error while building the C2LY Desk application")
         .run(|app, event| {

@@ -43,13 +43,22 @@ fn account(profile: &str) -> String {
 
 /// Load the device key, creating and persisting one on first use.
 pub fn load_or_create() -> Result<DeviceKey> {
+    asking()()
+}
+
+/// The same, to be done later or elsewhere: for the identity that is the one now.
+pub(crate) fn asking() -> impl FnOnce() -> Result<DeviceKey> + Send + 'static {
     let profile = PROFILE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    move || load_or_create_of(&profile)
+}
+
+fn load_or_create_of(profile: &str) -> Result<DeviceKey> {
     match std::env::var("C2LY_KEY_FILE") {
         Ok(path) if !path.is_empty() => {
-            let path = if profile.is_empty() { path } else { format!("{path}.{}", account(&profile)) };
+            let path = if profile.is_empty() { path } else { format!("{path}.{}", account(profile)) };
             load_or_create_file(&path)
         }
-        _ => load_or_create_keychain(&account(&profile)),
+        _ => load_or_create_keychain(&account(profile)),
     }
 }
 

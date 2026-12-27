@@ -31,10 +31,25 @@ function cardsNewLine() { lineNo++; } // with every connection (app.js)
 const askedKey = (card) => card.dataset.session + "|" + card.dataset.qid;
 function noteAsked(key, v) {
   asked.set(key, { ...asked.get(key), ...v });
-  if (asked.size > 300) asked.delete(asked.keys().next().value);
+  if (asked.size <= 300) return;
+  // The oldest is forgotten, but never one that is on its way: it would be sent twice.
+  for (const k of asked.keys()) if (k !== key && (!onItsWay(k) || asked.get(k).said)) { asked.delete(k); return; }
 }
 /** Sent on this line: it is on its way, and is not sent again. Lost with an earlier one, it can be. */
 const onItsWay = (key) => (asked.get(key) || {}).sent === lineNo;
+/** It did not get there, or was refused: it can be given again, on the card that shows it now. */
+function answerAgain(key) {
+  noteAsked(key, { sent: null });
+  for (const c of msgs.querySelectorAll(".qcard")) if (askedKey(c) === key && c.classList.contains("sending")) openCard(c);
+}
+/** Whether an answer given there is on its way, and not heard of yet. */
+const answerWaits = (session) => [...asked.keys()].some((key) => key.startsWith(session + "|") && onItsWay(key) && !asked.get(key).said);
+/** An error the server tells of in a conversation does not say what it is about. An answer it took
+ * is told of (`answer`); one still on its way may be what was refused. Given twice, the server
+ * refuses the second. */
+function answersRefused(session) {
+  for (const key of [...asked.keys()]) if (key.startsWith(session + "|") && onItsWay(key)) answerAgain(key);
+}
 function answerCard(card, answer) {
   const key = askedKey(card);
   if (onItsWay(key) || (asked.get(key) || {}).said) return;
@@ -43,16 +58,16 @@ function answerCard(card, answer) {
   invoke("control", { msg: { t: "chat_answer", session: card.dataset.session, id: card.dataset.qid, answer } })
     .catch((err) => {
       if ((asked.get(key) || {}).sent !== line) return; // given again since
-      noteAsked(key, { sent: null });
-      openCard(card);
-      add(el("div", "note err", escHtml(serverText(String(err)))));
+      openCard(card); // it may be out of the page, and come back in
+      answerAgain(key); // or another was drawn for it meanwhile
+      if (card.dataset.session === (current || "")) add(el("div", "note err", escHtml(serverText(String(err)))));
     });
 }
 
 function questionCard(text) {
   let v; try { v = JSON.parse(text); } catch { return; }
   const card = el("div", "qcard");
-  card.dataset.qid = v.id; card.dataset.session = current || "";
+  card.dataset.qid = v.id; if (v.ends) card.dataset.ends = "1"; card.dataset.session = current || "";
   const picks = v.questions.map(() => new Set());
   const others = [];
   const single = v.questions.length === 1 && !v.questions[0].multiSelect;
@@ -138,7 +153,7 @@ document.addEventListener("keydown", pickByKey);
 function planCard(text) {
   let v; try { v = JSON.parse(text); } catch { return; }
   const card = el("div", "qcard plancard", "<div class='ptop'></div><div class='m ai plan'></div><div class='row qrow2'></div><div class='fb' hidden><textarea rows='2'></textarea><div class='row'></div></div>");
-  card.dataset.qid = v.id; card.dataset.session = current || "";
+  card.dataset.qid = v.id; if (v.ends) card.dataset.ends = "1"; card.dataset.session = current || "";
   card.querySelector(".ptop").textContent = t("plan.title");
   card.querySelector(".plan").innerHTML = md(v.plan);
   const yes = el("button", "primary"); yes.type = "button"; yes.textContent = t("plan.approve");
@@ -161,7 +176,7 @@ function approveCard(text) {
   let v; try { v = JSON.parse(text); } catch { return el("div", "note", escHtml(t("act.unreadable"))); }
   if (v.cut) return el("div", "note", escHtml(t("act.unreadable")));
   const card = el("div", "qcard actcard", "<div class='ptop'></div><div class='atitle'></div><div class='abody'></div><div class='row qrow2'></div>");
-  card.dataset.qid = v.id; card.dataset.session = current || "";
+  card.dataset.qid = v.id; if (v.ends) card.dataset.ends = "1"; card.dataset.session = current || "";
   // Another assistant's conversation (agents.js) names that assistant.
   const who = typeof convAgent === "function" ? convAgent() : "claude";
   card.querySelector(".ptop").textContent = who === "claude" ? t("act.title") : t("act.titleOther", { n: agentName(who) });
@@ -193,18 +208,22 @@ function approveCard(text) {
   return card;
 }
 
+// How a card ended, in words. A server from before the reasons (`why`), or a reason from after
+// this app: stopped, as ever.
+function cardEnd(v) {
+  if (v.stopped) return t(v.why === "interrupted" ? "q.interrupted" : v.why === "expired" ? "q.late" : v.why === "unknown" ? "q.expired" : "q.stopped");
+  if (v.typed) return t("q.typed");
+  if (v.skipped) return t("q.skipped");
+  if (v.act) return t(v.approve ? "act.allowed" : "act.denied");
+  if ("approve" in v) return t(v.approve ? "plan.approved" : "plan.sentBack") + (v.feedback ? "：" + v.feedback : "");
+  return t("q.answered") + Object.values(v.answers || {}).join("；");
+}
 // A card was answered: settle it and say how.
 function closeCard(text) {
   let v; try { v = JSON.parse(text); } catch { return; }
   noteAsked((current || "") + "|" + v.id, { said: text });
   const card = (sink || msgs).querySelector(`.qcard[data-qid="${CSS.escape(String(v.id))}"]`);
-  let said;
-  if (v.stopped) said = t("q.stopped");
-  else if (v.typed) said = t("q.typed");
-  else if (v.skipped) said = t("q.skipped");
-  else if (v.act) said = t(v.approve ? "act.allowed" : "act.denied");
-  else if ("approve" in v) said = v.approve ? t("plan.approved") + (v.feedback ? "：" + v.feedback : "") : t("plan.sentBack") + (v.feedback ? "：" + v.feedback : "");
-  else said = t("q.answered") + Object.values(v.answers || {}).join("；");
+  const said = cardEnd(v);
   if (!card) { add(el("div", "note", escHtml(said))); return; }
   settle(card, said, v.approve === false || v.stopped || v.skipped ? "no" : "yes");
   if (v.answers) {
@@ -219,9 +238,25 @@ function settle(card, said, how) {
   card.querySelector(".qstate")?.remove();
   card.appendChild(el("div", "qstate " + how, escHtml(said)));
 }
-// Cards nobody can answer any more (the turn ended without an answer).
-function expireCards() {
-  msgs.querySelectorAll(".qcard:not(.done)").forEach((c) => settle(c, t("q.expired"), "no"));
+// Cards nobody can answer any more (the turn ended without an answer). In a history
+// (`recorded`), a card whose server writes every end (`ends`) and that has none was cut off with it.
+function expireCards(recorded) {
+  msgs.querySelectorAll(".qcard:not(.done)").forEach((c) => settle(c, t(recorded && c.dataset.ends ? "q.interrupted" : "q.expired"), "no"));
+}
+
+// Those of an older page, just put on top. How they ended may be on a later one (`asked` knows it);
+// of the others at most one can still be answered: the last, when the conversation waits for its
+// owner and shows no later card that it could be for.
+function olderCards() {
+  const open = [...msgs.querySelectorAll(".qcard:not(.done)")], older = open.filter((c) => c.dataset.older);
+  if (!older.length) return;
+  const c = sessions.find((s) => s.id === current);
+  // Not known yet: until the list has it, none of them can be answered.
+  if (!c) { cardsUnsure = current; older.forEach(lockCard); return; }
+  const kind = (o) => (o.classList.contains("plancard") ? "plan" : o.classList.contains("actcard") ? "approve" : "question");
+  const last = c.running && older.length === open.length && kind(older.at(-1)) === c.waiting ? older.at(-1) : null;
+  for (const o of older) if (o !== last) settle(o, t(o.dataset.ends ? "q.interrupted" : "q.expired"), "no");
+  if (last && last.classList.contains("sending") && !onItsWay(askedKey(last))) openCard(last);
 }
 
 // Its history came before the list had the conversation: whether it is at work is not known yet.
@@ -231,7 +266,7 @@ function cardsListed() {
   const c = cardsUnsure === current ? sessions.find((s) => s.id === current) : null;
   if (cardsUnsure === current && !c) return;
   cardsUnsure = null;
-  if (c && !c.running) expireCards();
+  if (c && !c.running) expireCards(true); else olderCards();
 }
 
 // The conversation is drawn anew from its history while a card waits: the same card goes back in,

@@ -173,8 +173,8 @@
 | `{"t":"chat_stop","session":"…"}` | 中断正在运行的一轮。可以加 `"turn":"…"`（来自 `chat_turn`）：只停那一轮，若对话已经到了下一轮就什么都不动。还可以加 `"ids":["…"]`：停止之前你在这个对话里发过的消息编号（`chat_send` 的 `id`，服务器还没答复的都要写上，已经 `accepted` 的写最近 32 条就够；一次最多 512 条，超过会报错，什么都不停）。它们进了哪一轮就停哪一轮，还在等的撤回，还没到的来了也不收；之后开始的下一轮不受影响，之后说的、还在等的消息也不撤回。登录后 `welcome` 里有 `"stops":true` 的服务器才认这两样；没有的话，断线时点的停止不要在重连后补发，它会停掉当时正在跑的那一轮。两样都不加，停的是当前这一轮 |
 | `{"t":"chat_rewind","session":"…","at":"<mark>","text":"…","id":"…"}` | 从某个 `mark` 处分叉出一个**新对话**（记得到那里为止的内容），以 `text` 开始；原对话保留。`at` 不填则从头开始 |
 | `{"t":"chat_history","session":"…"}` | 取最近一页记录；`more: true` 表示还有更早的，用 `before: <第一条的 id>` 再取 |
-| `{"t":"chat_export","session":"…"}` | 一次性取全部记录（多页连续发来，最后一页 `more: false`） |
-| `{"t":"chat_transcript","session":"…"}` | Claude Code 原始 JSONL 记录（含思考和工具输入输出），分段发来，`done: true` 是最后一段 |
+| `{"t":"chat_export","session":"…","id":"…"}` | 一次性取全部记录（多页连续发来，最后一页 `more: false`）。`id` 可不带；带了，服务器先回一条 `chat_export_on`（`{id}`），失败时回 `chat_export_error`（`{id, error}`），不带则失败是这个对话里的一条普通 `error` |
+| `{"t":"chat_transcript","session":"…"}` | Claude Code 原始 JSONL 记录（含思考和工具输入输出），分段发来，`done: true` 是最后一段。`id` 同 `chat_export` |
 
 `chat_history` 返回的每条记录是 `{id, at, kind, text}`，kind 和事件相同（不含 `delta` 这类只在实时中出现的种类）。
 

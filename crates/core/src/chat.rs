@@ -96,6 +96,11 @@ pub(crate) fn line(buf: &[u8]) -> Option<String> {
     Some(format!("chat:{v}"))
 }
 
+/// The server has dealt with the stop of this turn: for the window that asked for it.
+pub(crate) fn stopped_line(session: &str, turn: Option<&str>) -> String {
+    format!("chat:{}", serde_json::json!({ "t": "stopped", "session": session, "turn": turn }))
+}
+
 #[cfg(test)]
 mod tests {
     use c2ly_protocol::ServerMsg;

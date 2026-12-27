@@ -231,7 +231,7 @@ fn chat_terminal() -> Current {
                 ("/cloud", _) => ClientMsg::CloudGet,
                 // C2 Cloud: all of this account's own data in one file, written to the
                 // current folder.
-                ("/export", arg) => ClientMsg::ExportMine { work: arg.trim() == "work" },
+                ("/export", arg) => ClientMsg::ExportMine { work: arg.trim() == "work", id: None },
                 // C2 Cloud: an export file brought back into this account, in parts.
                 ("/import", path) => {
                     use base64::Engine as _;

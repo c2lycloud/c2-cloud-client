@@ -97,7 +97,7 @@ Claude 做好一个成品文件（报告、表格、压缩包）时会发一个 
 | 请求 | 说明 |
 |---|---|
 | `shell_run {id, command}` | 在容器的工作文件夹里运行一条用户自己输入的命令（最多 2 分钟，一次一条，命令最长 4000 字符）。回 `shell_done`：`{id, code, out, timed_out, cut}`，没运行成功则 `{id, error}` |
-| `export_mine {work}` | 把账号自己的数据（对话、记忆、指令、设置；不含 Claude 登录）打包导出，分块发回 `export_chunk`：`{name, seq, data, last, size}`。`work: true` 连工作文件夹一起（最多 1 GB） |
+| `export_mine {work, id?}` | 把账号自己的数据（对话、记忆、指令、设置；不含 Claude 登录）打包导出，分块发回 `export_chunk`：`{name, seq, data, last, size}`。`work: true` 连工作文件夹一起（最多 1 GB）。建议带一个自己取的 `id`：每一块都会带回来，出错时 `export_error` 是 `{id, error}`（不带 `id` 时只有一句话），这样上一次没收完的不会混进这一次。收完请核对字节数和 `size` 一致再保存 |
 | `import_chunk {id, seq, data, last}` | 把导出包传回来导入，最后一块之后回 `import_done` 或 `import_error` |
 | `term_open {id, term?, session?, cols, rows}` | 打开终端模式（容器里的 Claude Code 全屏界面），之后 `term_input` / `term_resize` / `term_close`，输出以 `term_out`（base64）发来。每个账号最多 4 个终端 |
 | `port_open {id, port}` | 端口转发：连到容器里 `port` 端口的一条连接，见下面「端口转发」 |

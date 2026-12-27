@@ -328,10 +328,10 @@ function frontMatter(text) {
 }
 // The text a project command or skill stands for, or null when `text` is not one.
 // A command's $ARGUMENTS and $1…$9 are filled from what follows its name.
-async function expandCustom(text) {
+async function expandCustom(text, folder) {
   const m = /^\/([\w:.-]+)(?:\s+([\s\S]*))?$/.exec(text);
   if (!m) return null;
-  const it = (await customCommands(shownFolder())).find((c) => c.name === m[1]);
+  const it = (await customCommands(folder ?? shownFolder())).find((c) => c.name === m[1]);
   if (!it) return null;
   const args = (m[2] || "").trim();
   if (it.kind === "skill") return t("skill.use", { n: it.name }) + (args ? "\n\n" + args : "");

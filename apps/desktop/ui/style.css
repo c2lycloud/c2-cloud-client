@@ -1029,8 +1029,10 @@ body.starry {
 .termbar button { color: #d4d4d8; }
 .termbar button.danger { color: #ff6b72; }
 .termnote { color: #fbbf24; font-size: 12.5px; }
-.termhost { flex: 1; min-height: 0; padding: 10px 6px 6px 14px; }
-.termhost .xterm { height: 100%; }
+/* (The room around it belongs to the terminal itself: only that is left out when the rows and
+   columns that fit are counted. On the box around it, the last row hung out of the window.) */
+.termhost { flex: 1; min-height: 0; overflow: hidden; }
+.termhost .xterm { height: 100%; padding: 10px 6px 6px 14px; }
 .termhost .xterm-viewport { background: transparent !important; }
 
 /* Ready-made tasks under a new conversation's greeting (C2 Cloud). */
@@ -1233,3 +1235,6 @@ body.cloud .dlg button.ghost { background: var(--panel2); box-shadow: var(--lift
 .vshow { font: 16px/1.9 ui-monospace, Menlo, Consolas, monospace; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; white-space: pre-wrap; word-break: break-word; user-select: all; }
 .vcode { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin: 8px 0; } .vcode textarea { width: 100%; font: 14px/1.7 ui-monospace, Menlo, Consolas, monospace; }
 #vaultbar button { margin-left: 8px; padding: 4px 12px; border-radius: 8px; background: var(--accent); color: var(--accentfg); font-weight: 600; }
+
+/* macOS waits for an answer of the person (app.js, keyWait). */
+.keywait { position: fixed; z-index: 60; top: 44px; left: 50%; transform: translateX(-50%); width: max-content; max-width: min(520px, calc(100vw - 32px)); padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--fg); font-size: 13px; line-height: 1.5; box-shadow: 0 6px 24px rgb(0 0 0 / .14); }

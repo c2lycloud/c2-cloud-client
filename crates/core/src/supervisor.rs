@@ -295,6 +295,17 @@ pub(crate) mod cancel_tests {
         assert!(lines.lock().unwrap().iter().any(|l| l == r#"member:{"name":"小王"}"#), "{:?}", lines.lock().unwrap());
     }
 
+    /// A key that is not given at once (macOS asks the person): said, and over once it is there.
+    #[tokio::test]
+    async fn waiting_for_the_key_is_said() {
+        for (takes, asks, says) in [(0, true, vec![]), (1500, false, vec![]), (1500, true, vec!["status:key", "status:connecting"])] {
+            let lines = std::sync::Mutex::new(Vec::<String>::new());
+            let read = tokio::task::spawn_blocking(move || std::thread::sleep(Duration::from_millis(takes)));
+            crate::said_if_long(read, asks, &|l| lines.lock().unwrap().push(l)).await.unwrap();
+            assert_eq!(*lines.lock().unwrap(), says, "{takes} {asks}");
+        }
+    }
+
     /// The network swallows everything for a while, and nobody is told: noticed soon when nothing
     /// runs over the line; with a command running here, the line is left the time to come back.
     #[tokio::test]

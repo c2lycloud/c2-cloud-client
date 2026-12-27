@@ -9,6 +9,7 @@ let agentsState = null;   // the server's answer to agents_get: { on, agents: [{
 let agentsOf = "";         // of which server and account that is
 let newAgent = "claude";  // the next new conversation's assistant; back to Claude after each
 let agentWait = "";       // an assistant whose sign-in or sign-out we are waiting on
+let agentCut = false;     // the line broke while we waited: the next answer tells how it stands
 let agentPasted = "";     // an assistant whose sign-in code the customer has just sent back
 const AGENT_SHORT = { claude: "Claude", codex: "ChatGPT", gemini: "Gemini" };
 const agentName = (id) => AGENT_SHORT[id] || ((agentsState && agentsState.agents.find((a) => a.id === id)) || {}).name || id;
@@ -31,6 +32,13 @@ function whoLine(id, extra) {
   return d;
 }
 
+/** On a new line: a sign-in goes on in the container meanwhile, so it is asked how it stands. */
+function agentsOnline() { if (agentWait) { agentCut = true; agentsRefresh(); } }
+/** Another account comes into use: the sign-in was the former one's. */
+function agentsForget() {
+  if (agentWait) document.querySelector(`.dlgback[data-agent="${agentWait}"]`)?.remove();
+  agentWait = agentPasted = ""; agentCut = false; agentsState = null;
+}
 function agentsRefresh() {
   if (!cloudOn()) return;
   invoke("control", { msg: { t: "agents_get" } }).catch(() => {});
@@ -275,7 +283,10 @@ function onAgents(state) {
     } else if (a && !a.login && !a.signed_in && open && open.querySelector(".agentcode")) {
       agentWait = ""; open.remove(); tell(t("agent.expired", { n: agentName(id) }));
     }
+    // Nothing under way and nothing changed: what was asked for did not get there.
+    if (agentCut && agentWait && !(a && a.login)) agentErr(t("set.cut"));
   }
+  agentCut = false;
   drawPlaceChip();
   if (settingsOpen && currentTab === "account") renderSettings();
 }
