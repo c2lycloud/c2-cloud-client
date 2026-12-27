@@ -1,7 +1,7 @@
 // The privacy notice (GDPR): shown before anything else on first start and whenever its
 // version changes. Declining closes the app at once; nothing connects before it is
 // accepted. It can be read again from the settings.
-const PRIVACY_VERSION = "2026-11-16";
+const PRIVACY_VERSION = "2026-12-27";
 const PRIVACY = {
   "fr": {
     "title": "Confidentialité et données personnelles",
@@ -17,7 +17,7 @@ const PRIVACY = {
       ],
       [
         "Données traitées",
-        "• Le nom donné à la création de votre compte, l'identifiant et le nom de vos ordinateurs, les heures de connexion et l'adresse IP de connexion.\n• Votre connexion à Claude : vous vous connectez à votre propre compte Claude dans votre conteneur. Cette connexion est conservée dans votre conteneur, sur le serveur, pour que les tâches continuent quand votre ordinateur est éteint ; elle est exclue des sauvegardes du serveur et vous pouvez vous déconnecter à tout moment.\n• Vos conversations avec Claude, les fichiers que vous envoyez et ceux que Claude produit, dans votre conteneur sur le serveur.\n• Quand vous demandez une tâche sur votre propre ordinateur : les fichiers, résultats de commandes, pages web et captures d'écran que Claude y lit pour cette tâche.\n• Votre consommation (requêtes, tokens, coût estimé).\n• Les messages refusés par les règles d'utilisation (un court extrait est conservé comme preuve)."
+        "• Le nom donné à la création de votre compte, l'identifiant et le nom de vos ordinateurs, les heures de connexion et l'adresse IP de connexion.\n• Votre connexion à Claude (ou à ChatGPT, Gemini) : vous vous connectez à votre propre compte dans votre conteneur. Cette connexion est conservée dans votre conteneur, sur le serveur, pour que les tâches continuent quand votre ordinateur est éteint ; elle est exclue des sauvegardes du serveur et vous pouvez vous déconnecter à tout moment.\n• Vos conversations avec Claude, les fichiers que vous envoyez et ceux que Claude produit, dans votre conteneur sur le serveur.\n• Quand vous demandez une tâche sur votre propre ordinateur : les fichiers, résultats de commandes, pages web et captures d'écran que Claude y lit pour cette tâche.\n• Votre consommation (requêtes, tokens, coût estimé).\n• Les messages refusés par les règles d'utilisation (un court extrait est conservé comme preuve)."
       ],
       [
         "Finalités et base légale",
@@ -29,11 +29,11 @@ const PRIVACY = {
       ],
       [
         "Destinataires et transferts",
-        "Le serveur est hébergé chez OVHcloud en France (UE). Vos conversations sont transmises à Anthropic (Claude) avec votre propre compte Claude, selon les conditions qui vous lient à Anthropic ; Anthropic peut les traiter hors de l'UE, notamment aux États-Unis. Vos données ne sont ni vendues ni utilisées à des fins publicitaires."
+        "Votre conteneur, vos conversations et vos fichiers sont sur un serveur d'OVHcloud, dans la région choisie à la commande : France (UE), Canada ou Singapour. Avec le Canada ou Singapour, ils sont donc stockés hors de l'UE. Quelle que soit la région, des sauvegardes de sécurité sont aussi conservées en France. Vos conversations sont transmises à l'assistant que vous choisissez, avec votre propre compte et selon les conditions qui vous lient à lui : Anthropic (Claude), OpenAI (ChatGPT) ou Google (Gemini) ; ils peuvent les traiter hors de l'UE, notamment aux États-Unis. Vos données ne sont ni vendues ni utilisées à des fins publicitaires."
       ],
       [
         "Durée de conservation",
-        "Une conversation restée sans activité (une heure par défaut) est déplacée sur votre ordinateur, puis effacée du serveur dès que votre ordinateur a confirmé l'avoir reçue en entier ; vous pouvez désactiver ce déplacement dans les réglages, et les conversations restent alors sur le serveur jusqu'à ce que vous les supprimiez. Les fichiers de votre conteneur y restent jusqu'à ce que vous les supprimiez ou que votre compte soit fermé. Les sauvegardes du serveur, quand elles sont activées, sont remplacées en trois jours au plus. Les relevés de consommation et d'infractions peuvent être conservés comme justificatifs pendant la durée nécessaire à C2LY."
+        "Une conversation restée sans activité (une heure par défaut) est déplacée sur votre ordinateur, puis effacée du serveur dès que votre ordinateur a confirmé l'avoir reçue en entier ; vous pouvez désactiver ce déplacement dans les réglages, et les conversations restent alors sur le serveur jusqu'à ce que vous les supprimiez. Les fichiers de votre conteneur y restent jusqu'à ce que vous les supprimiez ou que votre compte soit fermé. Les sauvegardes du serveur, quand elles sont activées, sont remplacées au fur et à mesure : seules les plus récentes sont gardées (en règle générale, celles des trois derniers jours). Les relevés de consommation et d'infractions peuvent être conservés comme justificatifs pendant la durée nécessaire à C2LY."
       ],
       [
         "Vos droits",
@@ -64,7 +64,7 @@ const PRIVACY = {
       ],
       [
         "处理哪些数据",
-        "• 开通账号时填写的名字、你电脑的标识和名称、连接时间和连接 IP 地址。\n• 你的 Claude 登录：你在自己的容器里登录自己的 Claude 账号。登录信息保存在服务器上你的容器里，这样电脑关机后任务还能继续；它不进入服务器的备份，你可以随时退出登录。\n• 你和 Claude 的对话、你发上来的文件和 Claude 生成的文件，都在服务器上你的容器里。\n• 当你让任务在自己电脑上做时：Claude 为这个任务在你电脑上读取的文件、命令结果、网页内容和屏幕截图。\n• 你的用量（请求次数、token、估算费用）。\n• 被使用规则拦截的消息（保留一小段摘录作为证据）。"
+        "• 开通账号时填写的名字、你电脑的标识和名称、连接时间和连接 IP 地址。\n• 你的 Claude（或 ChatGPT、Gemini）登录：你在自己的容器里登录自己的账号。登录信息保存在服务器上你的容器里，这样电脑关机后任务还能继续；它不进入服务器的备份，你可以随时退出登录。\n• 你和 Claude 的对话、你发上来的文件和 Claude 生成的文件，都在服务器上你的容器里。\n• 当你让任务在自己电脑上做时：Claude 为这个任务在你电脑上读取的文件、命令结果、网页内容和屏幕截图。\n• 你的用量（请求次数、token、估算费用）。\n• 被使用规则拦截的消息（保留一小段摘录作为证据）。"
       ],
       [
         "目的与法律依据",
@@ -76,11 +76,11 @@ const PRIVACY = {
       ],
       [
         "接收方与跨境传输",
-        "服务器托管在法国的 OVHcloud（欧盟境内）。对话内容用你自己的 Claude 账号发送给 Anthropic（Claude），适用你与 Anthropic 之间的条款；Anthropic 可能在欧盟以外（包括美国）处理这些内容。你的数据不会被出售，也不会用于广告。"
+        "你的容器、对话和文件存放在 OVHcloud 的服务器上，位于你下单时选的服务区：法国（欧盟境内）、加拿大或新加坡。选加拿大或新加坡的，数据就存放在欧盟以外。无论选哪个服务区，安全备份都会另存一份在法国。对话内容用你自己的账号发送给你选的助手：Anthropic（Claude）、OpenAI（ChatGPT）或 Google（Gemini），适用你与它们之间的条款；它们可能在欧盟以外（包括美国）处理这些内容。你的数据不会被出售，也不会用于广告。"
       ],
       [
         "保存期限",
-        "一段时间没用的对话（默认一小时）会移到你的电脑上，等你的电脑确认完整收到后，再从服务器上清除；你可以在设置里关掉自动移动，那样对话会留在服务器上，直到你删除。容器里的文件一直保留，直到你删除或账号关闭。服务器备份（开启时）最多三天就被新的覆盖。用量和违规记录可能作为凭证，在 C2LY 需要的期限内保留。"
+        "一段时间没用的对话（默认一小时）会移到你的电脑上，等你的电脑确认完整收到后，再从服务器上清除；你可以在设置里关掉自动移动，那样对话会留在服务器上，直到你删除。容器里的文件一直保留，直到你删除或账号关闭。服务器备份（开启时）会不断被新的替换，只保留最近的几份（一般是最近三天的）。用量和违规记录可能作为凭证，在 C2LY 需要的期限内保留。"
       ],
       [
         "你的权利",
@@ -111,7 +111,7 @@ const PRIVACY = {
       ],
       [
         "What is processed",
-        "• The name given when your account was made, the identifier and name of your computers, connection times and the IP address you connect from.\n• Your Claude sign-in: you sign in to your own Claude account inside your container. The sign-in is kept in your container on the server, so that tasks go on while your computer is off; it is left out of the server's backups, and you can sign out at any time.\n• Your conversations with Claude, the files you send and the files Claude makes, in your container on the server.\n• When you ask for a task on your own computer: the files, command results, web pages and screenshots Claude reads there for that task.\n• Your usage (requests, tokens, estimated cost).\n• Messages stopped by the rules of use (a short excerpt is kept as evidence)."
+        "• The name given when your account was made, the identifier and name of your computers, connection times and the IP address you connect from.\n• Your Claude (or ChatGPT, Gemini) sign-in: you sign in to your own account inside your container. The sign-in is kept in your container on the server, so that tasks go on while your computer is off; it is left out of the server's backups, and you can sign out at any time.\n• Your conversations with Claude, the files you send and the files Claude makes, in your container on the server.\n• When you ask for a task on your own computer: the files, command results, web pages and screenshots Claude reads there for that task.\n• Your usage (requests, tokens, estimated cost).\n• Messages stopped by the rules of use (a short excerpt is kept as evidence)."
       ],
       [
         "Purposes and legal basis",
@@ -123,11 +123,11 @@ const PRIVACY = {
       ],
       [
         "Recipients and transfers",
-        "The server is hosted by OVHcloud in France (EU). Your conversations are sent to Anthropic (Claude) with your own Claude account, under the terms between you and Anthropic; Anthropic may process them outside the EU, including in the United States. Your data is not sold and not used for advertising."
+        "Your container, conversations and files are on an OVHcloud server in the region chosen with the order: France (EU), Canada or Singapore. With Canada or Singapore they are therefore stored outside the EU. Whatever the region, safety backups are also kept in France. Your conversations are sent to the assistant you choose, with your own account and under the terms between you and it: Anthropic (Claude), OpenAI (ChatGPT) or Google (Gemini); they may process them outside the EU, including in the United States. Your data is not sold and not used for advertising."
       ],
       [
         "Retention",
-        "A conversation left unused (one hour by default) is moved to your computer, then erased from the server once your computer has confirmed it holds all of it; you can turn this off in the settings, and conversations then stay on the server until you delete them. The files in your container stay until you delete them or your account is closed. The server's backups, when they are on, are replaced within three days. Usage and violation records may be kept as evidence for as long as C2LY needs them."
+        "A conversation left unused (one hour by default) is moved to your computer, then erased from the server once your computer has confirmed it holds all of it; you can turn this off in the settings, and conversations then stay on the server until you delete them. The files in your container stay until you delete them or your account is closed. The server's backups, when they are on, are replaced as new ones are made: only the most recent are kept (as a rule, those of the last three days). Usage and violation records may be kept as evidence for as long as C2LY needs them."
       ],
       [
         "Your rights",

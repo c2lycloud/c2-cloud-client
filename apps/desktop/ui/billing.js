@@ -99,7 +99,7 @@ function subscriptionTab(p) {
   if (!s.orders.length) { p.appendChild(el("p", "hint", escHtml(t("sub.none")))); return; }
   for (const o of s.orders) {
     const what = `${o.plan} · ${t(o.months === 1 ? "sub.month1" : "sub.months", { n: o.months })} · ${o.price}`;
-    const when = (o.paid_at ? dayText(o.paid_at) : "") + (o.test ? " · TEST" : "") + (o.state === "held" ? " · " + t("sub.held") : o.state === "review" ? " · " + t("sub.review") : o.end ? " · " + t("sub.until", { d: dayText(o.end) }) : "");
+    const when = (o.paid_at ? dayText(o.paid_at) : "") + (o.test ? " · TEST" : "") + (o.state === "held" ? " · " + t("sub.held") : o.state === "review" ? " · " + t("sub.review") : o.state === "refunded" ? " · " + t("sub.refunded") : o.end ? " · " + t("sub.until", { d: dayText(o.end) }) : "");
     let ctl = null;
     if (o.invoice) {
       ctl = el("button", "ghost small", ""); ctl.type = "button"; ctl.textContent = t("sub.invoice", { n: o.invoice });
