@@ -74,6 +74,21 @@
 
 可以删文件夹（连同里面的全部内容）。**请先让用户确认。**
 
+## 4.1 「/」菜单：云端的技能和命令
+
+```json
+→ {"t": "skill_list", "id": "sk-1"}
+← kind "skill_list"，text：
+  {"id": "sk-1", "skills": [{"name": "pdf", "desc": "Fill in forms", "kind": "skill", "from": "home"},
+                            {"name": "tools:fmt", "desc": "Format", "kind": "skill", "from": "plugin"}]}
+```
+
+列出 Claude Code 在云端能用的技能（`skills/<名字>/SKILL.md`）和命令（`commands/<名字>.md`）：主目录的 `.claude`、
+工作文件夹的 `.claude`、已启用的插件（名字是 `插件:技能`）。最多 300 个；命令子文件夹里的、标了
+`user-invocable: false` 的不列。
+使用时把 `/名字 参数` 当普通消息发给 **Claude 的云端对话**；ChatGPT 和 Gemini 不认识这些名字。
+`name` 和 `desc` 是用户自己写的文字，显示时请转义。0.1.70 之前的服务器不回答这个请求。
+
 ## 5. Claude 主动交给用户的文件
 
 Claude 做好一个成品文件（报告、表格、压缩包）时会发一个 `file` 事件（在对话里，`session` 是对话 ID）：
@@ -90,7 +105,7 @@ Claude 做好一个成品文件（报告、表格、压缩包）时会发一个 
 | 请求 | 每台设备同时最多 | 超过时 |
 |---|---|---|
 | `file_put` | 3 | `file_error`，`busy: the same request is still running; try again when it ends` |
-| `file_list` / `file_get` / `file_remove` | 8 | 同上 |
+| `file_list` / `file_get` / `file_remove` / `skill_list` | 8 | 同上 |
 
 ## 7. 其他数据操作
 

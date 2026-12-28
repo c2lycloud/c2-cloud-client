@@ -50,6 +50,7 @@
 | `file_put` | `id, seq, data, sum, last, name?, size?` | `file_part` / `file_done` / `file_error` |
 | `file_cancel` | `id` | — |
 | `file_list` | `id, path` | `file_list` / `file_error` |
+| `skill_list` | `id` | `skill_list {id, skills}` / `file_error`：云端对话里「/」能用的技能和命令 |
 | `file_get` | `id, path, offset` | `file_data` / `file_error` |
 | `file_remove` | `id, path` | `file_removed` / `file_error` |
 | `shell_run` | `id, command` | `shell_done` |

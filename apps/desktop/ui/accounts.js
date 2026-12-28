@@ -19,6 +19,7 @@ function useAccount(id, key = "") {
   if (typeof vaultForget === "function") vaultForget();
   if (typeof termForget === "function") termForget();
   if (typeof billingForget === "function") billingForget(); // the other account's subscription and tickets
+  if (typeof cqForget === "function") cqForget();
   drawAccount(); drawQuota();
 }
 async function switchAccount(id) {

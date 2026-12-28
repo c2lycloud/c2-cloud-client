@@ -150,7 +150,7 @@ App 主窗口没开时回 `ok: false`，`"the C2 window is not open"`。
 | `__prefs` | — | App 界面设置（`c2ly-` 开头的本地设置） |
 
 `control` 能发的消息：
-- **直接执行**：`chat_list`、`chat_send`、`chat_stop`、`chat_answer`、`chat_rewind`、`chat_history`、`chat_export`、`chat_transcript`、`chat_search`、`chat_rename`、`chat_archive`、`chat_refine`、`file_put`、`file_cancel`、`file_list`、`file_get`、`cloud_undo`、`sub_get`、`account_get`、`settings_get`、`instructions_get`、`memory_get`、`plugins_get`、`cloud_get`、`limit_resets`、`ticket_list`、`ticket_get`、`shop_get`、`term_*`、`report`、`account_ask`
+- **直接执行**：`chat_list`、`chat_send`、`chat_stop`、`chat_answer`、`chat_rewind`、`chat_history`、`chat_export`、`chat_transcript`、`chat_search`、`chat_rename`、`chat_archive`、`chat_refine`、`file_put`、`file_cancel`、`file_list`、`file_get`、`skill_list`、`cloud_undo`、`sub_get`、`account_get`、`settings_get`、`instructions_get`、`memory_get`、`plugins_get`、`cloud_get`、`limit_resets`、`ticket_list`、`ticket_get`、`shop_get`、`term_*`、`report`、`account_ask`
 - **先问用户**：`chat_delete`、`chat_share`、`file_remove`、`export_mine`、`shell_run`、`settings_set`、`instructions_set`、`memory_set`、`plugin_install`、`plugin_remove`、`sub_renew`、`invoice_open`、`limit_reset_use`、`ticket_new`、`ticket_reply`、`ticket_close`、`redeem_card`、`redeem_month`、`shop_order`
 - 其他一律拒绝（包括以后新增、还没归类的消息）。
 

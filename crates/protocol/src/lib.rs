@@ -477,6 +477,11 @@ pub enum ClientMsg {
         #[serde(default)]
         path: String,
     },
+    /// C2 Cloud: the skills and commands the owner may type after "/" in a cloud conversation:
+    /// their home's, their work folder's and those of their plugins. Answered with a `ChatEvent`
+    /// of kind `skill_list` (JSON {id, skills: [{name, desc, kind: "skill"|"cmd", from:
+    /// "home"|"project"|"plugin"}]}), or `file_error`.
+    SkillList { id: String },
     /// C2 Cloud: one part of a file of that work folder, from `offset`. Answered with a
     /// `ChatEvent` of kind `file_data` (JSON {id, offset, data, sum, last, size, at}:
     /// base64, the part's SHA-256, the whole file's size and when it was last written),
@@ -536,7 +541,7 @@ pub enum ClientMsg {
     /// account's container. Opens a new terminal (`term` empty; on the conversation
     /// `session`, if given) or attaches to one of the account's (`term`). Answered with
     /// `term_opened` {id, term, session} then `term_out` {term, data (base64)}, … and
-    /// `term_exit` {term, code}; or `term_error` {id, error}.
+    /// `term_exit` {term, code, why (if the server ended it)}; or `term_error` {id, error}.
     TermOpen {
         id: String,
         #[serde(default)]
@@ -972,13 +977,20 @@ pub struct ChatRecord {
     pub text: String,
 }
 
-/// The beginning of a reply and of its thinking, while they are being written.
+/// The beginning of a reply and of its thinking, while they are being written; before that, what
+/// the assistant is to be given once it has started.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SoFar {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub thinking: String,
+    /// The assistant is starting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
+    /// The owner's words that wait for it to start: in no history yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
 }
 
 /// Token and cost totals over a span of model requests. `cost_usd` is an estimate from

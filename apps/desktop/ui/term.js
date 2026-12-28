@@ -200,7 +200,7 @@ function onTerm(kind, text) {
       return;
     case "term_exit":
       termLost(v.term, "exit"); termGone(v.term);
-      if (v.term === termId) termEnded();
+      if (v.term === termId) termEnded(v.why);
       return;
     case "term_moved":
       termLost(v.term, "moved");
@@ -234,10 +234,10 @@ function onTerm(kind, text) {
 }
 
 /** The one shown is over. */
-function termEnded() {
+function termEnded(why) {
   termId = ""; termAt = null;
   if (termUi) termWrite("\r\n\x1b[90m" + t("term.ended") + "\x1b[0m\r\n");
-  termNote(t("term.endedNote"));
+  termNote(why ? serverText(String(why)) : t("term.endedNote"));
 }
 
 // The button shows where terminals can run: cloud conversations.

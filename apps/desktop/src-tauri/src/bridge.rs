@@ -125,10 +125,12 @@ const WINDOW_ONLY_CMDS: &[&str] = &[
     "quit_app", "zoom_page", "vscode_install", "client_command", "own_key", "bridge_reply", "bridge_answer", "bridge_programs", "bridge_forget",
 ];
 /// Requests to the server only the window may send: moving the account, a new sign-in code, Claude's
-/// sign-in, pairing a phone, and the link's own.
+/// sign-in, pairing a phone, the company quota, and the link's own.
 const WINDOW_ONLY_MSGS: &[&str] = &[
     "vault", "transfer_start", "login_code_new", "account_login", "account_code", "account_logout", "account_token", "account_token_login",
     "mobile_pair", "companion_pair_start", "companion_list", "companion_revoke",
+    // What costs the company money is for the person at the window, whatever a program was allowed.
+    "company_quota_get", "company_quota_set", "company_quota_accept", "company_quota_decline",
     "hello", "proof", "node_hello", "node_response", "node_stats", "echo",
 ];
 /// A `normal` program's own commands (beside `control`).
@@ -136,7 +138,7 @@ const NORMAL_CMDS: &[&str] = &["chat_send", "chat_stop", "stop_here", "chat_list
 /// Requests a `normal` program sends freely.
 const NORMAL_MSGS: &[&str] = &[
     "chat_list", "chat_send", "chat_stop", "chat_answer", "chat_rewind", "chat_history", "chat_export", "chat_transcript",
-    "chat_search", "chat_rename", "chat_archive", "chat_refine", "file_put", "file_cancel", "file_list", "file_get",
+    "chat_search", "chat_rename", "chat_archive", "chat_refine", "file_put", "file_cancel", "file_list", "file_get", "skill_list",
     "cloud_undo", "sub_get", "account_get", "settings_get", "instructions_get", "memory_get", "plugins_get", "cloud_get",
     "limit_resets", "ticket_list", "ticket_get", "shop_get", "term_open", "term_input", "term_resize", "term_close",
     "term_list", "report", "account_ask",
@@ -189,6 +191,17 @@ fn describe(t: &str, msg: &Value) -> String {
 /// The connection is started (anew, or as another account): its number, for `emit_of`.
 pub fn begin() -> u64 {
     state().begin()
+}
+
+/// Of what comes over the line, what no other program is told: the proxy it goes through, and what
+/// the customer has and spent of the company quota. `text`: what came, as it is.
+pub fn for_the_window(name: &str, text: &str) -> bool {
+    match name {
+        "c2ly-proxy" => true,
+        "c2ly-chat" => text.contains("company_quota")
+            && serde_json::from_str::<Value>(text).map_or(true, |v| v["kind"].as_str().is_some_and(|k| k.starts_with("company_quota"))),
+        _ => false,
+    }
 }
 
 /// Emit an event of the connection `link`, unless a newer one has begun. `window`: to that alone.
@@ -559,12 +572,26 @@ mod tests {
     }
 
     #[test]
+    fn no_program_hears_of_the_company_quota() {
+        let chat = |kind: &str, text: &str| json!({ "t": "event", "session": "s", "kind": kind, "text": text }).to_string();
+        for kind in ["company_quota", "company_quota_offer", "company_quota_error"] {
+            assert!(for_the_window("c2ly-chat", &chat(kind, "{}")), "{kind}");
+        }
+        assert!(!for_the_window("c2ly-chat", &chat("text", "what is a company_quota?")), "words are words");
+        assert!(for_the_window("c2ly-proxy", "x") && !for_the_window("c2ly-usage", "{}"));
+    }
+
+    #[test]
     fn no_program_touches_the_customers_own_key() {
         for scope in [Scope::Normal, Scope::Full] {
             for what in ["new", "forget", "have", "encrypt"] {
                 assert_eq!(verdict(scope, "own_key", &json!({ "what": what, "member": "m-1" })), Verdict::Deny);
             }
             assert_eq!(verdict(scope, "control", &json!({ "msg": { "t": "vault", "ask": { "op": "lock" } } })), Verdict::Deny);
+            for t in ["get", "set", "accept", "decline"] {
+                let msg = json!({ "t": format!("company_quota_{t}"), "allowed": true, "offer_id": "a".repeat(32) });
+                assert_eq!(verdict(scope, "control", &json!({ "msg": msg })), Verdict::Deny, "{t}: the company's money");
+            }
         }
     }
 

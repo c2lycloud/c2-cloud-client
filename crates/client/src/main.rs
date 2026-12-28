@@ -697,7 +697,7 @@ fn chat_print(current: &Current, line: String) {
         ("event", "tool_call") => println!("  -> {}", cut(s("text"))),
         ("event", "tool_result") => println!("     ok: {}", cut(s("text"))),
         ("event", "tool_error") => println!("     failed: {}", cut(s("text"))),
-        ("event", kind @ ("file_part" | "file_done" | "file_error" | "file_list" | "file_data" | "file_removed" | "shell_done" | "undo_done" | "undo_error" | "conv_ready" | "conv_data" | "conv_cleared" | "conv_cancelled" | "conv_part" | "conv_back" | "conv_error")) => {
+        ("event", kind @ ("file_part" | "file_done" | "file_error" | "file_list" | "skill_list" | "file_data" | "file_removed" | "shell_done" | "undo_done" | "undo_error" | "conv_ready" | "conv_data" | "conv_cleared" | "conv_cancelled" | "conv_part" | "conv_back" | "conv_error")) => {
             let answer = serde_json::from_str(&s("text")).unwrap_or_default();
             if let Some(tx) = FILE_ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 let _ = tx.send((kind.to_string(), answer));

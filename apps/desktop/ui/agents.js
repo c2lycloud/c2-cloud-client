@@ -48,7 +48,8 @@ function agentsRefresh() {
 function convAgent() {
   if (!current) return newAgent;
   const c = sessions.find((s) => s.id === current);
-  return (c && c.agent) || "claude";
+  // (Just begun and not in the list yet: the one it was sent to.)
+  return (c ? c.agent : (starts.get(current) || {}).agent) || "claude";
 }
 
 function drawAgentChip() {

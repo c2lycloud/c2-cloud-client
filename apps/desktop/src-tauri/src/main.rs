@@ -125,7 +125,7 @@ fn start(
         ];
         if let Some((rest, name)) = OF_THE_LINK.iter().find_map(|(p, name)| Some((line.strip_prefix(p)?, *name))) {
             if line == "status:stopped" || !mine.is_stopped() {
-                bridge::emit_of(&app2, link, name, rest, name == "c2ly-proxy");
+                bridge::emit_of(&app2, link, name, rest, bridge::for_the_window(name, rest));
             }
         } else if let Some(rest) = line.strip_prefix("activity:") {
             bridge::emit(&app2, "c2ly-activity", rest.to_string());

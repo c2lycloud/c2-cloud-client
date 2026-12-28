@@ -534,6 +534,7 @@ function cloudForget() {
 // Called when files may have appeared there (a turn ended, an upload arrived).
 function cloudFilesChanged() {
   if (typeof cloudFiles !== "undefined" && cloudFiles && !cloudFiles.then) cloudFiles = null; // the names @ offers are read again
+  if (typeof cloudSkills !== "undefined" && cloudSkills && !cloudSkills.asking) cloudSkills.at = 0; // and those / offers
   if (!(prefs.panel && ptab === "files") && !cardOpen("files")) return;
   if (!filesCloud()) return;
   clearTimeout(cloudTimer); cloudTimer = setTimeout(drawPanel, 500);

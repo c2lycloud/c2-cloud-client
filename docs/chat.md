@@ -103,6 +103,7 @@
 | `mark` | 一个 uuid | 一轮结束的标记，用于「从这里重来」（`chat_rewind.at`） |
 | `error` | 错误文字 | 例如 `stopped by the user`、限额提示，见 [limits-errors.md](limits-errors.md) |
 | `queued` | 说明文字 | 消息在排队（服务器忙或正在重启），稍后会自动执行 |
+| `starting` | JSON `{on, words}` | 助手正在启动（长对话要先载入，可能要几分钟）。`words` 是等着交给它的消息原文，每次都是全部，整体替换；助手收到后会来 `user` 事件，再把它们收起来。`on: false` 且 `words` 为空：启动结束或被停止。这期间可以照常发 `chat_stop`，消息会以 `error` 退回 |
 | `question` / `plan` / `approve` | JSON | 需要用户回答的卡片，见第 4 节 |
 | `answer` | JSON | 卡片已被回答（可能是别的设备回答的），把卡片收起来 |
 
@@ -182,8 +183,8 @@
 
 打开一个对话时要的那一页（不带 `before`）和对话事件走同一条队列，按先后排好：在它之前收到的、会存进记录的事件都已经在里面，在它之后收到的都是新的。所以做法很简单：收到事件就画，收到这一页就整页重画，不用比较，也不用先存着。
 
-- 正在写的回答还没有存下来，已经写出的部分在 `so_far: {text?, thinking?}` 里，接着来的是 `delta`。
-- 只在实时中出现的种类（`delta`、`status`、`tool_image`、`queued` 等）不在记录里，整页重画后不会再有。对话是否正在运行，看 `chat_sessions` 里的 `running`。
+- 正在写的回答还没有存下来，已经写出的部分在 `so_far: {text?, thinking?}` 里，接着来的是 `delta`。助手还在启动时，这里是 `so_far: {starting: true, waiting: [消息原文…]}`，含义同 `starting` 事件。
+- 只在实时中出现的种类（`delta`、`status`、`tool_image`、`queued` 等）不在记录里，整页重画后不会再有。对话是否正在运行，看 `chat_sessions` 里的 `running`（助手正在启动也算）。
 - 服务器暂时存不下的内容也在这一页的末尾，`id` 是 0；存下以后它才有自己的 `id`。一轮结束时还没存下，会收到一条 `error`（`part of this conversation could not be saved on the server; …`），请原样告诉用户。
 
 ## 6. 对话管理
