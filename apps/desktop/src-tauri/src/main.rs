@@ -347,7 +347,7 @@ async fn run_shell(root: String, command: String) -> Result<serde_json::Value, S
     #[cfg(windows)]
     let mut cmd = {
         let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", &command]);
+        c.args(["/C", &command]).creation_flags(c2ly_core::CREATE_NO_WINDOW);
         c
     };
     #[cfg(not(windows))]
@@ -456,19 +456,112 @@ fn backup_path(dir: &str, name: &str, part: bool) -> Result<std::path::PathBuf, 
     Ok(d.join(if part { format!("{name}.part") } else { name.to_string() }))
 }
 
+/// Whether `dir` is a folder itself (made when missing; a link to elsewhere is not one) that can
+/// be written to. Tried with a new file under a name of its own: nothing that is there is ever
+/// written to, and two that try at once do not meet.
+fn can_keep_in(dir: &std::path::Path) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TRIES: AtomicU64 = AtomicU64::new(0);
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut make = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700); // (conversations: for nobody else on this computer)
+    if let Err(e) = make.create(dir) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return false;
+        }
+    }
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let probe = dir.join(format!(".c2-write-test-{}-{}", std::process::id(), TRIES.fetch_add(1, Ordering::Relaxed)));
+    let wrote = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).and_then(|mut f| std::io::Write::write_all(&mut f, b"x"));
+    if wrote.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+        return false; // (not ours: left alone)
+    }
+    let gone = std::fs::remove_file(&probe);
+    wrote.is_ok() && gone.is_ok()
+}
+
+/// The folder an account's backups go to: one of the account's own in the folder its owner
+/// chose, while that is there and can be written to (a disk may be unplugged, or read-only),
+/// else `own`. Never the chosen folder itself: another account's copies may go there too, and
+/// tidying the one's would take the other's.
+fn backup_folder_of(own: PathBuf, chosen: Option<String>) -> Result<BackupFolder, String> {
+    let account = own.file_name().ok_or("no account to keep backups for")?;
+    let shown = |p: &std::path::Path| p.display().to_string();
+    let away = chosen.is_some();
+    if let Some(d) = chosen.map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()) {
+        let theirs = d.join(account);
+        if can_keep_in(&theirs) {
+            return Ok(BackupFolder { dir: shown(&theirs), own: shown(&own), away: false });
+        }
+    }
+    if let Some(up) = own.parent() {
+        std::fs::create_dir_all(up).map_err(|e| e.to_string())?;
+    }
+    if !can_keep_in(&own) {
+        return Err(format!("backups cannot be written to {}", own.display()));
+    }
+    Ok(BackupFolder { dir: shown(&own), own: shown(&own), away })
+}
+
+/// Where an account's backups go now (`dir`), the app's own folder for them (`own`), and whether
+/// one was chosen that they cannot go to (`away`).
+#[derive(Debug, serde::Serialize)]
+struct BackupFolder {
+    dir: String,
+    own: String,
+    away: bool,
+}
+
+/// A plain file that is there, open for adding to: the file itself, never what a link put in its
+/// place leads to (the system refuses or opens the link, so nothing can be changed in between).
+fn open_itself(p: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW | libc::O_NONBLOCK); // (a pipe would be waited for)
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut o, 0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let f = o.open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a plain file"));
+    }
+    Ok(f)
+}
+
+/// The folder a backup is written to is one itself, not a link put there since it was chosen.
+fn backup_dir_itself(dir: &str) -> Result<(), String> {
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()).then_some(()).ok_or_else(|| "the backup folder is not there any more".into())
+}
+
 /// Write one part of a backup arriving from the server (the first part starts the file).
 fn backup_append(dir: String, name: String, data: String, first: bool) -> Result<(), String> {
     use base64::Engine as _;
     use std::io::Write;
     let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())?;
     let p = backup_path(&dir, &name, true)?;
-    let mut f = if first { std::fs::File::create(&p) } else { std::fs::OpenOptions::new().append(true).open(&p) }.map_err(|e| e.to_string())?;
+    backup_dir_itself(&dir)?;
+    if first {
+        // A new file of its own, never one written through a link left under that name.
+        match std::fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+    let mut f = if first { new.open(&p) } else { open_itself(&p) }.map_err(|e| e.to_string())?;
     f.write_all(&bytes).map_err(|e| e.to_string())
 }
 
 /// The backup has arrived whole: it takes its name; its size.
 fn backup_finish(dir: String, name: String) -> Result<u64, String> {
     let (part, file) = (backup_path(&dir, &name, true)?, backup_path(&dir, &name, false)?);
+    backup_dir_itself(&dir)?;
     std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
     std::fs::metadata(&file).map(|m| m.len()).map_err(|e| e.to_string())
 }
@@ -491,7 +584,9 @@ fn backup_list(dir: String) -> Vec<serde_json::Value> {
 
 /// Remove one backup (the window keeps as many as the owner chose), or a part left over.
 fn backup_remove(dir: String, name: String, part: bool) -> Result<(), String> {
-    std::fs::remove_file(backup_path(&dir, &name, part)?).map_err(|e| e.to_string())
+    let p = backup_path(&dir, &name, part)?;
+    backup_dir_itself(&dir)?;
+    std::fs::remove_file(p).map_err(|e| e.to_string())
 }
 
 /// A piece of a backup, to send it back to the server: base64 of up to `len` bytes from
@@ -626,6 +721,10 @@ mod apart {
     use super::AppHandle;
     async fn off<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
         tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+    }
+    #[tauri::command]
+    pub async fn backup_folder(app: AppHandle, account: String, chosen: Option<String>) -> Result<super::BackupFolder, String> {
+        off(move || super::backup_folder_of(super::account_dir(&app, "backups", &account)?, chosen)).await
     }
     #[tauri::command]
     pub async fn backup_append(dir: String, name: String, data: String, first: bool) -> Result<(), String> {
@@ -766,11 +865,16 @@ fn download_show(path: String) -> Result<(), String> {
 /// synced, and only then given its name; nothing here removes one unless asked for
 /// that very conversation.
 fn conv_dir(app: &AppHandle, account: &str) -> Result<PathBuf, String> {
+    account_dir(app, "conversations", account)
+}
+
+/// A folder of the app's own for one account, beneath `kind`.
+fn account_dir(app: &AppHandle, kind: &str, account: &str) -> Result<PathBuf, String> {
     let plain = |s: &str| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !plain(account) {
         return Err("no account to keep conversations for".into());
     }
-    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("conversations").join(account))
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join(kind).join(account))
 }
 
 fn conv_id_ok(id: &str) -> bool {
@@ -1206,7 +1310,7 @@ fn open_in_editor(editor: String, root: String, rel: String, line: Option<u32>, 
         "jetbrains" => {
             let l = line.unwrap_or(1).to_string();
             for cli in ["rider", "idea", "webstorm", "pycharm", "clion", "goland", "phpstorm", "rustrover"] {
-                if std::process::Command::new(cli).args(["--line", &l]).arg(&path).spawn().is_ok() {
+                if c2ly_core::no_console(&mut std::process::Command::new(cli)).args(["--line", &l]).arg(&path).spawn().is_ok() {
                     return Ok(());
                 }
             }
@@ -1468,7 +1572,7 @@ fn main() {
             probe_link, apart::verify_download, set_consent, set_consent_deny, set_desktop, set_writes_in_folder, set_network, consent_reply,
             own_key, chat_send, chat_stop, stop_here, chat_list, chat_history, control, notify, open_url, set_keep_running, set_mcp, test_mcp, mcp_status, mcp_reconnect, import_mcp, open_in_editor, bridge_reply, bridge_answer, bridge_programs, bridge_forget, set_folders, default_folder, pick_folder, apply_update, list_dir, read_text,
             find_file, is_running, replay_state, save_text, set_hooks, new_worktree, installer_code, undo_change, read_attachment, pick_files, apart::file_stat, apart::file_read, apart::download_begin, apart::download_write, apart::download_end, download_show, clipboard_code, conv_begin, conv_write, conv_end, conv_digest, conv_list, conv_events, conv_search, conv_read, conv_remove, conv_adopt, set_member_name, seats, run_shell,
-            apart::backup_append, apart::backup_finish, apart::backup_list, apart::backup_remove, apart::backup_read, port_forward, port_stop, port_list, vscode::vscode_editors, vscode::vscode_install, terminal::client_command])
+            apart::backup_folder, apart::backup_append, apart::backup_finish, apart::backup_list, apart::backup_remove, apart::backup_read, port_forward, port_stop, port_list, vscode::vscode_editors, vscode::vscode_install, terminal::client_command])
         .build(tauri::generate_context!())
         .expect("error while building the C2LY Desk application")
         .run(|app, event| {
@@ -1533,6 +1637,66 @@ mod backup_name_tests {
             assert!(!super::backup_name_ok(bad), "{bad}");
         }
         assert!(super::backup_path("relative", "c2-backup-20261111-180000.tgz", false).is_err());
+    }
+
+    #[test]
+    fn backups_have_a_folder_without_anyone_choosing_one() {
+        let d = std::env::temp_dir().join(format!("c2-lbf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (own, theirs) = (d.join("backups/m-1"), d.join("chosen"));
+        let at = |own, chosen| super::backup_folder_of(own, chosen).map(|f| f.dir);
+        let (o, t) = (own.display().to_string(), theirs.display().to_string());
+        assert_eq!(at(own.clone(), None).unwrap(), o);
+        assert!(own.is_dir(), "made");
+        assert_eq!(at(own.clone(), Some(t.clone())).unwrap(), o, "the chosen one is not there");
+        let away = |c: Option<&String>| super::backup_folder_of(own.clone(), c.cloned()).unwrap().away;
+        assert!(away(Some(&t)) && !away(None), "and that is said");
+        assert!(!theirs.exists(), "and is not made up");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let in_theirs = theirs.join("m-1").display().to_string();
+        assert_eq!(at(own.clone(), Some(t.clone())).unwrap(), in_theirs, "a folder of the account's own in it");
+        assert_eq!(std::fs::read_dir(&in_theirs).unwrap().count(), 0, "nothing left of the trial");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |m| std::fs::set_permissions(&in_theirs, std::fs::Permissions::from_mode(m)).unwrap();
+            mode(0o500);
+            assert_eq!(at(own.clone(), Some(t.clone())).unwrap(), o, "there, but it cannot be written to");
+            mode(0o700);
+            // Links left there lead nowhere: neither the account's folder, nor a part's name.
+            let (else_, part) = (d.join("elsewhere"), "c2-backup-20261111-180000.tgz.part");
+            std::fs::create_dir_all(&else_).unwrap();
+            std::fs::write(else_.join("mine.txt"), "mine").unwrap();
+            std::os::unix::fs::symlink(else_.join("mine.txt"), std::path::Path::new(&in_theirs).join(part)).unwrap();
+            super::backup_append(in_theirs.clone(), "c2-backup-20261111-180000.tgz".into(), "eA==".into(), true).unwrap();
+            assert_eq!(std::fs::read_to_string(else_.join("mine.txt")).unwrap(), "mine");
+            // Put there between two parts, too.
+            let there = std::path::Path::new(&in_theirs).join(part);
+            std::fs::remove_file(&there).unwrap();
+            std::os::unix::fs::symlink(else_.join("mine.txt"), &there).unwrap();
+            assert!(super::backup_append(in_theirs.clone(), "c2-backup-20261111-180000.tgz".into(), "eA==".into(), false).is_err());
+            assert_eq!(std::fs::read_to_string(else_.join("mine.txt")).unwrap(), "mine");
+            std::fs::remove_dir_all(&in_theirs).unwrap();
+            std::os::unix::fs::symlink(&else_, &in_theirs).unwrap();
+            assert_eq!(at(own.clone(), Some(t.clone())).unwrap(), o, "a link to elsewhere");
+            assert_eq!(std::fs::read_dir(&else_).unwrap().count(), 1);
+            assert!(super::backup_append(in_theirs.clone(), "c2-backup-20261111-180000.tgz".into(), "eA==".into(), true).is_err(), "linked since");
+            std::fs::write(else_.join("c2-backup-20261111-180000.tgz"), "theirs").unwrap();
+            assert!(super::backup_remove(in_theirs.clone(), "c2-backup-20261111-180000.tgz".into(), false).is_err() && else_.join("c2-backup-20261111-180000.tgz").exists());
+            std::fs::remove_file(&in_theirs).unwrap();
+            // A pipe in a part's place is refused at once, not waited for.
+            assert_eq!(at(own.clone(), Some(t.clone())).unwrap(), in_theirs);
+            assert_eq!(std::fs::metadata(&in_theirs).unwrap().permissions().mode() & 0o777, 0o700);
+            let pipe = std::path::Path::new(&in_theirs).join(part);
+            assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+            assert!(super::backup_append(in_theirs.clone(), "c2-backup-20261111-180000.tgz".into(), "eA==".into(), false).is_err());
+            std::fs::remove_file(&pipe).unwrap();
+        }
+        // Asked for many times at once: always the same answer.
+        let all: Vec<_> = (0..16).map(|_| { let (own, t) = (own.clone(), t.clone()); std::thread::spawn(move || super::backup_folder_of(own, Some(t)).unwrap().dir) }).collect();
+        assert!(all.into_iter().all(|h| h.join().unwrap() == in_theirs));
+        assert_eq!(at(own, Some("relative".into())).unwrap(), o);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

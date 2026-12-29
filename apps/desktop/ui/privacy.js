@@ -1,7 +1,7 @@
 // The privacy notice (GDPR): shown before anything else on first start and whenever its
 // version changes. Declining closes the app at once; nothing connects before it is
 // accepted. It can be read again from the settings.
-const PRIVACY_VERSION = "2026-12-27";
+const PRIVACY_VERSION = "2026-12-29";
 const PRIVACY = {
   "fr": {
     "title": "Confidentialité et données personnelles",
@@ -33,7 +33,7 @@ const PRIVACY = {
       ],
       [
         "Durée de conservation",
-        "Une conversation restée sans activité (une heure par défaut) est déplacée sur votre ordinateur, puis effacée du serveur dès que votre ordinateur a confirmé l'avoir reçue en entier ; vous pouvez désactiver ce déplacement dans les réglages, et les conversations restent alors sur le serveur jusqu'à ce que vous les supprimiez. Les fichiers de votre conteneur y restent jusqu'à ce que vous les supprimiez ou que votre compte soit fermé. Les sauvegardes du serveur, quand elles sont activées, sont remplacées au fur et à mesure : seules les plus récentes sont gardées (en règle générale, celles des trois derniers jours). Les relevés de consommation et d'infractions peuvent être conservés comme justificatifs pendant la durée nécessaire à C2LY."
+        "Une conversation restée sans activité (une heure par défaut) est déplacée sur votre ordinateur, puis effacée du serveur dès que votre ordinateur a confirmé l'avoir reçue en entier ; vous pouvez désactiver ce déplacement dans les réglages, et les conversations restent alors sur le serveur jusqu'à ce que vous les supprimiez. Les fichiers de votre conteneur y restent jusqu'à ce que vous les supprimiez ou que votre compte soit fermé. Des sauvegardes quotidiennes du serveur, quand elles sont activées, seule la plus récente est gardée ; vos conversations sont en outre sauvegardées automatiquement chaque jour sur votre propre ordinateur. Les relevés de consommation et d'infractions peuvent être conservés comme justificatifs pendant la durée nécessaire à C2LY."
       ],
       [
         "Vos droits",
@@ -80,7 +80,7 @@ const PRIVACY = {
       ],
       [
         "保存期限",
-        "一段时间没用的对话（默认一小时）会移到你的电脑上，等你的电脑确认完整收到后，再从服务器上清除；你可以在设置里关掉自动移动，那样对话会留在服务器上，直到你删除。容器里的文件一直保留，直到你删除或账号关闭。服务器备份（开启时）会不断被新的替换，只保留最近的几份（一般是最近三天的）。用量和违规记录可能作为凭证，在 C2LY 需要的期限内保留。"
+        "一段时间没用的对话（默认一小时）会移到你的电脑上，等你的电脑确认完整收到后，再从服务器上清除；你可以在设置里关掉自动移动，那样对话会留在服务器上，直到你删除。容器里的文件一直保留，直到你删除或账号关闭。服务器的每日备份（开启时）只保留最新一份；你的对话每天还会自动备份到你自己的电脑上。用量和违规记录可能作为凭证，在 C2LY 需要的期限内保留。"
       ],
       [
         "你的权利",
@@ -127,7 +127,7 @@ const PRIVACY = {
       ],
       [
         "Retention",
-        "A conversation left unused (one hour by default) is moved to your computer, then erased from the server once your computer has confirmed it holds all of it; you can turn this off in the settings, and conversations then stay on the server until you delete them. The files in your container stay until you delete them or your account is closed. The server's backups, when they are on, are replaced as new ones are made: only the most recent are kept (as a rule, those of the last three days). Usage and violation records may be kept as evidence for as long as C2LY needs them."
+        "A conversation left unused (one hour by default) is moved to your computer, then erased from the server once your computer has confirmed it holds all of it; you can turn this off in the settings, and conversations then stay on the server until you delete them. The files in your container stay until you delete them or your account is closed. Of the server's daily backups, when they are on, only the newest is kept; your conversations are also backed up automatically to your own computer every day. Usage and violation records may be kept as evidence for as long as C2LY needs them."
       ],
       [
         "Your rights",

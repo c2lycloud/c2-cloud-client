@@ -933,7 +933,7 @@ function onResets(text, failed) {
   drawResets();
 }
 // ---- this computer's backups of the employee's conversations ----------------------------
-// With a folder chosen in the settings, once a day (and on demand) the
+// Always on: once a day (and on demand) the
 // server sends a copy of their conversations in parts, written there; the newest
 // `backupKeep` copies stay. A copy can be sent back to bring lost conversations back.
 // `run` counts the copies asked for; `id` is the name the one under way was asked for by, `dir`
@@ -948,23 +948,52 @@ function namedError(text) {
   return { error: text };
 }
 const b64size = (s) => Math.floor(s.replace(/=+$/, "").length * 3 / 4);
-const today = () => new Date().toISOString().slice(0, 10).replace(/-/g, "");
+/** Now, as this computer's own clock and calendar have it: {day: "2026-12-29", time: "11:55"}. */
+function clockHere(d = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return { day: `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`, time: `${p(d.getHours())}:${p(d.getMinutes())}` };
+}
+const today = () => clockHere().day.replace(/-/g, "");
+/** When a copy was made, by its name (c2-backup-YYYYMMDD-HHMMSS.tgz): the server names it in UTC. */
+function copyTime(name) {
+  const m = name.match(/(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/);
+  if (!m) return name;
+  const at = clockHere(new Date(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6])));
+  return at.day + " " + at.time;
+}
+/** The day of an account's last copy here: another account on this computer has its own. */
+const backupDay = (acct) => (prefs.backupDays || {})[acct] || "";
+/** Where an account's copies go: the folder the customer chose while it can be reached, else the
+ * app's own, made when it is not there. Nobody has to choose one for copies to be made.
+ * {dir, own: the app's own, away: one was chosen that cannot be reached now}. */
+const backupFolder = (acct) => invoke("backup_folder", { account: acct, chosen: prefs.backupDir || null });
 function maybeBackup(force) {
   // (Only once it is known whose line it is: asked for before, it would wait, and a line that broke
   // meanwhile would have it asked for twice.)
-  if (!lineUp() || !prefs.backupDir || lb.busy || (!force && prefs.backupDay === today())) return;
+  const acct = localAccount();
+  // (Files encrypted with the customer's own key: the server gives no plain copy of them.)
+  if (!force && typeof vaultOn === "function" && vaultOn()) return;
+  // (Today's went to the app's own folder for want of the chosen one: made again there once that is back.)
+  const done = !force && backupDay(acct) === today();
+  if (!lineUp() || !acct || lb.busy || done && !(prefs.backupAway || []).includes(acct)) return;
   const run = ++lb.run;
-  Object.assign(lb, { busy: true, error: "", got: null, id: newId("b"), dir: prefs.backupDir });
-  invoke("control", { msg: { t: "local_backup", id: lb.id } }).catch((e) => { if (run === lb.run) backupOver(serverText(String(e))); });
-  if (settingsOpen && currentTab === "backup") renderSettings();
+  Object.assign(lb, { busy: true, error: "", got: null, id: newId("b"), dir: "", chosen: prefs.backupDir, acct, away: false, auto: !force });
+  backupFolder(acct).then(({ dir, away }) => {
+    if (run !== lb.run) return; // (given up meanwhile: the line broke, or another account)
+    if (done && away) return backupOver("");
+    Object.assign(lb, { dir, away });
+    return invoke("control", { msg: { t: "local_backup", id: lb.id } });
+  }).catch((e) => { if (run === lb.run) backupOver(serverText(String(e))); });
+  if (settingsOpen && currentTab === "backup") renderSettingsSoft();
 }
-/** The copy under way comes to nothing: the next may be made, and what was written of it goes. */
-function backupOver(why) {
-  const got = lb.got;
+/** The copy under way comes to nothing: the next may be made, and what was written of it goes.
+ * `quiet`: the open settings are left as they are (the account is being left, half put away yet). */
+function backupOver(why, quiet) {
+  const got = lb.got, was = lb.busy;
   lb.run++; lb.busy = false; lb.got = null; lb.error = why;
   // After the writes already asked for: the next copy may have the same name.
   if (got && !got.whole) { got.over = true; lb.chain = lb.chain.then(() => invoke("backup_remove", { dir: got.dir, name: got.name, part: true })).catch(() => {}); }
-  if (why && settingsOpen && currentTab === "backup") renderSettings();
+  if (!quiet && (why || was) && settingsOpen && currentTab === "backup") renderSettingsSoft(); // (the button says it is under way)
 }
 /** The line it was coming over is gone, and the rest with it (all here already: only the disk is waited for). */
 function backupCut() { if (lb.busy && !(lb.got && lb.got.whole)) backupOver(t("lb.cut")); }
@@ -972,11 +1001,13 @@ function lineCut() { backupCut(); restoreCut(); exportCut(); waitsOver(t("set.cu
 setInterval(() => maybeBackup(false), 30 * 60 * 1000);
 function onBackupChunk(text) {
   let c; try { c = JSON.parse(text); } catch { return; }
-  if (!lb.busy || ofAnother(c.id, lb.id)) return; // of one that was given up
-  if (c.seq === 0 && (c.id == null || !lb.got)) lb.got = { dir: lb.dir, name: c.name, next: 0, bytes: 0, whole: false, over: false };
+  // Of one that was given up; or one that does not say whose it is, as very old servers do: it may
+  // be the former account's, and would be written among this one's copies.
+  if (!lb.busy || c.id !== lb.id) return;
+  if (c.seq === 0 && !lb.got) lb.got = { dir: lb.dir, name: c.name, next: 0, bytes: 0, whole: false, over: false };
   const got = lb.got, turn = acctTurn;
   if (!got || got.name !== c.name || got.next !== c.seq) {
-    if (c.id != null) backupOver(t("lb.gap")); // (it would wait for ever for the part that is missing)
+    backupOver(t("lb.gap")); // (it would wait for ever for the part that is missing)
     return;
   }
   got.next++; got.bytes += b64size(c.data);
@@ -992,11 +1023,19 @@ function onBackupChunk(text) {
     if (got === lb.got) backupOver(String(e)); else return invoke("backup_remove", { dir, name, part: true }).catch(() => {});
   });
 }
+/** Today's is made: of the account it was asked for (it may have a new number since), and in which
+ * folder; not when another folder was chosen meanwhile. */
+function backupNoted() {
+  if (lb.chosen !== prefs.backupDir) return;
+  prefs.backupDays = { ...prefs.backupDays, [lb.acct]: today() };
+  prefs.backupAway = [...(prefs.backupAway || []).filter((a) => a !== lb.acct), ...(lb.away ? [lb.acct] : [])];
+  savePrefs();
+}
 /** `turn`: the account it is of (another may be in use by the time it is written). `got`: that
  * copy; it is tidied where it was written, and says nothing of a folder chosen since. */
 async function backupDone(name, size, turn = acctTurn, got = null) {
   const dir = got ? got.dir : lb.dir;
-  if (turn === acctTurn && got === lb.got) { lb.busy = false; if (dir === prefs.backupDir) { prefs.backupDay = today(); savePrefs(); } }
+  if (turn === acctTurn && got === lb.got) { lb.busy = false; backupNoted(); }
   if (name) {
     // Only the newest ones stay, as many as the owner chose (at least one).
     const keep = Math.max(1, Math.min(30, +prefs.backupKeep || 7));
@@ -1004,16 +1043,18 @@ async function backupDone(name, size, turn = acctTurn, got = null) {
     for (const b of all.slice(keep)) await invoke("backup_remove", { dir, name: b.name, part: false }).catch(() => {});
     if (turn === acctTurn) invoke("control", { msg: { t: "local_backup_done", name, size } }).catch(() => {});
   }
-  if (settingsOpen && currentTab === "backup") renderSettings();
+  if (settingsOpen && currentTab === "backup") renderSettingsSoft();
 }
 /** The server has nothing to back up yet. */
 function backupEmpty(text) {
   let v = {}; try { v = JSON.parse(text); } catch {}
-  if (lb.busy && !lb.got && !ofAnother(v.id, lb.id)) backupDone(null, 0);
+  if (lb.busy && !lb.got && v.id === lb.id) backupDone(null, 0);
 }
 function backupError(text) {
   const v = namedError(text);
-  if (lb.busy && !ofAnother(v.id, lb.id)) backupOver(serverText(v.error));
+  // (Asked for by itself before it was known that the files are encrypted: nothing the customer did.)
+  const why = lb.auto && /encrypted with your own key/.test(String(v.error)) ? "" : serverText(v.error);
+  if (lb.busy && !ofAnother(v.id, lb.id)) backupOver(why); // (at worst made again in half an hour)
 }
 async function restoreBackup(name, dir = prefs.backupDir) { // (all of it from the folder it was shown in)
   const turn = acctTurn, left = () => turn !== acctTurn; // into the account it was asked for in
@@ -1178,19 +1219,16 @@ function backupTab(p) {
   p.appendChild(heading("set.backup"));
   p.appendChild(el("div", "hint", escHtml(t("lb.hint"))));
   const pick = el("button", "", ""); pick.type = "button"; pick.textContent = t("lb.change");
-  pick.addEventListener("click", async () => { const d = await invoke("pick_folder").catch(() => null); if (d) { if (d !== prefs.backupDir) delete prefs.backupDay; prefs.backupDir = d; savePrefs(); renderSettings(); } });
-  p.appendChild(row(t("lb.folder"), prefs.backupDir || t("lb.none"), pick));
+  pick.addEventListener("click", async () => { const d = await invoke("pick_folder").catch(() => null); if (d) { if (d !== prefs.backupDir) delete prefs.backupDays; prefs.backupDir = d; savePrefs(); renderSettings(); maybeBackup(false); } });
+  const acct = localAccount(), where = row(t("lb.folder"), "…", pick);
+  p.appendChild(where);
   const keep = el("input"); keep.type = "number"; keep.min = 1; keep.max = 30; keep.value = prefs.backupKeep || 7; keep.style.width = "70px";
   keep.addEventListener("change", () => { prefs.backupKeep = Math.max(1, Math.min(30, Math.round(+keep.value || 7))); keep.value = prefs.backupKeep; savePrefs(); });
   p.appendChild(row(t("lb.keep"), t("lb.keepD"), keep));
   const now = el("button", "primary", ""); now.type = "button"; now.textContent = t(lb.busy ? "lb.working" : "lb.now"); now.disabled = lb.busy || !lineUp();
-  now.addEventListener("click", async () => {
-    // No folder chosen yet: chosen now, then the backup goes (one step, not a dead button).
-    if (!prefs.backupDir) { const d = await invoke("pick_folder").catch(() => null); if (!d) return; prefs.backupDir = d; savePrefs(); }
-    maybeBackup(true);
-  });
+  now.addEventListener("click", () => maybeBackup(true));
   if (!online) p.appendChild(el("div", "note", escHtml(t("cc.offline"))));
-  p.appendChild(row(t("lb.nowT"), prefs.backupDay ? t("lb.last", { d: prefs.backupDay.replace(/(\d{4})(\d{2})(\d{2})/, "$1-$2-$3") }) : t("lb.never"), now));
+  p.appendChild(row(t("lb.nowT"), backupDay(acct) ? t("lb.last", { d: backupDay(acct).replace(/(\d{4})(\d{2})(\d{2})/, "$1-$2-$3") }) : t("lb.never"), now));
   if (lb.error) p.appendChild(el("div", "note err", escHtml(lb.error)));
   if (lb.said) p.appendChild(el("div", "note" + (lb.said.err ? " err" : ""), escHtml(lb.said.why)));
   // All of the account's own data in one file (conversations, memory, instructions,
@@ -1215,15 +1253,19 @@ function backupTab(p) {
   p.appendChild(row(t("im.title"), im.note || t("im.hint"), imb));
   const list = el("div", "", "");
   p.appendChild(list);
-  if (!prefs.backupDir) return;
-  const dir = prefs.backupDir;
-  invoke("backup_list", { dir }).then((all) => {
+  if (!acct) { where.remove(); return; } // (not connected yet: whose copies is not known)
+  backupFolder(acct).then(async ({ dir, own, away }) => {
+    const said = where.querySelector("small");
+    said.textContent = dir + (away ? " · " + t("lb.away", { d: prefs.backupDir }) : "");
+    // Copies from before each account had a folder of its own lie in the chosen one itself.
+    const at = async (from) => (await invoke("backup_list", { dir: from }).catch(() => [])).map((b) => ({ ...b, from }));
+    // And from before a folder was chosen, or while it could not be reached, in the app's own.
+    const all = (await Promise.all([...new Set([dir, own, prefs.backupDir].filter(Boolean))].map(at))).flat().sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
     if (!all.length) { list.appendChild(el("div", "hint", escHtml(t("lb.empty")))); return; }
     for (const b of all) {
-      const when = b.name.slice(10, 25).replace(/(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/, "$1-$2-$3 $4:$5");
       const r = el("button", "", ""); r.type = "button"; r.textContent = t(lb.restoring ? "lb.restoring" : "lb.restore"); r.disabled = lb.restoring || !lineUp();
-      r.addEventListener("click", () => restoreBackup(b.name, dir));
-      list.appendChild(row(when, (b.size / 1048576).toFixed(1) + " MB", r));
+      r.addEventListener("click", () => restoreBackup(b.name, b.from));
+      list.appendChild(row(copyTime(b.name), (b.size / 1048576).toFixed(1) + " MB", r));
     }
   }).catch(() => {});
 }
@@ -1874,12 +1916,28 @@ function whoFor() {
   if (!turn || turn.who || typeof agentsOn !== "function" || !agentsOn()) return;
   turn.who = true; add(whoLine(convAgent()));
 }
-function newTurn() { closeTurn(); turn = { group: null, streaming: null, thinking: null, lastTool: null, steps: 0, started: Date.now(), edits: new Map() }; }
+function newTurn() { closeTurn(); turn = { group: null, streaming: null, thinking: null, lastTool: null, steps: 0, started: Date.now(), edits: new Map(), asked: new Map(), writes: false }; }
 // What a turn changed, counted as its steps come: file → lines added and removed.
 function noteEdit(path, added, removed) {
   if (!turn || !path) return;
   const e = turn.edits.get(path) || { a: 0, r: 0 };
   e.a += added || 0; e.r += removed || 0; turn.edits.set(path, e);
+}
+// An edit is counted once it is done, in the turn it was asked in: one that was refused, that
+// failed, or that was still waiting for the user's answer when the turn ended, changed nothing.
+// Claude Code's own steps (C2 Cloud) are known by their id.
+function editDone(v) {
+  const e = turn && turn.asked.get(v.id);
+  if (!e) return;
+  turn.asked.delete(v.id);
+  if (!v.error) noteEdit(e.path, e.added, e.removed);
+}
+// The tools on this computer: the results carry no id and come in any order, but that of an edit
+// says which file it was: "edited a.js (1 replaced)", "wrote 12 bytes to a.js" (and, for Claude's
+// memory, "edited a.md (1 replacement(s))", "wrote a.md (12 bytes)").
+function editedPath(text) {
+  const m = text.match(/^edited (.+?) \(\d+ replace(?:d|ment\(s\))\)/) || text.match(/^wrote \d+ bytes to (.+?)(?: \[PostToolUse hook\] .*)?$/) || text.match(/^wrote (.+) \(\d+ bytes\)$/);
+  return m ? m[1] : "";
 }
 // After the turn, one line: "Changed 2 files +82 −179 ›", opening the panel's Changes.
 function changesCard(edits) {
@@ -2119,7 +2177,6 @@ function render(kind, text) {
       d.dataset.k = /^fs_(read|list|search)$|^read_bytes$/.test(tn) ? "read" : /^fs_(edit|write)$/.test(tn) ? "edit"
         : /^(exec|job_)/.test(tn) ? "run" : /^browser_/.test(tn) ? "web" : (tn === "screen_capture" || /^desktop_/.test(tn)) ? "screen" : tn.includes("__") ? "mcp" : "";
       d.querySelector("summary").textContent = toolLine(text);
-      if (/^fs_(edit|write)\(/.test(text)) { const m = text.match(/^fs_(?:edit|write)\(\s*"?([^",)]+)/); noteEdit(m ? m[1] : "?", 0, 0); }
       if (/^fs_(edit|write)\(/.test(text) && !sink) {
         // Its diff, and the undo, are in the panel's Changes tab.
         const go = el("button", "seediff"); go.type = "button"; go.textContent = t("tool.seeDiff");
@@ -2128,6 +2185,7 @@ function render(kind, text) {
       }
       d.querySelector("pre").textContent = text;
       group().querySelector(".list").appendChild(d);
+      if (d.dataset.k === "edit") turn.writes = true;
       turn.lastTool = d; turn.steps++; convStats.steps++;
       markLive(d);
       updateGroup();
@@ -2140,7 +2198,7 @@ function render(kind, text) {
       const d = stepCard(v);
       group().querySelector(".list").appendChild(d);
       if (v.id) stepCards.set(v.id, d);
-      if (/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(v.name || "")) noteEdit(v.path, v.added, v.removed);
+      if (/^(Write|Edit|MultiEdit|NotebookEdit)$/.test(v.name || "")) { if (v.id) turn.asked.set(v.id, v); else noteEdit(v.path, v.added, v.removed); }
       turn.steps++; convStats.steps++;
       updateGroup();
       keepBottom();
@@ -2149,6 +2207,7 @@ function render(kind, text) {
     case "step_done": {
       let v = {}; try { v = JSON.parse(text); } catch {}
       if (typeof cloudStepDone === "function") cloudStepDone(v, !renderAt);
+      editDone(v);
       const d = stepCards.get(v.id);
       if (!d) return;
       stepCards.delete(v.id);
@@ -2228,6 +2287,7 @@ function render(kind, text) {
     case "tool_error":
       // A connection that dropped and came back is not the step's fault: say so plainly.
       if (kind === "tool_error" && /the device disconnected during this call/.test(text)) { kind = "tool_result"; text = serverText(text); }
+      else if (kind === "tool_result" && turn && turn.writes) noteEdit(editedPath(text), 0, 0);
       // The history keeps no pictures: an image file is read again from this computer.
       if (turn && turn.lastTool && text === "[image]" && !turn.lastTool.dataset.img) localToolImage(turn.lastTool);
       if (turn && turn.lastTool) {
@@ -2409,7 +2469,8 @@ function drawStart() {
   tickLive(); placeLive(); keepBottom();
 }
 // "Claude is working…", or ChatGPT, or Gemini: whoever works in the open conversation.
-const agentShown = () => (typeof convAgent === "function" ? agentName(convAgent()) : "Claude");
+// (A new conversation that is still waited for: the one its message went to. The choice for the next one is back at Claude.)
+const agentShown = () => (typeof convAgent === "function" ? agentName((!current && newFor && (sentLog.get(newFor) || {}).agent) || convAgent()) : "Claude");
 const workingText = () => t((starts.get(current) || {}).on ? "chat.starting" : "chat.working", { n: agentShown() });
 function tickLive() {
   if (live) live.querySelector(".t").textContent = workingText() + " " + secs(Math.floor((Date.now() - liveSince) / 1000) * 1000).replace(/\.0s$/, "s");
@@ -3223,7 +3284,7 @@ function drawPlaceChip() {
       const top = el("span", "mtop", ""); top.append(svgIcon(ic), el("span", "", escHtml(t(name))), el("span", "mtag", escHtml(t(tag))));
       nm.append(top, el("small", "mdesc", escHtml(t(d))));
       b.append(nm, el("span", "tick", on ? "✓" : ""));
-      b.addEventListener("click", () => { closeMenu(); newPlace = v; drawPlaceChip(); });
+      b.addEventListener("click", () => { closeMenu(); closePopup(); newPlace = v; drawPlaceChip(); }); // (the "/" list was of the other place)
       m.appendChild(b);
     }
     wrap.appendChild(m);
@@ -4182,7 +4243,7 @@ function accountLeft() {
   cloudFiles = null; cloudSkills = null;
   if (reportDlg) { reportDlg.remove(); reportDlg = null; }
   // A copy of the one's conversations or files that is being made, or put back, is not the other's.
-  backupOver("");
+  backupOver("", true);
   if (lb.restoring || lb.asked) restoreOver(t("lb.rleft")); else lb.said = null;
   if (imWait) imWait.reject(new Error("another account is in use now")); imWait = null; Object.assign(im, { busy: false, note: "" });
   if (ex.busy) mineExportFailed(""); Object.assign(ex, { error: "", path: "", old: false });
@@ -4307,7 +4368,7 @@ async function sendNow(id) {
       if (!(await restoreSince(rewindFrom.session, rewindFrom.since)) || left()) return;
     }
     // (A command is one only at the very start: what `!` commands said goes with the next message.)
-    if (!inCloud || !/^\/[\w:.-]+(\s|$)/.test(text)) text = takeShellNotes(at.draft) + text;
+    if (!inCloud || !/^\/[^\s/]+(\s|$)/.test(text)) text = takeShellNotes(at.draft) + text;
     if (!current) { wantNew = true; newFor = id; newKnown = known; echoText = text; rewindSent = false; }
     const images = images0.map(({ media_type, data }) => ({ media_type, data }));
     sentImages = images0.map((a) => a.url);

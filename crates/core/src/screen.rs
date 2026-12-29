@@ -96,6 +96,8 @@ $small.Dispose(); $bmp.Dispose()
     let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16);
     let out = tokio::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
+        // No console window: it would come up over what is to be seen, and be in the picture.
+        .creation_flags(crate::CREATE_NO_WINDOW)
         .output()
         .await
         .context("running powershell")?;
@@ -131,6 +133,34 @@ fn jpeg_size(b: &[u8]) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    /// On Windows every console program the app starts says that it wants no window: one that does
+    /// not puts a terminal over the screen, and into the picture Claude takes of it.
+    #[test]
+    fn no_console_program_opens_a_window_on_windows() {
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut seen, mut bare) = (0, vec![]);
+        for dir in [here.join("src"), here.join("../../apps/desktop/src-tauri/src")] {
+            for f in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|x| x == "rs")) {
+                let text = std::fs::read_to_string(&f).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                for (n, line) in lines.iter().enumerate() {
+                    let console = ["powershell", "cmd", "taskkill", "tasklist"].iter().any(|p| line.contains(&format!("Command::new(\"{p}\")")));
+                    // (What only a test starts is seen by nobody.)
+                    if !console || line.contains(".contains(") || lines[..n].iter().rev().take(60).any(|l| l.contains("#[test]") || l.contains("#[tokio::test]")) {
+                        continue;
+                    }
+                    seen += 1;
+                    let near = lines[n..(n + 25).min(lines.len())].join("\n");
+                    if !line.contains("no_console(") && !near.contains("CREATE_NO_WINDOW") {
+                        bare.push(format!("{}:{}", f.display(), n + 1));
+                    }
+                }
+            }
+        }
+        assert!(bare.is_empty(), "these open a terminal window: {bare:?}");
+        assert!(seen >= 10, "the places are still found ({seen})");
+    }
+
     use super::*;
 
     #[test]

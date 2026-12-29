@@ -54,6 +54,17 @@ pub async fn run_m2(
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// The app has no console: on Windows a console program it starts would open one of its own, over
+/// what the user (or Claude, looking at the screen) is looking at. Elsewhere nothing changes.
+pub fn no_console(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// The invite or seat card a download carried in its file name, as the company's join
 /// page names it (`C2_setup_K7QM3XPA.exe`; a browser may add ` (1)`): the code in its
 /// usual form (`K7QM-3XPA`, `ABCD-EFGH-JKLM-NPQR`). None for an installer without one

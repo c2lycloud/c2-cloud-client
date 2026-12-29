@@ -151,7 +151,7 @@ async fn get() -> Result<Arc<Browser>> {
 fn running() -> Vec<(u32, Option<u16>)> {
     let profile = profile_dir().to_string_lossy().to_string();
     let out = if cfg!(target_os = "windows") {
-        std::process::Command::new("powershell")
+        crate::no_console(&mut std::process::Command::new("powershell"))
             .args(["-NoProfile", "-NonInteractive", "-Command",
                 "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' or Name='msedge.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"])
             .output()
@@ -176,7 +176,7 @@ fn parse_running(line: &str, profile: &str) -> Option<(u32, Option<u16>)> {
 
 fn kill(pid: u32) {
     if cfg!(target_os = "windows") {
-        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+        let _ = crate::no_console(&mut std::process::Command::new("taskkill")).args(["/PID", &pid.to_string(), "/T", "/F"]).output();
     } else {
         let _ = std::process::Command::new("kill").arg(pid.to_string()).output();
     }
