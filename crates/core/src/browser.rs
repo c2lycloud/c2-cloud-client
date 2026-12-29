@@ -145,16 +145,25 @@ async fn get() -> Result<Arc<Browser>> {
     Ok(b)
 }
 
+/// Run a console program to its end, without a window popping up for it on Windows.
+fn quiet(cmd: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::CREATE_NO_WINDOW);
+    }
+    cmd.output()
+}
+
 /// A Chrome or Edge on C2's profile that an earlier C2 left running (pid, DevTools port).
 /// Starting another with the same profile would only open one more window in it, with
 /// no way to drive it: so it is adopted when its port answers, and closed when not.
 fn running() -> Vec<(u32, Option<u16>)> {
     let profile = profile_dir().to_string_lossy().to_string();
     let out = if cfg!(target_os = "windows") {
-        std::process::Command::new("powershell")
+        quiet(std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command",
-                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' or Name='msedge.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"])
-            .output()
+                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' or Name='msedge.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"]))
     } else {
         std::process::Command::new("ps").args(["-axo", "pid=,args="]).output()
     };
@@ -176,7 +185,7 @@ fn parse_running(line: &str, profile: &str) -> Option<(u32, Option<u16>)> {
 
 fn kill(pid: u32) {
     if cfg!(target_os = "windows") {
-        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+        let _ = quiet(std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]));
     } else {
         let _ = std::process::Command::new("kill").arg(pid.to_string()).output();
     }
