@@ -96,6 +96,7 @@ $small.Dispose(); $bmp.Dispose()
     let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16);
     let out = tokio::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &encoded])
+        .creation_flags(crate::CREATE_NO_WINDOW) // its window would be in the picture
         .output()
         .await
         .context("running powershell")?;
