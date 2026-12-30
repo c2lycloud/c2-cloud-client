@@ -3251,6 +3251,7 @@ const PC_IC = "M4 5h16v10H4zM9 19h6M12 15v4";
 function drawPlaceChip() {
   drawPermMode();
   if (typeof drawAgentChip === "function") drawAgentChip();
+  if (typeof drawLeadChip === "function") drawLeadChip();
   const b = E("placechip"); if (!b) return;
   b.hidden = !cloudOn();
   if (b.hidden) return;

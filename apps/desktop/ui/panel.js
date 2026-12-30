@@ -30,6 +30,7 @@ function setPanel(open) {
 }
 function togglePanel() { setPanel(!prefs.panel); }
 E("paneltoggle").addEventListener("click", togglePanel);
+E("leadchip").addEventListener("click", () => leadShow());
 E("panelclose").addEventListener("click", () => setPanel(false));
 E("panel").style.width = (prefs.panelWidth || 400) + "px";
 // Floating, as the official app's pane can be: a card over the conversation, moved by

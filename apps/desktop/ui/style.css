@@ -850,6 +850,8 @@ button.rm:hover { color: var(--err); background: var(--hover); } button.rm:disab
 .ptasks .tback:hover, .ptasks .tlink:hover { color: var(--fg); }
 .ptasks .tstop { padding: 2px 8px; font-size: 12px; flex-shrink: 0; }
 .ptasks .ttask { border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; margin-bottom: 8px; }
+.ptasks .tsay { display: block; width: 100%; text-align: left; background: none; color: var(--fg); font: inherit; cursor: pointer; }
+.ptasks .tsay:hover { background: var(--panel2); }
 .ptasks .tstate { color: var(--muted); font-weight: 600; }
 .ptasks .tstate.on { color: var(--accent); } .ptasks .tstate.ok { color: var(--ok); } .ptasks .tstate.bad { color: var(--err); }
 .ptasks .tused { flex: 1; color: var(--faint); font-size: 12px; white-space: nowrap; }

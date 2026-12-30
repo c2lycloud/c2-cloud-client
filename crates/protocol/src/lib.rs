@@ -868,6 +868,9 @@ pub struct Lead {
     /// The conversation of a step -> the main conversation that handed its task out.
     #[serde(default)]
     pub steps: std::collections::BTreeMap<String, String>,
+    /// No new ones: not switched on for this customer. The tasks there are stay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
 }
 
 /// How the customer sorts their conversations (part of `ChatSessions`).

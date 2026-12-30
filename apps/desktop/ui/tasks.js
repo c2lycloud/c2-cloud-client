@@ -6,7 +6,7 @@
 // Everything here follows `lead` in the server's list of conversations. A server that says
 // nothing there (an older one, or one without that part) gets no new message, and
 // the panel and the list are as they were.
-let lead = null;               // {auto, steps: {conversation of a step: the one that asked}}; null: no tasks here
+let lead = null;               // {auto, steps: {conversation of a step: the one that asked}, off: no new ones}; null: no tasks here
 let leadFresh = false;         // heard on this connection: only then is anything asked for
 let leadAsked = null;          // the conversation whose tasks this connection follows
 let leadSees = null;           // {main, tasks, skew} or {main, error}: the last answer
@@ -29,15 +29,16 @@ function leadMain() {
 /** What the server said with the list of conversations. */
 function leadHeard(l) {
   const auto = lead && lead.auto;
-  lead = l ? { auto: l.auto !== false, steps: l.steps || {} } : null;
+  lead = l ? { auto: l.auto !== false, steps: l.steps || {}, off: !!l.off } : null;
   leadFresh = !!lead;
   if (!lead) { leadAsked = null; leadSees = null; leadStops(); }
+  drawLeadChip();
   if ((lead && lead.auto) !== auto && settingsOpen) renderSettingsSoft();
 }
 /** The connection changed: the server follows nothing for this computer any more. */
 function leadOffline() { leadFresh = false; leadAsked = null; leadStops(); }
 /** Another account is in use: nothing of the former one stays. */
-function leadForget() { leadOffline(); lead = null; leadSees = null; leadOpen.clear(); leadUnder = new Map(); leadShownStep = null; }
+function leadForget() { leadOffline(); lead = null; leadSees = null; leadOpen.clear(); leadUnder = new Map(); leadShownStep = null; drawLeadChip(); }
 function leadStops(id) {
   for (const [k, timer] of leadStopping) if (id === undefined || k === id) { clearTimeout(timer); leadStopping.delete(k); }
 }
@@ -134,16 +135,16 @@ function drawTasks(body) {
   const main = leadMain();
   const sees = leadSees && leadSees.main === main ? leadSees : null;
   // Drawn again only when it says something else: a push must not take a press away.
-  const sig = JSON.stringify([LANG, main, current, sees && (sees.error || sees.tasks), [...leadStopping.keys()]]);
+  const sig = JSON.stringify([LANG, main, current, sees && (sees.error || sees.tasks), leadHere(), [...leadStopping.keys()]]);
   if (body.firstElementChild && body.firstElementChild.leadSig === sig) return leadTick();
   const box = el("div", "ptasks", "");
   box.leadSig = sig;
   const line = (cls, text) => { const d = el("div", cls, ""); d.textContent = text; return d; };
   const press = (cls, text, f) => { const b = el("button", cls, ""); b.type = "button"; b.textContent = text; b.addEventListener("click", f); return b; };
   if (main && main !== current) box.appendChild(press("tback", t("tasks.back"), () => openConv(main)));
-  if (!main || (sees && sees.tasks && !sees.tasks.length)) box.appendChild(line("thint", t("tasks.none")));
+  if (!main || (sees && sees.tasks && !sees.tasks.length)) leadGuide(box, line, press, main);
   else if (!sees) box.appendChild(line("thint", t("tasks.loading")));
-  else if (sees.error) box.appendChild(line("thint", sees.error));
+  else if (sees.error) box.append(line("thint", sees.error), press("ghost tstop", t("tasks.again"), leadAgain));
   else {
     const live = leadLive().length;
     if (live) {
@@ -155,6 +156,45 @@ function drawTasks(body) {
   }
   body.replaceChildren(box);
   leadTick();
+}
+/** How to hand out work, where there is none yet: three requests to begin with. */
+function leadGuide(box, line, press, main) {
+  if ((main && main !== current) || !leadHere()) return void box.appendChild(line("thint", t("tasks.none")));
+  box.append(line("tstate", t("tasks.guide")), line("thint", t("tasks.guideD")));
+  for (const k of LEAD_SAYS) {
+    const b = press("ttask tsay", "", () => leadSay(t("tasks.say." + k)));
+    b.append(line("tstate", t("tasks.guide." + k)), line("tat", t("tasks.guide." + k + "D")));
+    box.appendChild(b);
+  }
+  box.appendChild(line("thint", t("tasks.guideMore")));
+}
+const LEAD_SAYS = ["one", "many", "look"];
+/** Put before what is typed already, in the place of another of the three, for the customer to
+ *  finish and send. */
+function leadSay(words) {
+  if (!current && !convCloud()) { closePopup(); newPlace = "cloud"; drawPlaceChip(); }
+  const i = E("input"), before = LEAD_SAYS.map((k) => t("tasks.say." + k)).find((w) => i.value.startsWith(w));
+  setInput(words + (before ? i.value.slice(before.length) : i.value));
+  i.dispatchEvent(new Event("input")); // what follows what is typed: the menu of commands, the look of a "!" line
+  i.focus();
+  i.setSelectionRange(i.value.length, i.value.length);
+}
+/** Asks again for what could not be read. Without a connection nothing would come: it stays as it is. */
+function leadAgain() {
+  if (!leadFresh) return tell(t("tasks.offline"));
+  leadAsked = leadSees = null;
+  leadSync(); leadDraw();
+}
+/** Whether the conversation can hand out tasks: in the cloud. A new one goes there for it. */
+const leadHere = () => !!lead && !lead.off && cloudOn() && (!current || convCloud());
+function drawLeadChip() {
+  const b = E("leadchip"), hide = !leadHere();
+  if (!b || b.hidden === hide) return;
+  b.hidden = hide; leadDraw(); // the page says how only where it can be done
+}
+function leadShow() {
+  if (cardOpen("tasks")) { drawCards(); cardEl("tasks").style.zIndex = String(++cardZ); return; }
+  ptab = "tasks"; setPanel(true);
 }
 function leadTask(k, line, press) {
   const d = el("section", "ttask" + (k.live ? "" : " over"), "");
