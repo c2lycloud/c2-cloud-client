@@ -278,7 +278,7 @@ pub async fn call(tool: &str, a: &Value) -> Result<Value> {
     if !enabled() {
         return Err(anyhow!(
             "using the mouse and keyboard is switched off on this computer. Tell the user, in their language: to let you do it, \
-             switch on Settings → Permissions → \"Let Claude use the mouse and keyboard\" in C2. Do not retry before that."
+             switch on Settings → Permissions → \"Let the assistant use the mouse and keyboard\" in C2. Do not retry before that."
         ));
     }
     let r = imp::call(tool, a).await?;
