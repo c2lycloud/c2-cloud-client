@@ -112,7 +112,7 @@ code { font: 12.5px ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 .notices .when { display: block; font-size: 11px; color: var(--faint); margin-bottom: 3px; }
 .acct { min-width: 0; flex: 1 1 auto; padding: 4px 8px; border-radius: 8px; }
 .acct:hover { background: var(--hover); }
-.acct .aname { color: var(--sidefg); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 110px; }
+.acct .aname { color: var(--sidefg); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
 .acct .astate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; } .acct .caret { flex: none; color: var(--faint); font-size: 10px; }
 .acctmenu { bottom: 44px; left: 8px; right: 8px; min-width: 0; }
 .dlgback { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 50; }

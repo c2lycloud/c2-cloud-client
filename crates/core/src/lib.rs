@@ -522,6 +522,7 @@ pub async fn connect_control(
         member_name: None,
         zip: true,
         server_nonce: Some(server_nonce.clone()),
+        stops: true,
     };
     let pin = tls::pin().filter(|p| !p.trim().is_empty());
     let quick = pin.as_deref().map(|pin| {
@@ -641,6 +642,7 @@ pub(crate) async fn run_line(
         member_name,
         zip: true,
         server_nonce: Some(server_nonce.clone()),
+        stops: true,
     };
     // The quick login rides on the upgrade request: a server that takes it answers with
     // Welcome at once; one that does not (an older one, or our clock too far from its)

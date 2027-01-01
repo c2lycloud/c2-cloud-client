@@ -3,8 +3,25 @@
 // shows the current one and opens the list. Adding an account always makes a new
 // connection from a pasted invite, so an existing account is never overwritten.
 // Loaded after app.js and uses its helpers.
+/** The account's number at the server (`S2-07`), which no other account ever has. It is kept with
+ *  whose the connection is (`c.me`), by key and server: another invite's, or another server's, is
+ *  not shown before that server has said its own. */
+const acctNo = (c) => (!c.invite && (c.no || {})[idKey(c)]) || "";
+/** An account as the administrator's console writes it, its number first: `S2-07 · name` (the
+ *  name can be changed, or be had twice). */
+const acctTitle = (c) => (acctNo(c) ? acctNo(c) + " · " : "") + (c.name || "C2 Cloud");
 function drawAccount() {
-  E("acctname").textContent = activeConn().name || "C2 Cloud";
+  const n = E("acctname");
+  n.textContent = n.title = acctTitle(activeConn());
+}
+/** The number the server says with its figures, on a line that is surely this account's (none: a
+ *  server of before, and none is shown). */
+function acctNumber(label) {
+  const c = activeConn(), key = lineKey(), is = /^S\d{1,4}-\d{2,7}$/.test(label || "") ? label : "";
+  if (!key || ((c.no || {})[key] || "") === is) return;
+  c.no = { ...c.no, [key]: is }; if (!is) delete c.no[key];
+  savePrefs(); drawAccount();
+  if (settingsOpen && (currentTab === "account" || currentTab === "connection")) renderSettingsSoft();
 }
 
 /** The only way another account comes into use: what the former one said, chose and typed is put
@@ -37,7 +54,7 @@ E("acctbtn").addEventListener("click", (ev) => {
   const m = el("div", "menu acctmenu");
   for (const c of prefs.connections) {
     const b = el("button", c.id === prefs.active ? "cur" : "", "<span></span><small></small>"); b.type = "button";
-    b.querySelector("span").textContent = (c.id === prefs.active ? "✓ " : "") + (c.name || "C2 Cloud");
+    b.querySelector("span").textContent = (c.id === prefs.active ? "✓ " : "") + acctTitle(c);
     if (c.id === prefs.active) b.querySelector("small").textContent = t(online ? "sw.online" : "sw.current"); else b.querySelector("small").remove();
     b.addEventListener("click", () => switchAccount(c.id));
     m.appendChild(b);

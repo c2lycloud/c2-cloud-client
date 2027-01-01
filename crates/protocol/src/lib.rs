@@ -112,6 +112,11 @@ pub enum ClientMsg {
         /// (the second way, through 443, is verified by a public certificate only).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_nonce: Option<String>,
+        /// This client says of which turn a `ChatStop` is (its turn, or its messages). A stop of
+        /// one that does not is for whatever runs as it arrives, so its owner's turns are not
+        /// carried over to another server process.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stops: bool,
     },
     /// Base64 Ed25519 signature over the server's challenge nonce.
     Proof { signature: String },

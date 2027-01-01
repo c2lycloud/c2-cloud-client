@@ -723,8 +723,15 @@ for line in sys.stdin:
         )
         .unwrap();
         configure(vec![ServerConfig { name: "unity".into(), command: Some(format!("{py} \"{}\"", script.display())), ..Default::default() }]).await;
+        // A busy computer takes longer to start Python than a conversation waits for a server.
+        for _ in 0..300 {
+            if status()[0]["state"] != "connecting" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let l = list().await;
-        assert_eq!(l["tools"][0]["name"], "unity__echo", "{l}");
+        assert_eq!(l["tools"][0]["name"], "unity__echo", "{l} {}", status());
         let r = call("unity__echo", Some("echo"), json!({ "x": "hi" })).await.unwrap();
         assert_eq!(r["content"][0]["text"], "got hi");
         configure(vec![]).await;

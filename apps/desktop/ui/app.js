@@ -194,7 +194,7 @@ function ownerStored(c) {
   if (!x) return;
   const was = d.me && d.me[x.id] ? [d.me[x.id]] : [...new Set(Object.values(x.me || {}))];
   if (!d.byOwner && was.length === 1) x.ex = was[0];
-  delete x.me; if (d.me) { delete d.me[x.id]; if (!Object.keys(d.me).length) delete d.me; }
+  delete x.me; delete x.no; if (d.me) { delete d.me[x.id]; if (!Object.keys(d.me).length) delete d.me; }
   if (!savePrefs(d)) { delete x.ex; savePrefs(d); } // (nobody's, rather than still theirs)
 }
 /** The page finds a line that is in use already. What it was begun with is written down since then;
@@ -213,6 +213,7 @@ function readdress(c, url, pin) {
   c.url = url; if (pin !== undefined) c.pin = pin;
   const now = idKey(c); if (now === was) return;
   if (me) { delete c.me[was]; c.me[now] = me; }
+  if (c.no?.[was]) { c.no[now] = c.no[was]; delete c.no[was]; }
   if (prefs.lineOf && prefs.lineOf.id === c.id && prefs.lineOf.key === was) prefs.lineOf.key = now;
   if (shown) shownWho = whoNow();
   ownerIs(owner, ownerOf(c));
@@ -451,6 +452,7 @@ async function connect() {
   if (typeof useAccount === "function" && (shownWho !== whoNow() || (c.invite && joined(c)))) {
     const tab = settingsOpen ? currentTab : null;
     if (c.invite && c.me) delete c.me[idKey(c)];
+    if (c.invite && c.no) delete c.no[idKey(c)];
     useAccount(prefs.active);
     if (tab) openSettings(tab);
   }
@@ -618,7 +620,7 @@ listen("c2ly-status", (e) => {
     // A fresh identity the server would not register (the invite was used or is
     // wrong): go back to the identity this connection had, and say why.
     c.profile = c.prevProfile ?? "";
-    delete c.prevProfile; delete c.pending; savePrefs();
+    delete c.prevProfile; delete c.pending; savePrefs(); drawAccount();
     const why = inviteWhy(detail) + " " + t("conn.backTo");
     line(why);
     if (settingsOpen) { settingsError = why; }
@@ -1390,6 +1392,7 @@ function whoseLine(u) {
 function someoneElse(u) {
   const c = activeConn();
   c.me = { ...c.me, [lineKey()]: u.me };
+  if (c.no) delete c.no[lineKey()];
   useAccount(prefs.active); ownerStored(c);
   disconnect().then(connect);
 }
@@ -1403,6 +1406,7 @@ listen("c2ly-usage", (e) => {
     if (typeof cqOnline === "function") cqOnline();
   }
   lastUsage = u;
+  if (whose === "same") acctNumber(u.label);
   if (typeof noteAccount === "function") noteAccount();
   // From here on it is known whose line this is: what waited for it goes.
   if (online && !lineKnown && whose) { lineKnown = true; resendUnacked(); wakeOnlineWaiters(); askRestore(); maybeBackup(); if (settingsOpen && currentTab === "backup") renderSettingsSoft(); readDue(); reportTitles(); tellGone(); if (typeof termReattach === "function") termReattach(); if (typeof cqDraw === "function") cqDraw(); }
@@ -4939,7 +4943,7 @@ function connection(p) {
   const list = el("div", "conns");
   for (const c of prefs.connections) {
     const r = el("div", "connrow" + (c.id === prefs.active ? " cur" : ""), "<span class='n'></span>");
-    r.querySelector(".n").textContent = c.name + (c.id === prefs.active ? "（" + t("conn.current") + "）" : "");
+    r.querySelector(".n").textContent = acctTitle(c) + (c.id === prefs.active ? "（" + t("conn.current") + "）" : "");
     const use = el("button", "ghost small"); use.type = "button"; use.textContent = t("conn.use"); use.disabled = c.id === prefs.active;
     use.addEventListener("click", async () => { const was = running; if (was) await disconnect(); useAccount(c.id); if (was) connect(); openSettings("connection"); });
     const ren = el("button", "ghost small"); ren.type = "button"; ren.textContent = t("conn.rename");
@@ -5801,6 +5805,13 @@ function askButton(p) {
 function accountTab(p) {
   // In C2 Cloud the sign-in is the customer's own; its heading comes with the container's section.
   if (!(account && account.cloud)) p.appendChild(heading("acct.status"));
+  // What to tell the support, and what the console shows: also while there is no line.
+  const no = acctNo(activeConn());
+  if (no) {
+    const box = el("div", "acctfacts"), r = el("div", "", "<span></span><code></code>");
+    r.querySelector("span").textContent = t("acct.no"); r.querySelector("code").textContent = no;
+    r.appendChild(copyButton(() => no)); box.appendChild(r); p.appendChild(box);
+  }
   if (!online) { p.appendChild(el("p", "note", escHtml(t("cc.offline")))); return; }
   if (!account) { send({ t: "account_get" }); p.appendChild(el("p", "hint", "…")); return; }
   if (account.cloud) cloudSection(p);
