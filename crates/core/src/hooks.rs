@@ -372,7 +372,7 @@ mod tests {
             std::fs::write(
                 dir.join(".claude/settings.json"),
                 r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[
-                  {"type":"command","command":"echo >> one; (sleep 1; echo >> one-ended); true"},
+                  {"type":"command","command":"echo >> one; for i in $(seq 400); do [ -e go ] && break; sleep 0.05; done; echo >> one-ended; true"},
                   {"type":"command","command":"echo >> two"}]}]}}"#,
             )
             .unwrap();
@@ -395,7 +395,16 @@ mod tests {
             if then == "stopped at once" {
                 kept.stop(&["a"]);
             }
-            pause(1500).await;
+            // It ends when it is told to: not by the clock, which a busy machine is behind.
+            pause(300).await;
+            std::fs::write(dir.join("go"), "").unwrap();
+            pause(1200).await;
+            for _ in 0..500 {
+                if then == "stopped at once" || count("one-ended") == 1 {
+                    break;
+                }
+                pause(20).await;
+            }
             assert_eq!((count("one"), count("two"), count("ran")), (1, 0, 0), "{then}: without a line");
             assert_eq!(count("one-ended"), usize::from(then != "stopped at once"), "{then}: the hook that ran");
 

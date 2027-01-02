@@ -7,6 +7,7 @@
 //!   with exec confined by an OS sandbox ([`sandbox`]).
 
 pub mod activity;
+mod awake;
 pub mod browser;
 pub mod screen;
 pub mod consent;
@@ -1015,6 +1016,7 @@ pub mod device {
         child: tokio::process::Child,
         out: Arc<std::sync::Mutex<Vec<u8>>>,
         command: String,
+        began: std::time::Instant,
         /// The tasks copying its output: waited for once it has ended, so that "ended"
         /// is never said before its last words are in `out`.
         readers: Vec<tokio::task::JoinHandle<()>>,
@@ -1233,6 +1235,11 @@ pub mod device {
                     }
                     if args.get("background").and_then(Value::as_bool) == Some(true) {
                         command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+                        // Python keeps what it prints to itself until there is a lot of it, unless it
+                        // writes to a terminal: a job of hours would show nothing until its end.
+                        if std::env::var_os("PYTHONUNBUFFERED").is_none() {
+                            command.env("PYTHONUNBUFFERED", "1");
+                        }
                         let mut child = command.spawn()?;
                         let out = Arc::new(std::sync::Mutex::new(Vec::new()));
                         let mut readers = Vec::new();
@@ -1246,7 +1253,7 @@ pub mod device {
                         let group = Group::of(&child);
                         let mut all = jobs().lock().await;
                         let id = all.keys().next_back().map_or(1, |k| k + 1);
-                        all.insert(id, Job { child, out, command: shown, readers, group });
+                        all.insert(id, Job { child, out, command: shown, began: std::time::Instant::now(), readers, group });
                         return Ok(json!({ "job": id, "pid": pid, "sandboxed": plan.sandboxed }));
                     }
                     let limit = opts.timeout.map_or_else(crate::sandbox::exec_timeout, |s| std::time::Duration::from_secs(s.clamp(10, 3600)));
@@ -1255,7 +1262,7 @@ pub mod device {
                     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
                     let child = command.spawn()?;
                     let group = Group::of(&child);
-                    let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
+                    let out = match crate::awake::during(tokio::time::timeout(limit, child.wait_with_output())).await {
                         Ok(out) => {
                             group.done();
                             out?
@@ -1298,14 +1305,19 @@ pub mod device {
                         for r in job.readers.drain(..) {
                             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), r).await;
                         }
+                    } else {
+                        crate::awake::touch();
                     }
                     let bytes = job.out.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let cap = arg_usize(args, "max_output").map_or(EXEC_MAX_BYTES, |n| n.clamp(4_000, 128_000));
                     let (text, cut) = head_tail(&bytes, cap);
-                    let v = json!({
+                    let mut v = json!({
                         "job": id, "command": job.command, "running": status.is_none(),
                         "code": status.and_then(|s| s.code()), "output": text, "truncated": cut,
                     });
+                    if status.is_none() {
+                        v["seconds"] = json!(job.began.elapsed().as_secs());
+                    }
                     if status.is_some() && args.get("forget").and_then(Value::as_bool) == Some(true) {
                         if let Some(j) = all.remove(&id) {
                             j.group.done();
@@ -2071,8 +2083,29 @@ pub mod device {
             }
             assert_eq!(last["running"], false, "{last}");
             assert!(last["output"].as_str().unwrap().contains("c2ly-bg-done"), "{last}");
+            assert!(last["seconds"].is_null(), "{last}");
             assert!(host.call_tool("job_kill", &json!({ "job": id }), &opts).await.is_ok());
             assert!(host.call_tool("job_output", &json!({ "job": id }), &opts).await.is_err());
+        }
+
+        /// What a Python script prints is there while it still runs, and for how long it has.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_python_job_shows_its_progress_while_it_runs() {
+            let host = DeviceHost::new(crate::plain_path(std::env::temp_dir().canonicalize().unwrap()));
+            let opts = Opts { access: Access::Full, timeout: None };
+            let script = "python3 -c 'import time; print(\"frame 1\"); time.sleep(60)'";
+            let id = host.call_tool("exec", &json!({ "command": script, "background": true }), &opts).await.unwrap()["job"].clone();
+            let mut last = Value::Null;
+            for _ in 0..150 {
+                last = host.call_tool("job_output", &json!({ "job": id }), &opts).await.unwrap();
+                if last["output"] != "" && last["seconds"].as_u64() >= Some(1) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            host.call_tool("job_kill", &json!({ "job": id }), &opts).await.unwrap();
+            assert!(last["output"].as_str().unwrap().contains("frame 1") && last["running"] == true && last["seconds"].as_u64() >= Some(1), "{last}");
         }
 
         /// A stop drops the call: what the command line started ends with its shell

@@ -138,6 +138,9 @@ pub fn after(req: &RpcRequest, before: Before, resp: &RpcResponse) -> Option<Val
             v["command"] = r["command"].clone();
             v["running"] = r["running"].clone();
             v["code"] = r["code"].clone();
+            if !r["seconds"].is_null() {
+                v["seconds"] = r["seconds"].clone();
+            }
             v["stdout"] = cap(r["output"].as_str().unwrap_or(""));
         }
     }

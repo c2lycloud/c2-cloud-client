@@ -1920,7 +1920,8 @@ function whoFor() {
   if (!turn || turn.who || typeof agentsOn !== "function" || !agentsOn()) return;
   turn.who = true; add(whoLine(convAgent()));
 }
-function newTurn() { closeTurn(); turn = { group: null, streaming: null, thinking: null, lastTool: null, steps: 0, started: Date.now(), edits: new Map(), asked: new Map(), writes: false }; }
+// `on`: said into a turn at work, whose steps go on; `step`: the one of them that waits for its answer.
+function newTurn(step, on) { closeTurn(null, step, on); turn = { over: false, group: null, streaming: null, thinking: null, lastTool: step || null, steps: 0, started: Date.now(), edits: new Map(), asked: new Map(), writes: false }; }
 // What a turn changed, counted as its steps come: file → lines added and removed.
 function noteEdit(path, added, removed) {
   if (!turn || !path) return;
@@ -1967,7 +1968,8 @@ function group() {
   return turn.group;
 }
 // What comes next in the conversation stands after the steps so far, not inside their fold.
-function closeTurnGroup() { if (turn) { turn.group = null; turn.lastTool = null; } }
+// (A step still under way keeps its place there: its answer goes to it.)
+function closeTurnGroup() { if (turn) turn.group = null; }
 // The steps of a turn in one line, by what they did: "ran 3 commands · read 5 times ·
 // edited 2 times" (others counted as steps).
 function stepsLine(g) {
@@ -1983,16 +1985,22 @@ function updateGroup() {
   if (!turn || !turn.group) return;
   turn.group.querySelector("summary").textContent = stepsLine(turn.group);
 }
-function closeTurn(stats) {
+// The turn has ended (stopped, cut off, done): what comes next is not said into it. (A late
+// answer of its last step still finds that.)
+function turnOver() { if (turn) turn.over = true; }
+function closeTurn(stats, step, on) {
   if (!turn) return;
+  if (turn.lastTool && turn.lastTool !== step) turn.lastTool.classList.remove("live");
   if (turn.edits && turn.edits.size && !turn.cardDone) { turn.cardDone = true; add(changesCard(turn.edits)); }
   if (typeof cloudFilesChanged === "function") cloudFilesChanged();
   // A step whose end never came (the turn was stopped, the process ended) is no longer running.
-  for (const d of stepCards.values()) d.classList.remove("run", "live");
-  stepCards.clear();
+  if (!on) {
+    for (const d of stepCards.values()) d.classList.remove("run", "live");
+    stepCards.clear();
+  }
   if (prefs.view === "standard") {
     (sink || msgs).querySelectorAll("details.steps").forEach((g) => {
-      if (g.dataset.closed) return;
+      if (g.dataset.closed || (on && g.querySelector(".live"))) return;
       g.dataset.closed = "1"; g.open = false;
       g.querySelector("summary").textContent = stepsLine(g) + (stats && stats.ms ? " · " + t("sum.took", { s: secs(stats.ms) }) : "");
     });
@@ -2109,7 +2117,9 @@ function render(kind, text) {
     case "user": {
       if (typeof cloudTurn === "function") cloudTurn();
       if (!sink) liveSince = renderAt ? renderAt * 1000 : Date.now(); // the working row counts from here
-      newTurn(); convStats.turns++;
+      // Said while a step is under way: what that answers still belongs to it, above.
+      const on = !!turn && !turn.over;
+      newTurn(on ? turn.lastTool : null, on); convStats.turns++;
       if (auto) { add(autoNote(auto, text)); return; }
       const b = add(el("div", "m user", ""));
       // Live, the images just sent show in the bubble; from history, a note says how many.
@@ -2375,6 +2385,7 @@ function render(kind, text) {
     // not work watching a meter.
     case "turn_warn": return;
     case "turn_cap": {
+      turnOver();
       const n = add(el("div", "note", escHtml(t("cap.stop"))));
       if (!sink) {
         const b = el("button", "ghost small retry", ""); b.type = "button"; b.textContent = t("cap.go");
@@ -2386,6 +2397,7 @@ function render(kind, text) {
     // A server update cut the turn off: it continues by itself once the server is back.
     // Stop (or any message) cancels that.
     case "restarted": {
+      turnOver();
       const n = add(el("div", "note", escHtml(t("restart.note"))));
       const turn = resumeTurn; resumeTurn = "";
       if (!sink && current) n.appendChild(resumeOff(current, n, turn));
@@ -2396,6 +2408,7 @@ function render(kind, text) {
     // The Claude limit stopped it: the server sends "continue" once it resets. Stop
     // (or any message) cancels that.
     case "resume_at": {
+      turnOver();
       const at = new Date(+text * 1000);
       const same = at.toDateString() === new Date().toDateString();
       const ts = same ? at.toLocaleTimeString(locale(), { hour: "2-digit", minute: "2-digit" }) : at.toLocaleString(locale(), { weekday: "short", hour: "2-digit", minute: "2-digit" });
@@ -2405,6 +2418,7 @@ function render(kind, text) {
       return;
     }
     case "error": case "budget": case "locked": {
+      turnOver();
       errorNote(text, kind === "error" && !sink);
       return;
     }
@@ -4715,7 +4729,10 @@ listen("c2ly-chat", (e) => {
       if (!v.more) lastMark = null; // the whole conversation: its start is known
       for (const r of v.events) { renderAt = r.at; render(r.kind, r.text); }
       renderAt = 0;
-      closeTurn();
+      // Opened, or connected again, while a step is under way: its answer is still to come.
+      const on = sessions.some((c) => c.id === current && c.running), step = on && turn && !turn.over ? turn.lastTool : null;
+      closeTurn(null, step, !!step);
+      if (step) newTurn(step);
       echoText = null; // the bubble it was drawn in is gone: the message is in the history, or is still to be heard
       // The reply being written, as far as it is.
       if (thinking) render("thinking_delta", thinking);
@@ -4772,6 +4789,7 @@ listen("c2ly-chat", (e) => {
     notify("question", t("ntf.questionBody", { t: (c && c.title) || lastTitle }));
   }
   if (v.kind === "status") {
+    if (v.text === "idle" && v.session === current) turnOver();
     if (v.text === "idle") stopsSent = stopsSent.filter((s) => s.back || s.session !== v.session);
     const c = sessions.find((s) => s.id === v.session);
     const was = c && c.running;

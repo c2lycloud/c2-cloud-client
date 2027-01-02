@@ -341,11 +341,22 @@ listen("c2ly-activity", (e) => {
   const run = sessions.filter((c) => c.running);
   if (a.of) a.conv = a.of;
   else if (run.length === 1) a.conv = run[0].id;
+  // A background job that is waited for is asked about every two seconds: one line, which
+  // follows it. A line each would push out all the rest, and what can be undone with it.
+  let asked = false;
+  if (a.tool === "job_output" && a.ok) {
+    const i = activity.findIndex((x) => x.tool === "job_output" && x.ok && x.running && x.job === a.job && x.conv === a.conv && x.root === a.root && x.command === a.command);
+    if (i >= 0) {
+      const was = activity[i]; asked = a.running;
+      if (a.running && was.stdout === a.stdout) { was.at = a.at; was.seconds = a.seconds; if (was.tick) was.tick(); return; }
+      activity.splice(i, 1);
+    }
+  }
   activity.push(a);
   if (activity.length > ACTIVITY_MAX) activity.shift();
   if (convCloud() || !inShown(a)) return;
   const tab = isChange(a) ? "changes" : "output";
-  if (!(prefs.panel && ptab === tab) && !cardOpen(tab)) unseen[tab]++;
+  if (!asked && !(prefs.panel && ptab === tab) && !cardOpen(tab)) unseen[tab]++;
   if (cardOpen(tab) || (cardOpen("files") && isChange(a))) { clearTimeout(treeRefresh); treeRefresh = setTimeout(() => prefs.panel ? drawPanel() : drawCards(), 400); }
   if (!prefs.panel) return drawBadges();
   if (ptab === tab) drawPanel();
@@ -894,6 +905,9 @@ async function restoreSince(conv, ms) {
   return !failed;
 }
 
+// How long a background job has run, as its computer says (an older app does not).
+const ranFor = (a) => a.seconds >= 60 ? t(a.seconds >= 3600 ? "panel.ranHours" : "panel.ranMins", { h: Math.floor(a.seconds / 3600), m: Math.floor(a.seconds / 60) % 60 }) : t("panel.running");
+
 // ---- output ------------------------------------------------------------------------
 function drawOutput(body) {
   const items = here().filter((a) => !isChange(a)).reverse();
@@ -912,9 +926,11 @@ function drawOutput(body) {
     else if (a.cloud) { state = a.bad ? "✗" : "✓"; cls = a.bad ? "bad" : "good"; }
     else if (a.timed_out) { state = t("panel.timedOut"); cls = "bad"; }
     else if (a.tool === "exec" && a.job != null) { state = t("panel.started", { n: a.job }); cls = "run"; }
-    else if (a.running) { state = t("panel.running"); cls = "run"; }
+    else if (a.running) { state = ranFor(a); cls = "run"; }
     else { state = a.code === 0 ? "✓ 0" : "✗ " + a.code; cls = a.code === 0 ? "good" : "bad"; }
     card.querySelector(".stat").innerHTML = `<span class='exit ${cls}'>${escHtml(state)}</span> <span class='at'>${clock(a.at)}</span>`;
+    // The line follows the job without being drawn again: what is open under it stays so.
+    if (a.running && !a.cloud) a.tick = () => { card.querySelector(".exit").textContent = ranFor(a); card.querySelector(".at").textContent = clock(a.at); };
     if (!a.ok) card.classList.add("err");
     const fill = () => {
       if (card.dataset.drawn) return; card.dataset.drawn = "1";
@@ -922,7 +938,7 @@ function drawOutput(body) {
       const pre = el("pre", "code out");
       if (a.stdout) pre.appendChild(document.createTextNode(a.stdout));
       if (a.stderr) { const s = el("span", "stderr"); s.textContent = a.stderr; pre.appendChild(s); }
-      if (!a.stdout && !a.stderr) pre.appendChild(el("span", "muted", escHtml(t(a.halted ? "panel.stopped" : a.cloud && a.running ? (convRuns(a.conv) ? "panel.running" : "panel.stopped") : "panel.noText"))));
+      if (!a.stdout && !a.stderr) pre.appendChild(el("span", "muted", escHtml(t(a.halted ? "panel.stopped" : a.cloud && a.running ? (convRuns(a.conv) ? "panel.running" : "panel.stopped") : a.running ? "panel.quiet" : "panel.noText"))));
       if (a.truncated) pre.appendChild(el("div", "fold", escHtml(t("panel.cut"))));
       if (a.more) pre.appendChild(el("div", "fold", escHtml(t("panel.moreLines", { n: a.more }))));
       card.appendChild(pre);
